@@ -107,17 +107,17 @@ class AgentMon(App):
                             yield BarList("project", id="top-projects", classes="panel")
                 with TabPane("② Sessions", id="sessions"):
                     yield Static(id="sessions-head", classes="tab-head")
-                    yield DataTable(id="sessions-table", cursor_type="row", zebra_stripes=True)
+                    yield DataTable(id="sessions-table", cursor_type="row", zebra_stripes=True, cursor_foreground_priority="renderable")
                 with TabPane("③ Accounts", id="accounts"):
                     yield Static(id="accounts-head", classes="tab-head")
                     with VerticalScroll(id="accounts-scroll"):
                         yield Grid(id="account-grid")
                 with TabPane("④ Models", id="models"):
                     yield Static(id="models-head", classes="tab-head")
-                    yield DataTable(id="models-table", cursor_type="row", zebra_stripes=True)
+                    yield DataTable(id="models-table", cursor_type="row", zebra_stripes=True, cursor_foreground_priority="renderable")
                 with TabPane("⑤ Projects", id="projects"):
                     yield Static(id="projects-head", classes="tab-head")
-                    yield DataTable(id="projects-table", cursor_type="row", zebra_stripes=True)
+                    yield DataTable(id="projects-table", cursor_type="row", zebra_stripes=True, cursor_foreground_priority="renderable")
                 with TabPane("⑥ Live", id="live"):
                     yield Static(id="live-head", classes="tab-head")
                     yield VerticalScroll(id="live-list")
