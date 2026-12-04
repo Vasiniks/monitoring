@@ -23,7 +23,7 @@ irm https://raw.githubusercontent.com/Vasiniks/monitoring/main/install.ps1 | iex
 
 The installer sets up [uv](https://docs.astral.sh/uv/) if you don't have it, then
 installs `agentmon` as an isolated tool with its own Python (your system Python is
-untouched). Re-run the same line to update. Then (`am` is a short alias for `agentmon`):
+untouched). Re-run the same line to update. Then (`mntr` is a short alias for `agentmon`):
 
 ```sh
 agentmon            # open the dashboard
