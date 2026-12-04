@@ -41,9 +41,9 @@ Colors are per harness and used consistently everywhere:
  │                  ││ Tue ░░░░░░▒▓▓███▓▓▓▒▒▓▓▓▒░  ││ fable-5-2  ██     0.9B │
  │ Account          ││ ...                           ││ big-pickle ▌      0.1B │
  │ [x] alex@… (max) │└───────────────────────────────┘└────────────────────────┘
- │ [x] claude·26dd… │┌ Accounts ─────────────────────────────────────────────┐
+ │ [x] claude·7f3a… │┌ Accounts ─────────────────────────────────────────────┐
  │ [x] opencode·meta││ ● alex@…    claude  max   ████████████  6.2B  $2,931 │
- │                  ││ ● claude·ecf9 claude      ███           1.1B  $611   │
+ │                  ││ ● claude·b21c claude      ███           1.1B  $611   │
  │ Search           ││ ● meta        opencode    ██████        2.3B  $53    │
  │ [ /  ____      ] │└───────────────────────────────────────────────────────┘
  └──────────────────┘
@@ -60,10 +60,10 @@ Colors are per harness and used consistently everywhere:
   Overview  [Sessions]  Accounts   Models   Projects   Live
  ┌ Filters ─────────┐┌ 1,204 sessions · sorted by last active ▼ ─────────────────────────┐
  │ …same panel…     ││   harness   account     title                    project   model       last  tokens   cost │
- │                  ││ ● claude    alex@…      Coding harness monitor…  monitoring opus-5-5   2m    3.1M   $4.10│
- │                  ││ ● opencode  meta        Fix flaky ws reconnect   waterdog  muse-spark 14m   812k   $0.21│
- │                  ││   claude    claude·ecf9 Refactor KiCad export…   sprint    fable-5-2  3h    22.4M  $61.3│
- │                  ││   codex     codex       Tempo calendar sync      Tempo     gpt-5      5d    1.2M   –    │
+ │                  ││ ● claude    alex@…      Add webhook retry queue  payments   opus-5-5   2m    3.1M   $4.10│
+ │                  ││ ● opencode  meta        Fix flaky ws reconnect   web-app   muse-spark 14m   812k   $0.21│
+ │                  ││   claude    claude·b21c Refactor PDF export…     reports   fable-5-2  3h    22.4M  $61.3│
+ │                  ││   codex     codex       Calendar ICS export      sched     gpt-5      5d    1.2M   –    │
  │                  ││   …                                                                                    │
  │                  │└────────────────────────────────────────────────────────────────────────────────────────┘
  └──────────────────┘
@@ -75,9 +75,9 @@ Colors are per harness and used consistently everywhere:
 ## 3. Session detail (modal)
 
 ```
- ┌ Coding harness monitoring TUI ─────────────────────────────────── esc close ┐
+ ┌ Add webhook retry queue ───────────────────────────────────────── esc close ┐
  │ ● claude   account alex@… (max)   model claude-opus-5-5 (+ haiku-5-5)       │
- │ project  ~/Documents/GitHub/monitoring   branch main                         │
+ │ project  ~/code/payments                 branch main                         │
  │ started  Dec 03 19:25   last active 2m ago   duration 1h 12m   msgs 214     │
  │                                                                              │
  │ Tokens                                                                       │
@@ -90,10 +90,10 @@ Colors are per harness and used consistently everywhere:
  │ Activity (tokens / hour)   ▁▁▃▅█▇▅▃▂▂▅▆▇█▅▂                                  │
  │                                                                              │
  │ First prompt                                                                 │
- │   create monitoring: tracking claude code, opencode, and other harnesses…   │
+ │   stripe webhooks drop events under load, add a retry queue with backoff…   │
  │                                                                              │
- │ Resume   claude --resume c3b89e13-…            [ copy ]  [ filter to this ]  │
- │ File     ~/.claude/projects/-Users-…/c3b89e13-….jsonl                        │
+ │ Resume   claude --resume 5e1f20aa-…            [ copy ]  [ filter to this ]  │
+ │ File     ~/.claude/projects/-Users-…/5e1f20aa-….jsonl                        │
  └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -102,14 +102,14 @@ Colors are per harness and used consistently everywhere:
 ```
   Overview   Sessions  [Accounts]  Models   Projects   Live
  ┌──────────────────────────────┐┌──────────────────────────────┐┌──────────────────────────────┐
- │▌claude  alex@… · Max         ││▌claude  claude·ecf9…         ││▌opencode  meta               │
+ │▌claude  alex@… · Max         ││▌claude  claude·b21c…         ││▌opencode  meta               │
  │ sessions 41   last 2m ago    ││ sessions 12   last 9d ago    ││ sessions 1,154  last 14m     │
  │ tokens 6.2B   est $2,931     ││ tokens 1.1B   est $611       ││ tokens 2.3B   cost $53.30    │
  │ 30d ▁▂▃▅▇█▆▅▃▂▅▆▇█▅▂▁▂▃▅▇█▆▅ ││ 30d ▅▇█▆▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁ ││ 30d ▂▃▅▇█▆▅▃▂▅▆▇█▅▂▁▂▃▅▇█▆▅▃ ││
  │ last 5h  ███████░░░  41.2M   ││ last 5h  ░░░░░░░░░░  0       ││ last 5h  ██░░░░░░░░  3.9M    │
  └──────────────────────────────┘└──────────────────────────────┘└──────────────────────────────┘
  ┌──────────────────────────────┐┌──────────────────────────────┐
- │▌antigravity  a…@gmail.com    ││▌codex  ChatGPT plus           │
+ │▌antigravity  a…@example.com  ││▌codex  ChatGPT plus           │
  │ tier  Starter                ││ 30d window  █░░░░░░░░░  5%    │
  │ Gemini weekly ██████████ 100%││ resets in 12d 4h              │
  │ Claude+GPT    ███████░░░  71%││                               │
@@ -133,9 +133,9 @@ Colors are per harness and used consistently everywhere:
 
 ```
  ┌ Live · refreshes every 5s ───────────────────────────────────────────────────┐
- │ ● claude    monitoring   "Coding harness monitoring TUI"  pid 24485  2s ago │
+ │ ● claude    payments     "Add webhook retry queue"        pid 24485  2s ago │
  │             last 10 min  ▁▃▅█▇  1.2M tokens   opus-5-5                       │
- │ ● opencode  waterdog     "Fix flaky ws reconnect"                    40s ago │
+ │ ● opencode  web-app      "Fix flaky ws reconnect"                    40s ago │
  │             last 10 min  ▁▁▂▅▃  210k tokens   muse-spark-1.3                 │
  └──────────────────────────────────────────────────────────────────────────────┘
 ```
