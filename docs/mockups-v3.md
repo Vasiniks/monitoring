@@ -15,8 +15,8 @@ new Devices tab for multi-device sync through a shared folder.
 * Side panel: live, quotas, alerts, devices.
 
 ```
- ◆ agentmon    [Dashboard]   Sessions    Accounts    Devices    Models    Projects                                       ● 3 live   ⟳ synced 1m ago
-  [All]  ● Claude   ● OpenCode   ● Codex   ● Muse   ● Gemini       24h   7d  [30d]  90d   all      device: all ▾                         / search
+ agentmon     [Dashboard]   Sessions    Accounts    Devices    Models    Projects                                          ● 3 live · synced 1m ago
+  [All]  ● Claude   ● OpenCode   ● Codex   ● Muse   ● Gemini       24h   7d  [30d]  90d   all      device: all ▼                         / search
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 ┌ ALL-TIME TOKENS ─────────────────────────────────────────────────────────────────────────────────────┐ ┌ Live now ─────────────────────────── 3 ─┐
 │                                                                                                      │ │ ● claude    payments      2s  macbook   │
@@ -26,25 +26,26 @@ new Devices tab for multi-device sync through a shared folder.
 │       █  ▀▄▄▄▀ ██   █    █▄▄▄▀        2,931 sessions · 3 devices                                     │ │ ● claude    identity      3m  macbook   │
 │                                                                                                      │ │   Migrate auth to passkeys              │
 │   █████████████████████████████████████████████████████████████████████████████▉▉▉▉▉▉▉▉▉▉▉▉▉▊▊▊▊▋▌   │ └─────────────────────────────────────────┘
-│   █ claude 38.9B     ▉ opencode 6.8B     ▊ muse 1.9B     ▋ codex 0.7B     ▌ gemini 0.4B              │ ┌ Quotas ────────────────────────── left ─┐
-│                                                                                                      │ │ claude alex@ 5h    ━━──────────  18%    │
-│   last 30d     9.81B tokens ▲21%        $4,212 est. ▲18%        1,204 sessions ▲12%                  │ │ claude alex@ week  ━━━━━━━─────  59%    │
-└──────────────────────────────────────────────────────────────────────────────────────────────────────┘ │ codex plus 5h      ━━━━━━━━━───  75%    │
-┌ Activity · tokens per day ───────────────────────────────────────────────────── click a bar to zoom ─┐ └─────────────────────────────────────────┘
-│ [Daily]  Hourly          Nov 28 · 412M   claude 318M · opencode 61M · muse 22M · codex 11M           │ ┌ Alerts ─────────────────────────────────┐
-│  400M ┤                                                                         ▉▉       ▊▊          │ │ QUOTA  claude 5h at 82% on alex@,       │
-│       │                      ▋▋                      ▉▉                         ▉▉       ▉▉    ▉▉    │ │        resets in 1h 12m                 │
-│       │                      ▉▉                      ▉▉          ▋▋ ▉▉          ██       ██    ██    │ │ SPEND  $142 today, 1.8× daily avg       │
-│       │ ▋▋                ▉▉ ██          ▉▉ ▉▉       ██          ▉▉ ██ ▊▊       ██ ▉▉    ██    ██    │ └─────────────────────────────────────────┘
-│  200M ┤ ▉▉ ▉▉             ██ ██ ▊▊       ██ ██ ▉▉ ▉▉ ██ ▌▌    ▉▉ ██ ██ ▉▉ ▊▊    ██ ▉▉ ▋▋ ██ ▋▋ ██    │ ┌ Devices · all-time ────────── OneDrive ─┐
-│       │ ██ ██       ▉▉ ▉▉ ██ ██ ▉▉ ▉▉ ▊▊ ██ ██ ██ ██ ██ ▉▉ ▉▉ ██ ██ ██ ██ ██ ▋▋ ██ ██ ██ ██ ██ ██    │ │ ● macbook     this device               │
-│       │ ██ ██ ▋▋ ▉▉ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██    │ │   ━━━━━━━━━━━━━━━━━━━━━━━━━━   31.4B    │
-│       │ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██    │ │                                         │
-│     0 ┼───────────────────────────────────────────────────────────────────────────────────────────   │ │ ● win-desk    synced 1m ago             │
-│         Nov 04                                    Nov 18                        ▲          Dec 03    │ │   ━━━━━━━━━━━                  13.1B    │
-└──────────────────────────────────────────────────────────────────────────────────────────────────────┘ │                                         │
-┌ Top models ──────────────────────────────────────┐ ┌ Top projects ───────────────────────────────────┐ │ ○ win-laptop  synced 2h ago · asleep    │
-│ claude-opus-5-5    ━━━━━━━━━━━━━━━━━━━━━━   4.1B │ │ payments           ━━━━━━━━━━━━━━━━━━━━━   2.4B │ │   ━━━━                          4.2B    │
+│                                                                                                      │ ┌ Quotas ────────────────────────── left ─┐
+│   █ claude 38.9B     ▉ opencode 6.8B     ▊ muse 1.9B     ▋ codex 0.7B     ▌ gemini 0.4B              │ │ claude alex@ 5h    ━━──────────  18%    │
+│                                                                                                      │ │ claude alex@ week  ━━━━━━━─────  59%    │
+│   last 30d     9.81B tokens ▲21%        $4,212 est. ▲18%        1,204 sessions ▲12%                  │ │ codex plus 5h      ━━━━━━━━━───  75%    │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────┘ └─────────────────────────────────────────┘
+┌ Activity · tokens per day ───────────────────────────────────────────────────── click a bar to zoom ─┐ ┌ Alerts ─────────────────────────────────┐
+│ [Daily]  Hourly          Nov 28 · 412M   claude 318M · opencode 61M · muse 22M · codex 11M           │ │ QUOTA  claude 5h at 82% on alex@,       │
+│  400M ┤                                                                         ▉▉       ▊▊          │ │        resets in 1h 12m                 │
+│       │                      ▋▋                      ▉▉                         ▉▉       ▉▉    ▉▉    │ │ SPEND  $142 today, 1.8× daily avg       │
+│       │                      ▉▉                      ▉▉          ▋▋ ▉▉          ██       ██    ██    │ └─────────────────────────────────────────┘
+│       │ ▋▋                ▉▉ ██          ▉▉ ▉▉       ██          ▉▉ ██ ▊▊       ██ ▉▉    ██    ██    │ ┌ Devices · all-time ────────── OneDrive ─┐
+│  200M ┤ ▉▉ ▉▉             ██ ██ ▊▊       ██ ██ ▉▉ ▉▉ ██ ▌▌    ▉▉ ██ ██ ▉▉ ▊▊    ██ ▉▉ ▋▋ ██ ▋▋ ██    │ │ ● macbook     this device               │
+│       │ ██ ██       ▉▉ ▉▉ ██ ██ ▉▉ ▉▉ ▊▊ ██ ██ ██ ██ ██ ▉▉ ▉▉ ██ ██ ██ ██ ██ ▋▋ ██ ██ ██ ██ ██ ██    │ │   ━━━━━━━━━━━━━━━━━━━━━━━━━━   31.4B    │
+│       │ ██ ██ ▋▋ ▉▉ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██    │ │                                         │
+│       │ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██    │ │ ● win-desk    synced 1m ago             │
+│     0 ┼───────────────────────────────────────────────────────────────────────────────────────────   │ │   ━━━━━━━━━━━                  13.1B    │
+│         Nov 04                                    Nov 18                        ▲          Dec 03    │ │                                         │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────┘ │ ● win-laptop  synced 2h ago · asleep    │
+┌ Top models ──────────────────────────────────────┐ ┌ Top projects ───────────────────────────────────┐ │   ━━━━                          4.2B    │
+│ claude-opus-5-5    ━━━━━━━━━━━━━━━━━━━━━━   4.1B │ │ payments           ━━━━━━━━━━━━━━━━━━━━━   2.4B │ │                                         │
 │ muse-spark-1.3     ━━━━━━━━━━━━             2.3B │ │ web-app            ━━━━━━━━━━━━━━━━━       1.9B │ │                                         │
 │ claude-sonnet-5-5  ━━━━━━                   1.2B │ │ identity           ━━━━━━━━━━━             1.3B │ │                                         │
 │ claude-fable-5-2   ━━━━━                    0.9B │ │ reports            ━━━━━━━━━━              1.1B │ │                                         │
@@ -61,8 +62,8 @@ new Devices tab for multi-device sync through a shared folder.
 * Side panel follows the filter.
 
 ```
- ◆ agentmon    [Dashboard]   Sessions    Accounts    Devices    Models    Projects                                       ● 2 live   ⟳ synced 1m ago
-   All  [● Claude]  ● OpenCode   ● Codex   ● Muse   ● Gemini      [24h]  7d   30d   90d   all      device: all ▾                         / search
+ agentmon     [Dashboard]   Sessions    Accounts    Devices    Models    Projects                                          ● 2 live · synced 1m ago
+   All  [● Claude]  ● OpenCode   ● Codex   ● Muse   ● Gemini      [24h]  7d   30d   90d   all      device: all ▼                         / search
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 ┌ ALL-TIME TOKENS · CLAUDE CODE ───────────────────────────────────────────────────────────────────────┐ ┌ Live now · claude ────────────────── 2 ─┐
 │                                                                                                      │ │ ● claude    payments      2s  macbook   │
@@ -72,20 +73,21 @@ new Devices tab for multi-device sync through a shared folder.
 │   ▄▄▄▄▀  ▀▄▄▄▀ ██  ▄▄▄▀  █▄▄▄▀        812 sessions · 3 accounts · 2 devices                          │ └─────────────────────────────────────────┘
 │                                                                                                      │ ┌ Claude quotas ─────────────────── left ─┐
 │   ████████████████████████████████████████████████████████████▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▊▊▊▊▊▊▊▊▊▊▊▊▊▋▋▋   │ │ alex@ 5h           ━━──────────  18%    │
-│   █ opus 24.1B      ▉ sonnet 8.2B      ▊ fable 5.4B      ▋ haiku 1.2B                                │ │ alex@ week         ━━━━━━━─────  59%    │
-│                                                                                                      │ │ work@acme 5h       ━━━━━━━━────  64%    │
-│   last 24h     412M tokens ▲38%         $138 est. ▲1.8×         31 sessions ▲9                       │ │ work@acme week     ━━━━━━━━━━━─  88%    │
-└──────────────────────────────────────────────────────────────────────────────────────────────────────┘ └─────────────────────────────────────────┘
-┌ Activity · tokens per hour · stacked by model ───────────────────────────────── click a bar to zoom ─┐ ┌ Alerts ─────────────────────────────────┐
-│  Daily  [Hourly]          today 14:00 · 61M   opus 44M · sonnet 12M · fable 5M                       │ │ QUOTA  5h at 82% on alex@,              │
-│   60M ┤                                                                   ▊▊                         │ │        resets in 1h 12m                 │
-│       │    ▋▋                                                             ▉▉                         │ └─────────────────────────────────────────┘
-│       │ ▋▋ ▉▉ ▉▉                                                 ▉▉    ▉▉ ██                         │ ┌ Devices · claude all-time ──────────────┐
-│       │ ▉▉ ▉▉ ▉▉                                                 ██    ▉▉ ██ ▊▊                      │ │ ● macbook     this device               │
-│   30M ┤ ██ ██ ██    ▊▊          ▋▋                         ▉▉ ▉▉ ██ ▉▉ ██ ██ ▉▉                      │ │   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 31.0B    │
-│       │ ██ ██ ██    ██ ▉▉    ██ ██                         ▉▉ ▉▉ ██ ██ ██ ██ ██                      │ │                                         │
-│       │ ██ ██ ██    ██ ██ ▉▉ ██ ██ ██                      ██ ██ ██ ██ ██ ██ ██                      │ │ ● win-desk    synced 1m ago             │
-│       │ ██ ██ ██    ██ ██ ██ ██ ██ ██                      ██ ██ ██ ██ ██ ██ ██                      │ │   ━━━━━━━                       7.9B    │
+│                                                                                                      │ │ alex@ week         ━━━━━━━─────  59%    │
+│   █ opus 24.1B      ▉ sonnet 8.2B      ▊ fable 5.4B      ▋ haiku 1.2B                                │ │ work@acme 5h       ━━━━━━━━────  64%    │
+│                                                                                                      │ │ work@acme week     ━━━━━━━━━━━─  88%    │
+│   last 24h     412M tokens ▲38%         $138 est. ▲1.8×         31 sessions ▲9                       │ └─────────────────────────────────────────┘
+└──────────────────────────────────────────────────────────────────────────────────────────────────────┘ ┌ Alerts ─────────────────────────────────┐
+┌ Activity · tokens per hour · stacked by model ───────────────────────────────── click a bar to zoom ─┐ │ QUOTA  5h at 82% on alex@,              │
+│  Daily  [Hourly]          today 14:00 · 61M   opus 44M · sonnet 12M · fable 5M                       │ │        resets in 1h 12m                 │
+│   60M ┤                                                                   ▊▊                         │ └─────────────────────────────────────────┘
+│       │    ▋▋                                                             ▉▉                         │ ┌ Devices · claude all-time ──────────────┐
+│       │ ▋▋ ▉▉ ▉▉                                                 ▉▉    ▉▉ ██                         │ │ ● macbook     this device               │
+│       │ ▉▉ ▉▉ ▉▉                                                 ██    ▉▉ ██ ▊▊                      │ │   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 31.0B    │
+│   30M ┤ ██ ██ ██    ▊▊          ▋▋                         ▉▉ ▉▉ ██ ▉▉ ██ ██ ▉▉                      │ │                                         │
+│       │ ██ ██ ██    ██ ▉▉    ██ ██                         ▉▉ ▉▉ ██ ██ ██ ██ ██                      │ │ ● win-desk    synced 1m ago             │
+│       │ ██ ██ ██    ██ ██ ▉▉ ██ ██ ██                      ██ ██ ██ ██ ██ ██ ██                      │ │   ━━━━━━━                       7.9B    │
+│       │ ██ ██ ██    ██ ██ ██ ██ ██ ██                      ██ ██ ██ ██ ██ ██ ██                      │ │                                         │
 │     0 ┼─────────────────────────────────────────────────────────────────────────                     │ │                                         │
 │         yesterday 16:00         00:00                   08:00             ▲ 14:00                    │ │                                         │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────┘ │                                         │
@@ -106,12 +108,12 @@ new Devices tab for multi-device sync through a shared folder.
 * y copies the resume command.
 
 ```
- ◆ agentmon     Dashboard   [Sessions]   Accounts    Devices    Models    Projects                                       ● 3 live   ⟳ synced 1m ago
-  [All]  ● Claude   ● OpenCode   ● Codex   ● Muse   ● Gemini       24h   7d  [30d]  90d   all      device: all ▾                         / search
+ agentmon      Dashboard   [Sessions]   Accounts    Devices    Models    Projects                                          ● 3 live · synced 1m ago
+  [All]  ● Claude   ● OpenCode   ● Codex   ● Muse   ● Gemini       24h   7d  [30d]  90d   all      device: all ▼                         / search
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 ┌ 1,204 sessions ───────────────────────────────────────────────────────────────── newest first · s sort ─┐ ┌ Session ─────────────────────── esc ─┐
 │     harness  account    title                    project   model          device     last tokens   cost │ │ Add webhook retry queue              │
-│ ▶ ● claude   alex@      Add webhook retry queue  payments  opus-5-5       macbook    live   3.1M  $4.10 │ │ ● claude · alex@example.com (Max)    │
+│ › ● claude   alex@      Add webhook retry queue  payments  opus-5-5       macbook    live   3.1M  $4.10 │ │ ● claude · alex@example.com (Max)    │
 │   ● opencode meta       Fix flaky ws reconnect   web-app   muse-spark-1.3 win-desk   live   812k  $0.21 │ │ payments · main · macbook            │
 │   ● claude   work@acme  Migrate auth to passkeys identity  sonnet-5-5     win-desk   live   1.4M  $0.96 │ │ started 13:52 · 1h 12m · live        │
 │   ● claude   b21c       Refactor PDF export      reports   fable-5-2      macbook      1h  22.4M $61.30 │ │                                      │
@@ -147,8 +149,8 @@ new Devices tab for multi-device sync through a shared folder.
 * Side panel: the next resets.
 
 ```
- ◆ agentmon     Dashboard    Sessions   [Accounts]   Devices    Models    Projects                                       ● 3 live   ⟳ synced 1m ago
-  [All]  ● Claude   ● OpenCode   ● Codex   ● Muse   ● Gemini       24h   7d  [30d]  90d   all      device: all ▾                         / search
+ agentmon      Dashboard    Sessions   [Accounts]   Devices    Models    Projects                                          ● 3 live · synced 1m ago
+  [All]  ● Claude   ● OpenCode   ● Codex   ● Muse   ● Gemini       24h   7d  [30d]  90d   all      device: all ▼                         / search
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 ┌ ● Claude Code · Max ──────────────────── 2s ago ─┐ ┌ ● Claude Code · Team ─────────────────── 3m ago ─┐ ┌ Next resets ─────────── soonest first ─┐
 │ alex@example.com                                 │ │ work@acme.example                                │ │ 1h 12m   claude alex@ 5h          18%  │
@@ -189,14 +191,14 @@ new Devices tab for multi-device sync through a shared folder.
 * No server, no transcripts leave the machine.
 
 ```
- ◆ agentmon     Dashboard    Sessions    Accounts   [Devices]   Models    Projects                                       ● 3 live   ⟳ synced 1m ago
-  [All]  ● Claude   ● OpenCode   ● Codex   ● Muse   ● Gemini       24h   7d  [30d]  90d   all      device: all ▾                         / search
+ agentmon      Dashboard    Sessions    Accounts   [Devices]   Models    Projects                                          ● 3 live · synced 1m ago
+  [All]  ● Claude   ● OpenCode   ● Codex   ● Muse   ● Gemini       24h   7d  [30d]  90d   all      device: all ▼                         / search
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 ┌ 3 devices ────────────────────────────────────────────────── click a row to filter everything to it ─┐ ┌ Add a device ───────────────────────────┐
 │   device       os          status                   sessions  all-time   harnesses                   │ │ 1  install, one line:                   │
 │ ● macbook      macOS 15    this device · now           1,912     31.4B   claude opencode codex +2    │ │    mac/linux  curl …/install.sh | sh    │
 │ ● win-desk     Windows 11  synced 1m ago                 806     13.1B   claude opencode codex       │ │    windows    irm …/install.ps1 | iex   │
-│ ○ win-laptop   Windows 11  synced 2h ago · asleep        213      4.2B   claude gemini               │ │                                         │
+│ ● win-laptop   Windows 11  synced 2h ago · asleep        213      4.2B   claude gemini               │ │                                         │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────┘ │ 2  point it at the same folder:         │
 ┌ Tokens by device · 30d ──────────────────────────────────────────────────────────────────────────────┐ │    agentmon sync --folder PATH          │
 │ macbook     ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━   7.1B          │ │                                         │
@@ -220,12 +222,12 @@ new Devices tab for multi-device sync through a shared folder.
 * Projects: same table, by project.
 
 ```
- ◆ agentmon     Dashboard    Sessions    Accounts    Devices   [Models]   Projects                                       ● 3 live   ⟳ synced 1m ago
-  [All]  ● Claude   ● OpenCode   ● Codex   ● Muse   ● Gemini       24h   7d  [30d]  90d   all      device: all ▾                         / search
+ agentmon      Dashboard    Sessions    Accounts    Devices   [Models]   Projects                                          ● 3 live · synced 1m ago
+  [All]  ● Claude   ● OpenCode   ● Codex   ● Muse   ● Gemini       24h   7d  [30d]  90d   all      device: all ▼                         / search
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 ┌ 12 models ────────────────────────────────────────────────────────── click a row to filter · s sort ─┐ ┌ claude-opus-5-5 ────────────────────────┐
 │    model               harness     sessions   tokens   share                                    cost │ │ ● claude · 198 sessions · 3 accounts    │
-│ ▶ claude-opus-5-5     claude           198     4.1B   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━  $1,640 │ │                                         │
+│ › claude-opus-5-5     claude           198     4.1B   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━  $1,640 │ │                                         │
 │   muse-spark-1.3      opencode       1,141     2.3B   ━━━━━━━━━━━━━━━━━━━━━                      $38 │ │ TOKENS · 30D                    4.1B    │
 │   claude-sonnet-5-5   claude           293     1.2B   ━━━━━━━━━━━                               $139 │ │ ▁▂▃▅▇█▆▅▃▂▅▆▇█▅▂▁▂▃▅▇█▆▅▃▂▅▆▇           │
 │   claude-fable-5-2    claude           178     900M   ━━━━━━━━                                  $410 │ │                                         │
@@ -240,4 +242,40 @@ new Devices tab for multi-device sync through a shared folder.
 └──────────────────────────────────────────────────────────────────────────────────────────────────────┘ └─────────────────────────────────────────┘
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
  ↑↓ move   enter filter to model   s sort   h harness   / search   ? help   q quit
+```
+
+## 07. Terminal support — how each terminal draws the graphics
+
+* Blocks number by default; lines number in macOS Terminal.app.
+* Basic character set for the old Windows console.
+* Check any terminal with scripts/glyphcheck.py.
+
+```
+┌ Big number · blocks · default ─────────────────┐ ┌ Big number · lines · macOS Terminal.app ───────┐ ┌ Basic set · old Windows console ───────────┐
+│                                                │ │                                                │ │ bars    ██████████████░░░░░░░░  64%        │
+│   ▄   ▄   ▄▄▄     ▄▄▄▄▄  ▄▄▄▄                  │ │   ╻ ╻ ┏━┓   ╺━┓ ┳━┓                            │ │ trend    ░░▒▒▓▓█▓▓▒░░▒▓█                   │
+│   █   █  █   █       ▄▀  █   █                 │ │   ┗━┫ ┣━┫     ┃ ┣━┫                            │ │ box     ┌─┬─┐ └─┴─┘ ├─┼─┤                  │
+│   ▀▀▀▀█  ▄▀▀▀▄      █    █▀▀▀▄                 │ │     ╹ ┗━┛ •   ╹ ┻━┛                            │ │ marks   ● ■ ▲ ▼ ↑ ↓ · …                    │
+│       █  ▀▄▄▄▀ ██   █    █▄▄▄▀                 │ │                                                │ │                                            │
+│                                                │ │                                                │ │ Only characters that every Windows         │
+│ Solid wherever the terminal draws blocks       │ │ Terminal.app's fonts leave gaps between block  │ │ console font has.                          │
+│ itself, or its font's blocks fill the cell.    │ │ rows; line characters always join.             │ │                                            │
+│                                                │ │                                                │ │                                            │
+└────────────────────────────────────────────────┘ └────────────────────────────────────────────────┘ └────────────────────────────────────────────┘
+┌ Terminals ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ terminal                               draws blocks itself  number   glyphs    how it was checked                                                │
+│ ● cmux (Ghostty)                       yes                  blocks   unicode   fonts checked; Ghostty draws block and box characters itself      │
+│ ● macOS Terminal.app                   no, gaps             lines    unicode   screenshot here: blocks striped, line characters join             │
+│ ● iTerm2 · WezTerm · kitty · Alacritty yes                  blocks   unicode   expected from their docs, not run here                            │
+│ ● VS Code terminal                     yes                  blocks   unicode   expected from its docs, not run here                              │
+│ ● Windows Terminal                     yes                  blocks   unicode   font checked (Cascadia Mono); confirm with glyphcheck on win-desk │
+│ ● Windows console (conhost)            no, font fills       blocks   basic     font checked (WGL4 set); confirm with glyphcheck --basic          │
+│ ● Linux: GNOME Terminal · Konsole      yes                  blocks   unicode   expected from their docs, not run here                            │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+┌ Rules ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ Only characters every checked font has: ▀ ▄ █, box lines, ● ■ ▲ ▼ ↑ ↓ · …  (the mockups no longer use ◆ ○ ⟳ ▾ ▶).                                │
+│ Picked automatically: TERM_PROGRAM=Apple_Terminal → lines number.  Windows console without Windows Terminal → basic set.                         │
+│ Override in config.toml: big_number = "blocks" | "lines", glyphs = "unicode" | "basic"   (or AGENTMON_GLYPHS=basic).                             │
+│ Check any terminal yourself:  python3 scripts/glyphcheck.py   (add --basic for the Windows console set).                                         │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
