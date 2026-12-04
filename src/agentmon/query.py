@@ -225,6 +225,7 @@ class Query:
             f"FROM {frm} WHERE {w} GROUP BY {key} ORDER BY {order} DESC LIMIT ?",
             p + [limit],
         ).fetchall()
+        rows = [r for r in rows if (r["t"] or 0) > 0 or (r["c"] or 0) > 0 or metric == "sessions"]
         return [
             {
                 "key": r["k"] or "unknown", "sessions": r["n"], "tokens": r["t"] or 0, "cost": r["c"] or 0.0,

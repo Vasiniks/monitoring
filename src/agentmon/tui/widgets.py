@@ -118,9 +118,13 @@ class AccountCard(Widget, can_focus=True):
             lines.append(t)
         q = a.get("quota") or {}
         buckets = q.get("buckets") or []
+        now = time.time()
         name_w = min(max((len(b.get("name") or "quota") for b in buckets), default=6), max(6, width // 2))
+        stale = False
         for b in buckets[:4]:
             frac = float(b.get("remaining") or 0)
+            if b.get("resets_at") and b["resets_at"] < now:
+                frac, stale = 1.0, True  # window rolled over since this snapshot
             col = theme.GOOD if frac > 0.5 else theme.WARN if frac > 0.2 else theme.BAD
             name = (b.get("name") or "quota")
             name = name if len(name) <= name_w else name[: name_w - 1] + "…"
@@ -128,10 +132,14 @@ class AccountCard(Widget, can_focus=True):
             t.append_text(meter(frac, max(4, width - name_w - 7), col))
             t.append(f" {int(frac * 100):>3}%", style=f"bold {col}")
             lines.append(t)
-        resets = [b.get("resets_at") for b in buckets if b.get("resets_at")]
+        resets = [b.get("resets_at") for b in buckets if b.get("resets_at") and b["resets_at"] >= now]
         if resets:
             r = min(resets)
             lines.append(Text(f"resets {_until(r)}  ·  {datetime.fromtimestamp(r):%b %d %H:%M}", style=theme.MUTED))
+        elif stale:
+            as_of = q.get("as_of")
+            when = f" from {datetime.fromtimestamp(as_of):%b %d}" if as_of else ""
+            lines.append(Text(f"window reset since snapshot{when}", style=theme.MUTED))
         if q.get("forbidden"):
             lines.append(Text("⚠ account forbidden", style=theme.BAD))
         if q.get("disabled"):

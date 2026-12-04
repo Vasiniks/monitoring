@@ -41,9 +41,10 @@ class AntigravityCollector(Collector):
                 for b in g.get("buckets") or []:
                     if b.get("remaining_fraction") is None:
                         continue
+                    name = (g.get("display_name") or "quota").replace(" Models", "").replace(" models", "")
+                    name = name.replace(" and ", "+")
                     buckets.append({
-                        "name": (g.get("display_name") or "").replace(" Models", "").replace(" models", "")
-                        + (f" · {b.get('window')}" if b.get("window") else ""),
+                        "name": name + (f" · {b.get('window')}" if b.get("window") else ""),
                         "remaining": float(b["remaining_fraction"]),
                         "resets_at": parse_ts(b.get("reset_time")),
                     })
@@ -53,7 +54,8 @@ class AntigravityCollector(Collector):
                 for m in q.get("models") or [] if m.get("percentage") is not None
             ]
             store.upsert_account(
-                H, email, email=email, plan=q.get("subscription_tier"),
+                H, email, email=email,
+                plan=(q.get("subscription_tier") or "").replace("Antigravity ", "").replace(" Quota", "") or None,
                 quota={
                     "buckets": buckets,
                     "models": models[:12],

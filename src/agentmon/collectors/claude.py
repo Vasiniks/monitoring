@@ -119,7 +119,7 @@ class ClaudeCollector(Collector):
         prompts = 0
         lines, end = read_new_lines(f, offset)
         for line in lines:
-            if b'"type":"assistant"' in line:
+            if b'"type":"assistant"' in line or b'"type": "assistant"' in line:
                 try:
                     d = loads(line)
                 except ValueError:
@@ -169,7 +169,7 @@ class ClaudeCollector(Collector):
                     account = d["accountUuid"]
                     # rows seen before the first owner record belong to this account too
                     pending = [(r[0] or account,) + r[1:] for r in pending]
-            elif b'"type":"user"' in line and not is_sub and b'"tool_use_id"' not in line:
+            elif (b'"type":"user"' in line or b'"type": "user"' in line) and not is_sub and b'"tool_use_id"' not in line:
                 try:
                     d = loads(line)
                 except ValueError:
@@ -189,7 +189,7 @@ class ClaudeCollector(Collector):
                     state["has_prompt"] = True
                 if d.get("cwd") and not meta.get("project"):
                     meta["project"] = d["cwd"]
-            elif b'"ai-title"' in line or b'"custom-title"' in line or b'"type":"summary"' in line:
+            elif b'"ai-title"' in line or b'"custom-title"' in line or b'"summary"' in line:
                 try:
                     d = loads(line)
                 except ValueError:
