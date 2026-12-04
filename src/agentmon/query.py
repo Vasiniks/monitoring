@@ -1,0 +1,385 @@
+"""Read-side: filters + aggregations the TUI (and `agentmon stats`) render."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import time
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta
+
+from .store import hour_of
+
+RANGES = ["24h", "7d", "30d", "90d", "all"]
+RANGE_SECONDS = {"24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400, "90d": 90 * 86400}
+METRICS = ["tokens", "cost", "output", "sessions"]
+TOKENS_SQL = "(u.input+u.output+u.cache_read+u.cache_write)"
+
+
+@dataclass(frozen=True)
+class Filters:
+    range: str = "30d"
+    since: float | None = None
+    until: float | None = None
+    harnesses: frozenset[str] | None = None
+    accounts: frozenset[str] | None = None
+    models: frozenset[str] | None = None
+    projects: frozenset[str] | None = None
+    search: str = ""
+
+    @classmethod
+    def for_range(cls, r: str, **kw) -> "Filters":
+        since = time.time() - RANGE_SECONDS[r] if r in RANGE_SECONDS else None
+        return cls(range=r, since=since, until=None, **kw)
+
+    def with_range(self, r: str) -> "Filters":
+        since = time.time() - RANGE_SECONDS[r] if r in RANGE_SECONDS else None
+        return replace(self, range=r, since=since, until=None)
+
+    def with_day(self, day_start: float) -> "Filters":
+        d = datetime.fromtimestamp(day_start)
+        return replace(self, range=f"day {d:%b %d}", since=day_start, until=(d + timedelta(days=1)).timestamp())
+
+    def toggle(self, attr: str, value: str) -> "Filters":
+        cur = getattr(self, attr)
+        if cur is not None and value in cur:
+            nxt = frozenset(cur - {value}) or None
+        else:
+            nxt = frozenset((cur or frozenset()) | {value})
+        return replace(self, **{attr: nxt})
+
+    def only(self, attr: str, value: str | None) -> "Filters":
+        cur = getattr(self, attr)
+        if value is None or (cur is not None and cur == frozenset({value})):
+            return replace(self, **{attr: None})
+        return replace(self, **{attr: frozenset({value})})
+
+    @property
+    def active_count(self) -> int:
+        return sum(
+            1 for v in (self.harnesses, self.accounts, self.models, self.projects) if v
+        ) + (1 if self.search else 0)
+
+
+def fmt_tokens(n: float | int | None) -> str:
+    n = float(n or 0)
+    for unit, div in (("B", 1e9), ("M", 1e6), ("k", 1e3)):
+        if abs(n) >= div:
+            v = n / div
+            return f"{v:.1f}{unit}" if v < 100 else f"{v:.0f}{unit}"
+    return f"{int(n)}"
+
+
+def fmt_cost(c: float | None) -> str:
+    c = float(c or 0)
+    if c == 0:
+        return "–"
+    if c < 0.01:
+        return "<$0.01"
+    if c < 100:
+        return f"${c:,.2f}"
+    return f"${c:,.0f}"
+
+
+def fmt_metric(metric: str, v: float) -> str:
+    if metric == "cost":
+        return fmt_cost(v)
+    if metric == "sessions":
+        return f"{int(v):,}"
+    return fmt_tokens(v)
+
+
+def fmt_ago(ts: float | None, now: float | None = None) -> str:
+    if not ts:
+        return "–"
+    d = (now or time.time()) - ts
+    if d < 0:
+        d = 0
+    if d < 60:
+        return f"{int(d)}s"
+    if d < 3600:
+        return f"{int(d // 60)}m"
+    if d < 86400:
+        return f"{int(d // 3600)}h"
+    if d < 86400 * 60:
+        return f"{int(d // 86400)}d"
+    return datetime.fromtimestamp(ts).strftime("%b %d")
+
+
+def fmt_duration(sec: float | None) -> str:
+    if not sec or sec < 0:
+        return "–"
+    sec = int(sec)
+    if sec < 60:
+        return f"{sec}s"
+    if sec < 3600:
+        return f"{sec // 60}m"
+    h, m = divmod(sec // 60, 60)
+    if h < 48:
+        return f"{h}h {m:02d}m"
+    return f"{h // 24}d {h % 24}h"
+
+
+def short_project(p: str | None) -> str:
+    if not p:
+        return "–"
+    p = p.rstrip("/\\")
+    if not p:
+        return "/"
+    return os.path.basename(p) or p
+
+
+@dataclass
+class Query:
+    conn: sqlite3.Connection
+    labels: dict[str, str] = field(default_factory=dict)
+
+    # ---- helpers ----------------------------------------------------------
+    def _usage_where(self, f: Filters, alias: str = "u") -> tuple[str, list]:
+        c: list[str] = []
+        p: list = []
+        if f.since:
+            c.append(f"{alias}.hour >= ?")
+            p.append(hour_of(f.since))
+        if f.until:
+            c.append(f"{alias}.hour < ?")
+            p.append(f.until)
+        for attr, col in (("harnesses", "harness"), ("accounts", "account"), ("models", "model")):
+            vals = getattr(f, attr)
+            if vals is not None:
+                c.append(f"{alias}.{col} IN ({','.join('?' * len(vals))})")
+                p += sorted(vals)
+        if f.projects is not None or f.search:
+            sc, sp = self._session_where(f, "s2", include_harness=False)
+            c.append(f"EXISTS(SELECT 1 FROM sessions s2 WHERE s2.uid={alias}.uid AND {sc})")
+            p += sp
+        return (" AND ".join(c) or "1"), p
+
+    def _session_where(self, f: Filters, alias: str = "s", include_harness: bool = True) -> tuple[str, list]:
+        c: list[str] = []
+        p: list = []
+        if include_harness and f.harnesses is not None:
+            c.append(f"{alias}.harness IN ({','.join('?' * len(f.harnesses))})")
+            p += sorted(f.harnesses)
+        if f.projects is not None:
+            c.append(f"{alias}.project IN ({','.join('?' * len(f.projects))})")
+            p += sorted(f.projects)
+        if f.search:
+            like = f"%{f.search}%"
+            c.append(
+                f"({alias}.title LIKE ? OR {alias}.project LIKE ? OR {alias}.first_prompt LIKE ? "
+                f"OR {alias}.model LIKE ? OR {alias}.sid LIKE ? OR {alias}.branch LIKE ?)"
+            )
+            p += [like] * 6
+        return (" AND ".join(c) or "1"), p
+
+    def label(self, key: str | None, email: str | None = None, plan: str | None = None) -> str:
+        if not key:
+            return "unknown"
+        if key in self.labels:
+            return self.labels[key]
+        harness, _, acct = key.partition(":")
+        if email:
+            return email
+        if harness == "claude":
+            return "unknown account" if acct == "unknown" else f"account {acct[:8]}"
+        if acct in ("default", "unknown"):
+            return harness
+        return acct
+
+    # ---- overview ---------------------------------------------------------
+    def kpis(self, f: Filters) -> dict:
+        w, p = self._usage_where(f)
+        r = self.conn.execute(
+            f"SELECT count(DISTINCT u.uid) n, sum({TOKENS_SQL}) t, sum(u.cost) c, sum(u.output) o, "
+            f"sum(u.requests) q FROM usage u WHERE {w}",
+            p,
+        ).fetchone()
+        return {
+            "sessions": r["n"] or 0, "tokens": r["t"] or 0, "cost": r["c"] or 0.0,
+            "output": r["o"] or 0, "requests": r["q"] or 0,
+        }
+
+    def hourly(self, f: Filters) -> list[sqlite3.Row]:
+        """(hour, harness, uid, tokens, cost, output) rows — every chart is built from these."""
+        w, p = self._usage_where(f)
+        return self.conn.execute(
+            f"SELECT u.hour, u.harness, u.uid, sum({TOKENS_SQL}) tokens, sum(u.cost) cost, sum(u.output) output "
+            f"FROM usage u WHERE {w} GROUP BY u.hour, u.harness, u.uid ORDER BY u.hour",
+            p,
+        ).fetchall()
+
+    def top(self, f: Filters, dim: str, limit: int = 10, metric: str = "tokens") -> list[dict]:
+        w, p = self._usage_where(f)
+        if dim == "project":
+            key = "s.project"
+            frm = "usage u JOIN sessions s ON s.uid=u.uid"
+        else:
+            key = {"model": "u.model", "account": "u.account", "harness": "u.harness"}[dim]
+            frm = "usage u"
+        order = {"tokens": "t", "cost": "c", "output": "o", "sessions": "n"}.get(metric, "t")
+        rows = self.conn.execute(
+            f"SELECT {key} k, count(DISTINCT u.uid) n, sum({TOKENS_SQL}) t, sum(u.cost) c, sum(u.output) o, "
+            f"max(u.hour) last, group_concat(DISTINCT u.harness) hs "
+            f"FROM {frm} WHERE {w} GROUP BY {key} ORDER BY {order} DESC LIMIT ?",
+            p + [limit],
+        ).fetchall()
+        return [
+            {
+                "key": r["k"] or "unknown", "sessions": r["n"], "tokens": r["t"] or 0, "cost": r["c"] or 0.0,
+                "output": r["o"] or 0, "last": r["last"], "harness": (r["hs"] or "").split(",")[0],
+                "harnesses": (r["hs"] or "").split(","),
+            }
+            for r in rows
+        ]
+
+    def distinct(self, col: str) -> list[str]:
+        if col == "project":
+            return [r[0] for r in self.conn.execute(
+                "SELECT project FROM sessions WHERE project IS NOT NULL GROUP BY project ORDER BY max(updated) DESC"
+            )]
+        return [r[0] for r in self.conn.execute(f"SELECT DISTINCT {col} FROM usage ORDER BY {col}")]
+
+    # ---- sessions ---------------------------------------------------------
+    SORTS = {
+        "updated": "s.updated", "started": "s.started", "tokens": "tokens", "cost": "s.cost",
+        "harness": "s.harness", "account": "s.account", "title": "title", "project": "s.project",
+        "model": "s.model", "requests": "s.requests", "duration": "(s.updated - s.started)",
+    }
+
+    def sessions(self, f: Filters, sort: str = "updated", desc: bool = True, limit: int = 3000) -> list[dict]:
+        uw, up = self._usage_where(f, "u")
+        sw, sp = self._session_where(f, "s")
+        nousage = ["NOT EXISTS(SELECT 1 FROM usage u0 WHERE u0.uid=s.uid)"]
+        np: list = []
+        if f.since:
+            nousage.append("s.updated >= ?")
+            np.append(f.since)
+        if f.until:
+            nousage.append("s.updated < ?")
+            np.append(f.until)
+        if f.models is not None:
+            nousage.append("0")
+        if f.accounts is not None:
+            nousage.append(f"s.account IN ({','.join('?' * len(f.accounts))})")
+            np += sorted(f.accounts)
+        order = self.SORTS.get(sort, "s.updated")
+        rows = self.conn.execute(
+            f"SELECT s.*, (s.input+s.output+s.cache_read+s.cache_write) tokens, "
+            f"coalesce(nullif(s.title,''), s.first_prompt, s.sid) title FROM sessions s "
+            f"WHERE ({sw}) AND (EXISTS(SELECT 1 FROM usage u WHERE u.uid=s.uid AND {uw}) OR ({' AND '.join(nousage)})) "
+            f"ORDER BY {order} {'DESC' if desc else 'ASC'} NULLS LAST LIMIT ?",
+            sp + up + np + [limit],
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def session(self, uid: str) -> dict | None:
+        r = self.conn.execute(
+            "SELECT s.*, (s.input+s.output+s.cache_read+s.cache_write) tokens FROM sessions s WHERE uid=?", (uid,)
+        ).fetchone()
+        if r is None:
+            return None
+        d = dict(r)
+        d["models"] = [dict(x) for x in self.conn.execute(
+            f"SELECT u.model, sum({TOKENS_SQL}) tokens, sum(u.cost) cost, sum(u.requests) requests, "
+            f"sum(u.output) output FROM usage u WHERE uid=? GROUP BY u.model ORDER BY tokens DESC",
+            (uid,),
+        )]
+        d["accounts"] = [x[0] for x in self.conn.execute(
+            "SELECT DISTINCT account FROM usage WHERE uid=?", (uid,)
+        )]
+        d["timeline"] = [(x[0], x[1]) for x in self.conn.execute(
+            f"SELECT u.hour, sum({TOKENS_SQL}) FROM usage u WHERE uid=? GROUP BY u.hour ORDER BY u.hour", (uid,)
+        )]
+        try:
+            d["extra"] = json.loads(d.get("extra") or "{}")
+        except ValueError:
+            d["extra"] = {}
+        return d
+
+    # ---- accounts ---------------------------------------------------------
+    def accounts(self, f: Filters) -> list[dict]:
+        meta = {r["key"]: dict(r) for r in self.conn.execute("SELECT * FROM accounts")}
+        f_no_acct = replace(f, accounts=None)
+        w, p = self._usage_where(f_no_acct)
+        stats = {
+            r["account"]: dict(r)
+            for r in self.conn.execute(
+                f"SELECT u.account, count(DISTINCT u.uid) n, sum({TOKENS_SQL}) t, sum(u.cost) c, "
+                f"sum(u.output) o FROM usage u WHERE {w} GROUP BY u.account",
+                p,
+            )
+        }
+        now = time.time()
+        last = {
+            r[0]: r[1] for r in self.conn.execute(
+                "SELECT account, max(updated) FROM sessions GROUP BY account"
+            )
+        }
+        cutoff30 = hour_of(now - 30 * 86400)
+        daily: dict[str, list[float]] = {}
+        for r in self.conn.execute(
+            f"SELECT u.account, u.hour, sum({TOKENS_SQL}) t FROM usage u WHERE u.hour >= ? GROUP BY 1,2",
+            (cutoff30,),
+        ):
+            idx = int((r["hour"] - cutoff30) // 86400)
+            arr = daily.setdefault(r["account"], [0.0] * 31)
+            if 0 <= idx < 31:
+                arr[idx] += r["t"] or 0
+        five = {
+            r[0]: r[1] for r in self.conn.execute(
+                f"SELECT u.account, sum({TOKENS_SQL}) FROM usage u WHERE u.hour >= ? GROUP BY 1",
+                (hour_of(now - 5 * 3600),),
+            )
+        }
+        keys = set(meta) | set(stats)
+        out = []
+        for k in keys:
+            m = meta.get(k, {})
+            s = stats.get(k, {})
+            if f.harnesses is not None and k.split(":", 1)[0] not in f.harnesses:
+                continue
+            quota = None
+            if m.get("quota"):
+                try:
+                    quota = json.loads(m["quota"])
+                except ValueError:
+                    quota = None
+            out.append({
+                "key": k,
+                "harness": k.split(":", 1)[0],
+                "label": self.label(k, m.get("email"), m.get("plan")),
+                "email": m.get("email"),
+                "plan": m.get("plan"),
+                "org": m.get("org"),
+                "sessions": s.get("n") or 0,
+                "tokens": s.get("t") or 0,
+                "cost": s.get("c") or 0.0,
+                "output": s.get("o") or 0,
+                "last": last.get(k) or (quota or {}).get("last_used"),
+                "daily": daily.get(k, [0.0] * 31),
+                "last5h": five.get(k) or 0,
+                "quota": quota,
+                "selected": f.accounts is None or k in f.accounts,
+            })
+        out.sort(key=lambda a: (-(a["tokens"] or 0), -(a["last"] or 0), a["label"]))
+        return out
+
+    # ---- live -------------------------------------------------------------
+    def live(self, live: dict[str, dict]) -> list[dict]:
+        out = []
+        now = time.time()
+        for uid, info in live.items():
+            s = self.session(uid)
+            if s is None:
+                s = {"uid": uid, "harness": info.get("harness"), "title": info.get("name"),
+                     "project": info.get("cwd"), "updated": None, "tokens": 0, "timeline": [], "models": []}
+            recent = sum(t for h, t in s.get("timeline", []) if h >= hour_of(now - 3600))
+            out.append({**s, **{"live": info, "recent": recent}})
+        out.sort(key=lambda x: -(x.get("updated") or 0))
+        return out
+
+    def last_scan(self) -> float | None:
+        r = self.conn.execute("SELECT value FROM meta WHERE key='last_scan'").fetchone()
+        return float(r[0]) if r else None

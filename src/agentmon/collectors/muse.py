@@ -77,7 +77,7 @@ class MuseCollector(Collector):
         if not db.is_file():
             return out
         try:
-            conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+            conn = sqlite3.connect(f"{Path(db).resolve().as_uri()}?mode=ro", uri=True, timeout=5)
             conn.row_factory = sqlite3.Row
             for r in conn.execute("SELECT * FROM sessions"):
                 keys = r.keys()
