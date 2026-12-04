@@ -58,8 +58,8 @@ def cmd_stats(args) -> int:
     print()
     print(f"  {'account':38} {'harness':12} {'sessions':>9} {'tokens':>9} {'cost':>11}")
     for a in q.accounts(f):
-        if not a["sessions"] and not a["quota"]:
-            continue
+        if not a["sessions"] and not a["tokens"]:
+            continue  # quota-only accounts (Antigravity, idle Codex) live on the Accounts tab
         print(f"  {a['label'][:38]:38} {a['harness']:12} {a['sessions']:>9,} {_fmt_tokens(a['tokens']):>9} "
               f"{'$' + format(a['cost'], ',.2f'):>11}")
     print()
