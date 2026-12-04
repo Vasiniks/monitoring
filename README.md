@@ -21,18 +21,38 @@ curl -fsSL https://raw.githubusercontent.com/Vasiniks/monitoring/main/install.sh
 irm https://raw.githubusercontent.com/Vasiniks/monitoring/main/install.ps1 | iex
 ```
 
-The installer sets up [uv](https://docs.astral.sh/uv/) if you don't have it, then
-installs `agentmon` as an isolated tool with its own Python (your system Python is
-untouched). Re-run the same line to update. Then (`mntr` is a short alias for `agentmon`):
+This installs two commands straight onto your PATH: **`agentmon`** and its short
+alias **`mntr`**. They work immediately in the same terminal; no restart or shell
+edits needed. The installer sets up [uv](https://docs.astral.sh/uv/) if you don't
+have it, and agentmon gets its own Python, so your system Python is untouched.
+Re-run the same line to update.
 
 ```sh
-agentmon            # open the dashboard
-agentmon stats      # quick summary without the TUI
-agentmon --demo     # try it on generated sample data
-agentmon doctor     # which harnesses were found, and where
+mntr                # open the dashboard (same as `agentmon`)
+mntr stats          # quick summary without the TUI
+mntr --demo         # try it on generated sample data
+mntr doctor         # which harnesses were found, and where
 ```
 
-From a checkout: `./install.sh`, or `uv tool install --from . agentmon`.
+From a checkout: `./install.sh` (or `.\install.ps1`).
+
+## Uninstall (one line)
+
+**macOS / Linux**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Vasiniks/monitoring/main/uninstall.sh | sh
+```
+
+**Windows (PowerShell)**
+
+```powershell
+irm https://raw.githubusercontent.com/Vasiniks/monitoring/main/uninstall.ps1 | iex
+```
+
+Removes `agentmon` / `mntr`, the index cache and agentmon's config (settings and
+account names). The Claude Code, OpenCode, Codex, … logs it reads are never touched,
+and uv stays installed.
 
 ## What you get
 
