@@ -24,7 +24,7 @@ claude_dirs = []
 
 # Friendly names for accounts. Keys are shown in the Accounts tab (press `e` there to rename).
 [labels]
-# "claude:00000000-0000-0000-0000-000000000001" = "personal max"
+# "claude:00000000-0000-0000-0000-000000000000" = "personal max"
 
 # Price overrides in USD per million tokens.
 # [pricing."my-model"]
