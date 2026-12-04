@@ -1,0 +1,102 @@
+"""User configuration: ``config.toml`` (hand-edited) + ``labels.json`` (written by the UI)."""
+
+from __future__ import annotations
+
+import json
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import paths, pricing
+
+DEFAULT_TOML = """\
+# agentmon configuration
+# Everything is optional; agentmon auto-discovers harness data.
+
+# Seconds between background refreshes in the TUI.
+refresh_seconds = 10
+
+# Harnesses to skip entirely, e.g. ["muse", "antigravity"]
+disabled = []
+
+# Extra Claude Code config dirs (one per account), in addition to ~/.claude and ~/.claude-*
+claude_dirs = []
+
+# Friendly names for accounts. Keys are shown in the Accounts tab (press `e` there to rename).
+[labels]
+# "claude:00000000-0000-0000-0000-000000000001" = "personal max"
+
+# Price overrides in USD per million tokens.
+# [pricing."my-model"]
+# input = 1.0
+# output = 4.0
+# cache_read = 0.1
+# cache_write = 1.25
+"""
+
+
+@dataclass
+class Config:
+    refresh_seconds: int = 10
+    disabled: set[str] = field(default_factory=set)
+    claude_dirs: list[Path] = field(default_factory=list)
+    labels: dict[str, str] = field(default_factory=dict)
+    pricing: dict[str, dict] = field(default_factory=dict)
+
+    @property
+    def config_path(self) -> Path:
+        return paths.config_dir() / "config.toml"
+
+    @property
+    def labels_path(self) -> Path:
+        return paths.config_dir() / "labels.json"
+
+    def set_label(self, account_key: str, label: str) -> None:
+        label = label.strip()
+        if label:
+            self.labels[account_key] = label
+        else:
+            self.labels.pop(account_key, None)
+        ui = {}
+        try:
+            ui = json.loads(self.labels_path.read_text("utf-8"))
+        except (OSError, ValueError):
+            pass
+        if label:
+            ui[account_key] = label
+        else:
+            ui.pop(account_key, None)
+        self.labels_path.parent.mkdir(parents=True, exist_ok=True)
+        self.labels_path.write_text(json.dumps(ui, indent=2, sort_keys=True), "utf-8")
+
+
+def load() -> Config:
+    cfg = Config()
+    path = cfg.config_path
+    data: dict = {}
+    try:
+        data = tomllib.loads(path.read_text("utf-8"))
+    except FileNotFoundError:
+        pass
+    except (OSError, tomllib.TOMLDecodeError):
+        data = {}
+    cfg.refresh_seconds = max(2, int(data.get("refresh_seconds", 10) or 10))
+    cfg.disabled = {str(x).lower() for x in data.get("disabled", []) or []}
+    cfg.claude_dirs = [Path(str(p)).expanduser() for p in data.get("claude_dirs", []) or []]
+    cfg.labels = {str(k): str(v) for k, v in (data.get("labels") or {}).items()}
+    try:
+        ui = json.loads(cfg.labels_path.read_text("utf-8"))
+        cfg.labels.update({str(k): str(v) for k, v in ui.items()})
+    except (OSError, ValueError):
+        pass
+    cfg.pricing = data.get("pricing") or {}
+    pricing.set_overrides(cfg.pricing)
+    return cfg
+
+
+def write_default() -> Path:
+    path = paths.config_dir() / "config.toml"
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(DEFAULT_TOML, "utf-8")
+    return path

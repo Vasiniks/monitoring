@@ -1,0 +1,28 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agentmon"
+version = "0.1.0"
+description = "Fullscreen, clickable TUI that monitors Claude Code, OpenCode, Codex, Muse, Gemini/Qwen and Antigravity across accounts"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+dependencies = [
+  "textual>=1.0",
+  "orjson>=3.9",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-asyncio>=0.23"]
+
+[project.scripts]
+agentmon = "agentmon.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agentmon"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
