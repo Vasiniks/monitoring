@@ -1,0 +1,391 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>agentmon — SPARK</title>
+<style>
+html,body{margin:0;height:100%;background:#05080E;overflow:hidden}
+#wrap{display:flex;align-items:center;justify-content:center;height:100%;width:100%}
+canvas{display:block}
+</style>
+<script src="../shared/data.js"></script>
+</head><body><div id="wrap"><canvas id="c"></canvas></div>
+<script>
+const COLS=180, ROWS=52;
+const PAL={
+ bg:'#0B0F17', panel:'#0F1420', panel2:'#141C2B',
+ text:'#D7DCE6', muted:'#8A94A8', dim:'#34405C', dim2:'#1E293E', bright:'#F4F6FA',
+ accent:'#FF7A59', accent2:'#FF9C7F', good:'#3DDC84', warn:'#F5C26B', bad:'#FF6B6B',
+ claude:'#E8875F', opencode:'#5AB0F6', codex:'#19C39B', cursor:'#B392FF', gemini:'#4C8DF6'
+};
+const HARNESS_ORDER=['claude','opencode','muse','codex','gemini'];
+const HARNESS_LABEL={claude:'Claude',opencode:'OpenCode',muse:'Muse',codex:'Codex',gemini:'Gemini'};
+let harnessFilter='all', range='30d', tab='dashboard', dailyMode=true, frame=0, animPieProgress=1, helpOpen=false, selectedSession=0;
+(function(){
+ const p=new URLSearchParams(location.search);
+ const h=location.hash.match(/tab=(\w+)/);
+ if(h) tab=h[1];
+ if(p.get('tab')) tab=p.get('tab');
+ if(p.get('harness')&&p.get('harness')!=='all') harnessFilter=p.get('harness');
+ if(p.get('range')) range=p.get('range');
+})();
+const D=window.AGENTMON_DEMO, fmtT=D.fmtTokens, fmtC=D.fmtCost;
+const canvas=document.getElementById('c'), ctx=canvas.getContext('2d');
+let cellW_d=0, cellH_d=0, fontPx=0, grid=[];
+const dpr=()=>window.devicePixelRatio||1;
+function resetGrid(){grid=[];for(let y=0;y<ROWS;y++){let r=[];for(let x=0;x<COLS;x++)r.push({ch:' ',fg:PAL.text,bg:PAL.bg,bold:false});grid.push(r);}}
+function put(x,y,text,fg,bg,bold){if(y<0||y>=ROWS)return;fg=fg||PAL.text;bg=bg||PAL.bg;let cx=x;for(let i=0;i<text.length;i++){if(cx<0){cx++;continue;}if(cx>=COLS)break;grid[y][cx]={ch:text[i],fg,bg,bold:!!bold};cx++;}}
+function putTrunc(x,y,w,text,fg,bg,bold){if(w<=0)return;let t=text;if(t.length>w){if(w>1)t=t.slice(0,w-1)+'…';else t=t.slice(0,w);}put(x,y,t,fg,bg,bold);}
+function fillCellRect(x,y,w,h,bg){for(let yy=y;yy<y+h&&yy<ROWS;yy++)for(let xx=x;xx<x+w&&xx<COLS;xx++){if(xx<0||yy<0)continue;grid[yy][xx]={ch:' ',fg:PAL.text,bg, bold:false};}}
+function box(x,y,w,h,fg,bg,title){fg=fg||PAL.dim;bg=bg||PAL.bg;fillCellRect(x,y,w,h,bg);
+ for(let i=1;i<w-1;i++){put(x+i,y,'─',fg,bg); put(x+i,y+h-1,'─',fg,bg);}
+ for(let i=1;i<h-1;i++){put(x,y+i,'│',fg,bg); put(x+w-1,y+i,'│',fg,bg);}
+ put(x,y,'╭',fg,bg); put(x+w-1,y,'╮',fg,bg); put(x,y+h-1,'╰',fg,bg); put(x+w-1,y+h-1,'╯',fg,bg);
+ if(title){put(x+2,y,' '+title+' ',PAL.muted,bg);}
+}
+const B7={
+ '0':["01110","10001","10011","10101","11001","10001","01110"],
+ '1':["00100","01100","00100","00100","00100","00100","01110"],
+ '2':["01110","10001","00001","00010","00100","01000","11111"],
+ '3':["01110","10001","00001","00110","00001","10001","01110"],
+ '4':["00010","00110","01010","10010","11111","00010","00010"],
+ '5':["11111","10000","11110","00001","00001","10001","01110"],
+ '6':["01110","10000","10000","11110","10001","10001","01110"],
+ '7':["11111","00001","00010","00100","01000","01000","01000"],
+ '8':["01110","10001","10001","01110","10001","10001","01110"],
+ '9':["01110","10001","10001","01111","00001","00001","01110"],
+ '.':["00000","00000","00000","00000","00000","01100","01100"],
+ 'B':["11110","10001","10001","11110","10001","10001","11110"],
+ 'M':["10001","11011","10101","10101","10001","10001","10001"],
+ 'K':["10001","10010","10100","11000","10100","10010","10001"],
+};
+function drawBigNumber(x,y,str,fg,accentFg){
+ let cx=x;
+ for(let ci=0;ci<str.length;ci++){
+  let ch=str[ci]; if(ch===' '){cx+=2;continue;}
+  let bmp=B7[ch]; if(!bmp){cx+=6;continue;}
+  let col=/[BMK]/.test(ch)?accentFg:fg;
+  for(let r=0;r<4;r++){
+   let pr1=r*2, pr2=r*2+1;
+   for(let c=0;c<5;c++){
+    let top=pr1<7&&bmp[pr1][c]==='1', bot=pr2<7&&bmp[pr2][c]==='1';
+    let out=top&&bot?'█': top?'▀': bot?'▄':' ';
+    if(out!==' ') put(cx+c,y+r,out,col,PAL.panel);
+   }
+  }
+  cx+=7;
+ }
+}
+function drawBrailleDonutClean(ox,oy,donutW,donutH,shares,colors){
+ // donut area: ox,oy top-left, donutW,donutH cells reserved purely for donut
+ const cellsW=donutW, cellsH=donutH;
+ const totalDotCols=cellsW*2, totalDotRows=cellsH*4;
+ const boxPxW=cellsW*cellW_d, boxPxH=cellsH*cellH_d;
+ const cxPx=boxPxW/2, cyPx=boxPxH/2;
+ const maxRPx=Math.min(boxPxW,boxPxH)/2 * 0.92;
+ const innerRPx=maxRPx*0.46;
+ let total=shares.reduce((s,v)=>s+v,0)||1;
+ let ranges=[],a=-Math.PI/2;
+ for(let i=0;i<shares.length;i++){let b=a+(shares[i]/total)*2*Math.PI; ranges.push({s:a,e:b,color:colors[i]}); a=b;}
+ for(let by=0;by<cellsH;by++){
+  for(let bx=0;bx<cellsW;bx++){
+   let bits=0,cnt={};
+   const dotPos=[[0,0],[0,1],[0,2],[1,0],[1,1],[1,2],[0,3],[1,3]];
+   const dotToBit=[0x01,0x02,0x04,0x40,0x08,0x10,0x20,0x80];
+   for(let d=0;d<8;d++){
+    let dc=bx*2+dotPos[d][0], dr=by*4+dotPos[d][1];
+    let px=(dc+0.5)*(boxPxW/totalDotCols), py=(dr+0.5)*(boxPxH/totalDotRows);
+    let rx=px-cxPx, ry=py-cyPx;
+    let dist=Math.sqrt(rx*rx+ry*ry);
+    if(dist>maxRPx || dist<innerRPx) continue;
+    let ang=Math.atan2(ry,rx);
+    let norm=(ang+Math.PI/2+2*Math.PI)%(2*Math.PI);
+    if(animPieProgress<1 && norm>animPieProgress*2*Math.PI) continue;
+    for(let ri=0;ri<ranges.length;ri++){
+     let s=(ranges[ri].s+Math.PI/2+2*Math.PI)%(2*Math.PI);
+     let e=(ranges[ri].e+Math.PI/2+2*Math.PI)%(2*Math.PI);
+     let inside=e>=s ? (norm>=s && norm<e) : (norm>=s || norm<e);
+     if(inside){bits|=dotToBit[d]; cnt[ri]=(cnt[ri]||0)+1; break;}
+    }
+   }
+   if(bits){
+    let pop=0,tmp=bits; while(tmp){pop+=tmp&1; tmp>>=1;}
+    if(pop<2) continue;
+    let best=-1,bC=-1; for(let k in cnt) if(cnt[k]>bC){bC=cnt[k]; best=k;}
+    put(ox+bx, oy+by, String.fromCodePoint(0x2800+bits), best>=0?ranges[best].color:PAL.dim, PAL.bg);
+   }
+  }
+ }
+}
+
+function filteredModels(){return harnessFilter==='all'?D.models:D.models.filter(m=>m.harness===harnessFilter);}
+function getDailySlice(){return D.daily.slice(-({'24h':1,'7d':7,'30d':30,'90d':90,'all':365}[range]||30));}
+function getHourlySlice(){let n={'24h':24,'7d':48,'30d':72,'90d':96,'all':168}[range]||24;return D.hourly.slice(-n);}
+
+function renderTop(){
+ fillCellRect(0,0,COLS,2,PAL.panel);
+ put(1,0,' ◆ agentmon ',PAL.bright,PAL.panel,true);
+ const tabs=['dashboard','sessions','accounts','devices','models','projects'];
+ let tx=13;
+ for(let i=0;i<tabs.length;i++){let label=tabs[i][0].toUpperCase()+tabs[i].slice(1); let sel=tab===tabs[i]; let txt=` ${i+1}:${label} `; put(tx,0,txt, sel?PAL.bg:PAL.muted, sel?PAL.bright:PAL.panel, sel); tx+=txt.length+1;}
+ put(COLS-(String(D.summary.liveSessions)+' live · synced 1m ago').length-4,0,` ⬤ ${D.summary.liveSessions} live · synced 1m ago `,PAL.good,PAL.panel);
+ fillCellRect(0,1,COLS,1,PAL.panel2);
+ let fx=1;
+ for(let h of ['all',...HARNESS_ORDER]){let label=h==='all'?'All':HARNESS_LABEL[h]; let sel=harnessFilter===h; let txt=sel?`[${label}] `: ` ${label}  `; let hc=h==='all'?null:D.harnesses.find(x=>x.id===h).color; put(fx,1,txt, sel?PAL.bg:(hc||PAL.muted), sel?(hc||PAL.bright):PAL.panel2, sel); fx+=txt.length;}
+ fx+=1;
+ for(let r of ['24h','7d','30d','90d','all']){let sel=range===r; let txt=sel?`[${r}] `: ` ${r}  `; put(fx,1,txt, sel?PAL.bright:PAL.dim, PAL.panel2, sel); fx+=txt.length;}
+ put(fx+1,1,'device:all ▼  / search',PAL.dim,PAL.panel2);
+}
+
+function renderDashboard(){
+ const leftW=COLS-38, railX=COLS-37, railInnerW=35;
+ box(0,3,leftW,11,PAL.dim,PAL.panel,' ALL-TIME TOKENS '+(harnessFilter!=='all'?'· '+harnessFilter.toUpperCase():''));
+ let allTokens=harnessFilter==='all'?D.summary.allTimeTokens:(D.harnesses.find(h=>h.id===harnessFilter)?.allTime||0);
+ drawBigNumber(3,4,fmtT(allTokens),PAL.bright,PAL.accent);
+ put(38,4,`since ${D.summary.since} · ${D.summary.sessionsAllTime} sessions · ${D.devices.length} devices · ~${fmtC(D.summary.allTimeCost)}`,PAL.muted,PAL.panel);
+ put(38,5,`last ${range}: ${fmtT(harnessFilter==='all'?D.summary.last30d:D.daily.slice(-30).reduce((s,d)=>s+(d.byHarness[harnessFilter]||0),0))} · 24h:${fmtT(D.summary.last24h)} · cost today $${D.summary.costToday}`,PAL.dim,PAL.panel);
+ let splits=harnessFilter==='all'?D.harnesses.map(h=>({id:h.id,label:h.id,val:h.allTime,color:h.color})) : filteredModels().map(mm=>({id:mm.id,label:mm.id.replace(/.*-/,'').slice(0,8),val:mm.allTime,color:D.harnesses.find(h=>h.id===mm.harness)?.color||PAL.muted}));
+ let totalSplit=splits.reduce((s,x)=>s+x.val,0);
+ // bar uses █ full block via fill but we put as block char for gap-free draw (fillRect will cover?)
+ let barX=2, barY=10, barW=leftW-4, acc=0;
+ for(let si=0;si<splits.length;si++){let w=Math.max(1,Math.round((splits[si].val/totalSplit)*barW)); if(si===splits.length-1) w=barW-acc; fillCellRect(barX+acc,barY,w,1,splits[si].color); acc+=w;}
+ let lx=2; for(let s of splits){let txt=` ${s.label} ${fmtT(s.val)} `; if(lx+txt.length>leftW-1) break; putTrunc(lx,11,txt.length,txt,s.color,PAL.panel); lx+=txt.length+1;}
+
+ // SPLIT - donut left, legend right separated
+ box(0,15,62,24,PAL.dim,PAL.bg,' SPLIT · '+range+' ');
+ // donut occupies left 28 cells, height 20 cells
+ drawBrailleDonutClean(2,17,26,20, splits.map(s=>s.val), splits.map(s=>s.color));
+ // legend starts at x=30 clearly outside donut (donut ends at x=2+26=28)
+ let py=17;
+ for(let i=0;i<splits.length;i++){
+  let pct=((splits[i].val/totalSplit)*100).toFixed(1);
+  // full legend "claude 79.9% 38.9B"
+  let txt=`● ${splits[i].label.padEnd(10)} ${pct.padStart(5)}%  ${fmtT(splits[i].val)}`;
+  putTrunc(30,py,30,txt,splits[i].color,PAL.bg);
+  py+=3; if(py>35) break;
+ }
+ put(30,py+1,`cost ${fmtC(D.summary.allTimeCost)} est.`,PAL.dim,PAL.bg);
+
+ // ACTIVITY
+ box(63,15,leftW-63,24,PAL.dim,PAL.bg,' ACTIVITY · '+(dailyMode?'tokens/day':'tokens/hour')+' [d] ');
+ {
+  let data=dailyMode?getDailySlice():getHourlySlice();
+  let max=Math.max(...data.map(d=>d.total),1);
+  let chartXo=65, chartYo=17, chartWi=leftW-63-4, chartHi=16;
+  put(chartXo,chartYo,`${fmtT(max).padStart(6)} ┤`,PAL.dim,PAL.bg);
+  put(chartXo,chartYo+chartHi/2|0,`${fmtT(max/2).padStart(6)} ┤`,PAL.dim,PAL.bg);
+  put(chartXo,chartYo+chartHi-1,`${'0'.padStart(6)} ┼`,PAL.dim,PAL.bg);
+  let usableW=chartWi-10, bars=data.length, step=Math.max(1,usableW / Math.max(1,bars));
+  let hMap={claude:PAL.claude,opencode:PAL.opencode,muse:PAL.cursor,codex:PAL.codex,gemini:PAL.gemini};
+  for(let i=0;i<bars;i++){
+   let d=data[i], bx=chartXo+8+Math.floor(i*step); if(bx>=chartXo+chartWi-1) continue;
+   let bh=Math.max(1,Math.ceil((d.total/max)*chartHi)), accH=0;
+   if(harnessFilter==='all'){
+    for(let hk of HARNESS_ORDER){let v=d.byHarness[hk]||0; let hh=Math.round((v/d.total)*bh)||0; if(v>10&&hh===0) hh=1;
+     for(let yy=0;yy<hh;yy++){let cy=chartYo+chartHi-1-(accH+yy); if(cy>=chartYo) put(bx,cy,'█',hMap[hk],PAL.bg);} accH+=hh;}
+   } else {let col=D.harnesses.find(h=>h.id===harnessFilter)?.color||PAL.accent; for(let yy=0;yy<bh;yy++) put(bx,chartYo+chartHi-1-yy,'█',col,PAL.bg);}
+  }
+  let first=data[0]?.date?.slice(5)||'', last=data[data.length-1]?.date?.slice(5)||'now';
+  put(chartXo+8,chartYo+chartHi,`${first}`,PAL.dim,PAL.bg);
+  put(chartXo+8+usableW-last.length,chartYo+chartHi,`${last}`,PAL.dim,PAL.bg);
+  put(chartXo+8,chartYo+chartHi+1,`stacked:${harnessFilter==='all'?'harness':'model'} range:${range}`,PAL.dim2,PAL.bg);
+ }
+
+ // bottom panels - keep single box but clearer
+ box(0,40,leftW,11,PAL.dim,PAL.bg,' TOP MODELS · TOP PROJECTS ');
+ {
+  let mods=filteredModels().slice(0,5); let maxM=Math.max(...mods.map(m=>m.allTime),1);
+  for(let i=0;i<mods.length;i++){let mm=mods[i]; let bar=Math.round((mm.allTime/maxM)*18); let col=D.harnesses.find(h=>h.id===mm.harness)?.color||PAL.muted;
+   putTrunc(2,41+i*2, Math.floor(leftW/2)-2, ` ${mm.id.padEnd(18)} ${'━'.repeat(bar)} ${fmtT(mm.allTime)}`, PAL.text,PAL.bg);
+   for(let b=0;b<bar;b++) put(21+b,41+i*2,'━',col,PAL.bg);}
+  let projs=D.projects.slice(0,5); let maxP=Math.max(...projs.map(p=>p.allTime),1);
+  for(let i=0;i<projs.length;i++){let pp=projs[i]; let bar=Math.round((pp.allTime/maxP)*14); let xOff=Math.floor(leftW/2)+2;
+   putTrunc(xOff,41+i*2, leftW - xOff -2, ` ${pp.id.padEnd(10)} ${'━'.repeat(bar)} ${fmtT(pp.allTime)}`, PAL.text,PAL.bg);
+   for(let b=0;b<bar;b++) put(xOff+12+b,41+i*2,'━',PAL.accent,PAL.bg);
+  }
+ }
+
+ // RIGHT RAIL
+ box(railX,3,37,11,PAL.dim,PAL.panel,' LIVE NOW · 3 ');
+ {let lives=D.sessions.filter(s=>s.status==='live').slice(0,3);
+  for(let i=0;i<lives.length;i++){let s=lives[i]; let col=D.harnesses.find(h=>h.id===s.harness)?.color||PAL.good; let pul=frame%20<10?'●':'○';
+   putTrunc(railX+1,5+i*3,railInnerW,` ${pul} ${s.harness.slice(0,6)} ${s.project} ${s.lastActivitySecAgo}s`,col,PAL.panel,true);
+   putTrunc(railX+2,6+i*3,railInnerW-1,` ${s.title}`,PAL.muted,PAL.panel);
+  }}
+ box(railX,15,37,11,PAL.dim,PAL.bg,' QUOTAS ');
+ {
+  fillCellRect(railX+1,17,35,9,PAL.bg);
+  let qs=D.quotas.slice(0,3);
+  for(let i=0;i<qs.length;i++){let q=qs[i]; let pct=q.usedPct; let barLen=18; let used=Math.round((pct/100)*barLen); let col=pct>80?PAL.bad:pct>60?PAL.warn:PAL.good; let y=17+i*3;
+   putTrunc(railX+1,y,railInnerW,` ${q.account.slice(0,8)} ${q.window}`,PAL.muted,PAL.bg);
+   for(let b=0;b<barLen;b++) put(railX+1+b,y+1, b<used?'━':'─', b<used?col:PAL.dim2, PAL.bg);
+   putTrunc(railX+1+barLen+1,y+1,8,` ${(100-pct)}%`,col,PAL.bg);
+   putTrunc(railX+1,y+2,railInnerW-1,`  resets ${q.resetsIn}`,PAL.dim,PAL.bg);
+  }
+ }
+ box(railX,27,37,9,PAL.dim,PAL.bg,' ALERTS ');
+ {let yy=29;
+  for(let a of D.alerts){
+   if(yy>=27+9-1) break;
+   let col=a.kind==='QUOTA'?PAL.warn:a.kind==='SPEND'?PAL.accent:PAL.muted;
+   let full=`${a.kind} ${a.text}`;
+   let words=full.split(' '); let l1='', rest='';
+   let cur='';
+   for(let wi=0;wi<words.length;wi++){
+    let w=words[wi];
+    if((cur+' '+w).trim().length <= 33){ cur=(cur?cur+' ':'')+w; }
+    else { l1=cur; rest=words.slice(wi).join(' '); break; }
+   }
+   if(!l1) l1=cur;
+   putTrunc(railX+1,yy,34,l1,col,PAL.bg,true); yy++;
+   if(rest && yy<27+9-1){
+    if(rest.length>33) rest=rest.slice(0,32)+'…';
+    putTrunc(railX+1,yy,34,rest,PAL.dim,PAL.bg); yy++;
+   }
+   yy++;
+  }}
+ // DEVICES - ensure all 3 fit, height 15
+ box(railX,37,37,14,PAL.dim,PAL.bg,' DEVICES · OneDrive ');
+ {for(let i=0;i<D.devices.length;i++){let dvc=D.devices[i]; let y=39+i*4; if(y+3>=37+14) break; let dot=dvc.online?'●':'○'; let col=dvc.online?PAL.good:PAL.muted;
+   putTrunc(railX+1,y,railInnerW,` ${dot} ${dvc.id.padEnd(10)} ${fmtT(dvc.allTime)}`,col,PAL.bg,true);
+   putTrunc(railX+1,y+1,railInnerW,`   ${dvc.status}`,PAL.dim,PAL.bg);
+   let w=Math.round((dvc.allTime/D.devices[0].allTime)*22); for(let b=0;b<w&&b<railInnerW;b++) put(railX+2+b,y+2,'━',col,PAL.bg);
+  }}
+}
+
+function renderSessions(){
+ box(0,3,COLS-38,48,PAL.dim,PAL.bg,' '+D.sessions.filter(s=>harnessFilter==='all'||s.harness===harnessFilter).length+' SESSIONS ');
+ {let sess=D.sessions.filter(s=> harnessFilter==='all'||s.harness===harnessFilter).slice(0,32);
+  for(let i=0;i<sess.length;i++){let s=sess[i]; let sel=i===selectedSession; let col=D.harnesses.find(h=>h.id===s.harness)?.color||PAL.text; let liveMark=s.status==='live'?(frame%10<5?'●':'◐'):' ';
+   let line=` ${sel?'›':' '} ${liveMark} ${s.harness.padEnd(5)} ${s.account.slice(0,11).padEnd(12)} ${s.title.slice(0,23).padEnd(24)} ${s.project.padEnd(7)} ${s.model.slice(0,12).padEnd(13)} ${s.device.padEnd(7)} ${(s.status==='live'?'live':s.startedMinAgo+'m').padStart(4)} ${fmtT(s.tokens).padStart(6)}`; put(1,6+i,line, sel?PAL.bright:col, sel?PAL.panel2:PAL.bg, sel);}}
+ let rx=COLS-36; box(rx,3,36,48,PAL.dim,PAL.panel,' SESSION · esc ');
+ {let s=D.sessions[selectedSession]||D.sessions[0]; put(rx+2,5,s.title.slice(0,30),PAL.bright,PAL.panel,true); put(rx+2,6,` ● ${s.harness} · ${s.account.slice(0,20)}`,PAL.muted,PAL.panel); put(rx+2,7,` ${s.project} · ${s.device} · ${s.startedMinAgo}m`,PAL.dim,PAL.panel); put(rx+2,9,` TOKENS ${fmtT(s.tokens)}  COST ${fmtC(s.cost)}`,PAL.text,PAL.panel);}
+}
+function renderAccounts(){box(0,3,COLS,48,PAL.dim,PAL.bg,' ACCOUNTS '); let x=2,y=5; for(let acc of D.accounts){ if(harnessFilter!=='all'&&acc.harness!==harnessFilter) continue; box(x,y,42,12,PAL.dim,PAL.panel,` ${acc.label} `); let col=D.harnesses.find(h=>h.id===acc.harness)?.color||PAL.text; put(x+2,y+2,` ${acc.harness} · ${acc.plan} · ${fmtT(acc.allTime)}`,col,PAL.panel); x+=44; if(x+42>COLS-2){x=2;y+=13;}}}
+function renderDevices(){box(0,3,COLS,48,PAL.dim,PAL.bg,' DEVICES '); box(88,3,COLS-88,48,PAL.dim,PAL.bg,' SYNC ');}
+function renderModels(){box(0,3,COLS,48,PAL.dim,PAL.bg,' MODELS ');}
+function renderProjects(){box(0,3,COLS,48,PAL.dim,PAL.bg,' PROJECTS ');}
+function renderHelp(){fillCellRect(18,6,144,38,PAL.panel); box(18,6,144,38,PAL.bright,PAL.panel,' HELP ');}
+
+function render(){resetGrid();renderTop();if(tab==='dashboard')renderDashboard();else if(tab==='sessions')renderSessions();else if(tab==='accounts')renderAccounts();else if(tab==='devices')renderDevices();else if(tab==='models')renderModels();else if(tab==='projects')renderProjects();if(helpOpen)renderHelp();
+ for(let i=0;i<COLS;i++) put(i,ROWS-1,'─',PAL.dim2,PAL.bg);
+ put(1,ROWS-1,' 1-6 tabs  h harness  t range  d daily/hourly  j/k move  / search  ? help  q quit',PAL.dim,PAL.bg);
+ drawToCanvas();}
+
+function isBox(ch){return '─│╭╮╰╯'.includes(ch);}
+function isBlock(ch){return '█▉▊▋▌▍▎▏▁▂▃▄▅▆▇▀▄●○◐━'.includes(ch);}
+function isBraille(ch){let c=ch.codePointAt(0);return c>=0x2800&&c<=0x28FF;}
+
+function drawToCanvas(){
+ let winW=window.innerWidth, winH=window.innerHeight;
+ let DPR=dpr();
+ // available device pixels (minus 16px margin)
+ let availW_d=Math.max(1, Math.floor((winW-16)*DPR));
+ let availH_d=Math.max(1, Math.floor((winH-16)*DPR));
+ // Compute cell size in device pixels that fits both dimensions
+ // Try to use width to fill, but also fit height
+ let cellW_d_try=Math.floor(availW_d / COLS);
+ let cellH_d_try=Math.floor(availH_d / ROWS);
+ // enforce aspect ~1.85 height = width*1.85
+ let cellW_byH=Math.floor(cellH_d_try/1.85);
+ let cw_d=Math.min(cellW_d_try, cellW_byH);
+ cw_d=Math.max(3, cw_d); // min 3 device px
+ let ch_d=Math.floor(cw_d*1.85);
+ ch_d=Math.max(4,ch_d);
+ // If height still overflows, shrink
+ if(ch_d*ROWS > availH_d){ ch_d=Math.floor(availH_d/ROWS); cw_d=Math.floor(ch_d/1.85); }
+ // snap to integer
+ cellW_d=cw_d; cellH_d=ch_d;
+ let fontPx_d=Math.floor(ch_d*0.68);
+ fontPx=Math.round(fontPx_d/DPR);
+ // canvas size in device pixels
+ canvas.width=COLS*cellW_d;
+ canvas.height=ROWS*cellH_d;
+ canvas.style.width=(COLS*cellW_d/DPR)+'px';
+ canvas.style.height=(ROWS*cellH_d/DPR)+'px';
+ // draw directly in device pixel space (no transform, integer coords)
+ ctx.setTransform(1,0,0,1,0,0);
+ ctx.fillStyle=PAL.bg;
+ ctx.fillRect(0,0,canvas.width,canvas.height);
+ // pre-set font for text measurement but we will draw fillRects for blocks
+ ctx.textBaseline='top';
+ // draw backgrounds per cell that differ from bg
+ for(let y=0;y<ROWS;y++){
+  for(let x=0;x<COLS;x++){
+   let g=grid[y][x];
+   if(g.bg!==PAL.bg){ ctx.fillStyle=g.bg; ctx.fillRect(x*cellW_d, y*cellH_d, cellW_d, cellH_d); }
+  }
+ }
+ // draw characters
+ for(let y=0;y<ROWS;y++){
+  for(let x=0;x<COLS;x++){
+   let g=grid[y][x]; if(g.ch===' '||g.ch==='') continue;
+   let px=x*cellW_d, py=y*cellH_d;
+   let ch=g.ch;
+   ctx.fillStyle=g.fg;
+   if(ch==='█'){
+    ctx.fillRect(px,py,cellW_d,cellH_d);
+   } else if(ch==='▉'){ ctx.fillRect(px,py,Math.ceil(cellW_d*0.75),cellH_d); }
+   else if(ch==='▊'){ ctx.fillRect(px,py,Math.ceil(cellW_d*0.66),cellH_d); }
+   else if(ch==='▋'||ch==='▌'){ ctx.fillRect(px,py,Math.ceil(cellW_d*0.5),cellH_d); }
+   else if(ch==='▍'){ ctx.fillRect(px,py,Math.ceil(cellW_d*0.33),cellH_d); }
+   else if(ch==='▎'){ ctx.fillRect(px,py,Math.ceil(cellW_d*0.25),cellH_d); }
+   else if(ch==='▏'){ ctx.fillRect(px,py,Math.ceil(cellW_d*0.15),cellH_d); }
+   else if(ch==='▀'){ ctx.fillRect(px,py,cellW_d,Math.ceil(cellH_d*0.5)); }
+   else if(ch==='▄'){ ctx.fillRect(px,py+Math.floor(cellH_d*0.5),cellW_d,Math.ceil(cellH_d*0.5)); }
+   else if(ch==='▁'){ ctx.fillRect(px,py+Math.floor(cellH_d*0.85),cellW_d,Math.ceil(cellH_d*0.15)); }
+   else if(ch==='▂'){ ctx.fillRect(px,py+Math.floor(cellH_d*0.75),cellW_d,Math.ceil(cellH_d*0.25)); }
+   else if(ch==='▃'){ ctx.fillRect(px,py+Math.floor(cellH_d*0.6),cellW_d,Math.ceil(cellH_d*0.4)); }
+   else if(ch==='▅'){ ctx.fillRect(px,py+Math.floor(cellH_d*0.35),cellW_d,Math.ceil(cellH_d*0.65)); }
+   else if(ch==='▆'){ ctx.fillRect(px,py+Math.floor(cellH_d*0.2),cellW_d,Math.ceil(cellH_d*0.8)); }
+   else if(ch==='▇'){ ctx.fillRect(px,py+Math.floor(cellH_d*0.1),cellW_d,Math.ceil(cellH_d*0.9)); }
+   else if(ch==='─'){ let t=Math.max(1,Math.floor(cellH_d*0.12)); ctx.fillRect(px, py+Math.floor(cellH_d/2)-Math.floor(t/2), cellW_d, t); }
+   else if(ch==='━'){ let t=Math.max(2,Math.floor(cellH_d*0.22)); ctx.fillRect(px, py+Math.floor(cellH_d/2)-Math.floor(t/2), cellW_d, t); }
+   else if(ch==='│'){ let t=Math.max(1,Math.floor(cellW_d*0.15)); ctx.fillRect(px+Math.floor(cellW_d/2)-Math.floor(t/2), py, t, cellH_d); }
+   else if(ch==='╭'){ let t=Math.max(1,Math.floor(cellW_d*0.14)); ctx.fillRect(px, py+cellH_d-t, cellW_d, t); ctx.fillRect(px+cellW_d-t, py, t, cellH_d); }
+   else if(ch==='╮'){ let t=Math.max(1,Math.floor(cellW_d*0.14)); ctx.fillRect(px, py+cellH_d-t, cellW_d, t); ctx.fillRect(px, py, t, cellH_d); }
+   else if(ch==='╰'){ let t=Math.max(1,Math.floor(cellW_d*0.14)); ctx.fillRect(px, py, cellW_d, t); ctx.fillRect(px+cellW_d-t, py, t, cellH_d); }
+   else if(ch==='╯'){ let t=Math.max(1,Math.floor(cellW_d*0.14)); ctx.fillRect(px, py, cellW_d, t); ctx.fillRect(px, py, t, cellH_d); }
+   else if(isBraille(ch)){
+    let cp=ch.codePointAt(0)-0x2800;
+    let dw=cellW_d/2, dh=cellH_d/4;
+    const map=[[0,0,0x01],[0,1,0x02],[0,2,0x04],[0,3,0x40],[1,0,0x08],[1,1,0x10],[1,2,0x20],[1,3,0x80]];
+    for(let [cx,cy,bit] of map) if(cp&bit){
+     ctx.fillRect(Math.floor(px+cx*dw+dw*0.18), Math.floor(py+cy*dh+dh*0.18), Math.max(1,Math.floor(dw*0.64)), Math.max(1,Math.floor(dh*0.64)));
+    }
+   }
+   else if(ch==='●'){ let r=Math.min(cellW_d,cellH_d)*0.30; ctx.beginPath(); ctx.arc(px+cellW_d/2, py+cellH_d/2, r,0,Math.PI*2); ctx.fill(); }
+   else if(ch==='○'){ let r=Math.min(cellW_d,cellH_d)*0.26; ctx.strokeStyle=g.fg; ctx.lineWidth=Math.max(1,Math.floor(DPR)); ctx.beginPath(); ctx.arc(px+cellW_d/2, py+cellH_d/2, r,0,Math.PI*2); ctx.stroke(); }
+   else if(ch==='◐'){ let r=Math.min(cellW_d,cellH_d)*0.26; ctx.beginPath(); ctx.arc(px+cellW_d/2, py+cellH_d/2, r,0,Math.PI*2); ctx.fill(); ctx.fillStyle=PAL.bg; ctx.beginPath(); ctx.arc(px+cellW_d/2, py+cellH_d/2, r, Math.PI/2, 3*Math.PI/2); ctx.fill(); }
+   else {
+    ctx.fillStyle=g.fg;
+    ctx.font=(g.bold?'bold ':'')+fontPx_d+'px JetBrains Mono, SF Mono, Menlo, Consolas, monospace';
+    ctx.fillText(ch, px+1, py+1);
+   }
+  }
+ }
+}
+
+let last=0; function loop(t){if(!last)last=t; let dt=t-last; if(dt>90){last=t; frame++; if(animPieProgress<1) animPieProgress=Math.min(1,animPieProgress+0.09); render();} requestAnimationFrame(loop);}
+window.addEventListener('keydown',e=>{
+ if(e.key==='?'||(e.key==='/'&&e.shiftKey)){helpOpen=!helpOpen; render(); e.preventDefault(); return;}
+ if(e.key==='Escape'||e.key==='q'){if(helpOpen){helpOpen=false;render();}return;}
+ if(e.key==='h'){let idx=HARNESS_ORDER.indexOf(harnessFilter); if(harnessFilter==='all') harnessFilter=HARNESS_ORDER[0]; else {idx++; if(idx>=HARNESS_ORDER.length) harnessFilter='all'; else harnessFilter=HARNESS_ORDER[idx];} animPieProgress=0; render(); return;}
+ if(e.key==='d'){dailyMode=!dailyMode; render(); return;}
+ if(e.key==='t'){let order=['24h','7d','30d','90d','all']; let i=order.indexOf(range); range=order[(i+1)%order.length]; render(); return;}
+ if(e.key>='1'&&e.key<='6'){const tabs=['dashboard','sessions','accounts','devices','models','projects']; tab=tabs[parseInt(e.key)-1]||tab; render(); return;}
+ if(e.key==='j') selectedSession=Math.min(D.sessions.length-1,selectedSession+1);
+ if(e.key==='k') selectedSession=Math.max(0,selectedSession-1);
+ if(e.key==='ArrowDown'||e.key==='ArrowUp'){ if(e.key==='ArrowDown') selectedSession=Math.min(D.sessions.length-1,selectedSession+1); else selectedSession=Math.max(0,selectedSession-1); if(tab==='sessions') render();}
+});
+canvas.addEventListener('click',e=>{
+ const rect=canvas.getBoundingClientRect();
+ const x=Math.floor((e.clientX-rect.left)/COLS*COLS), y=Math.floor((e.clientY-rect.top)/ROWS*ROWS); // approx
+ // better: use device
+ let dx=e.clientX-rect.left, dy=e.clientY-rect.top;
+ let cx=Math.floor(dx/rect.width*COLS), cy=Math.floor(dy/rect.height*ROWS);
+ if(cy===0){let tx=13; const tabs=['dashboard','sessions','accounts','devices','models','projects']; for(let i=0;i<tabs.length;i++){let label=` ${i+1}:${tabs[i][0].toUpperCase()+tabs[i].slice(1)} `; if(cx>=tx&&cx<tx+label.length){tab=tabs[i]; render(); return;} tx+=label.length+1;}}
+ if(cy===1){let fx=1; for(let h of ['all',...HARNESS_ORDER]){let label=h==='all'?'All':HARNESS_LABEL[h]; let sel=harnessFilter===h; let txt=sel?`[${label}] `: ` ${label}  `; if(cx>=fx&&cx<fx+txt.length){harnessFilter=h; animPieProgress=0; render(); return;} fx+=txt.length;} fx+=1; for(let r of ['24h','7d','30d','90d','all']){let sel=range===r; let txt=sel?`[${r}] `: ` ${r}  `; if(cx>=fx&&cx<fx+txt.length){range=r; render(); return;} fx+=txt.length;}}
+});
+window.addEventListener('resize',()=>render());
+render(); requestAnimationFrame(loop);
+</script></body></html>

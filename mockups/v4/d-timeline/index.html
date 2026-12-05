@@ -1,0 +1,1717 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>agentmon · D · Live timeline</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  html,body{margin:0;height:100%;background:#05070B;overflow:hidden}
+  body{display:flex;align-items:center;justify-content:center}
+  canvas{display:block;outline:none}
+</style>
+</head>
+<body>
+<canvas id="term" tabindex="0" aria-label="agentmon terminal dashboard mockup, live timeline direction. Press ? for keys."></canvas>
+<script src="../shared/data.js"></script>
+<script>
+(function () {
+'use strict';
+const D = window.AGENTMON_DEMO;
+
+/* =====================================================================================
+   1. Terminal grid model: 180 x 52 cells, each with char, fg, bg, bold.
+   ===================================================================================== */
+const COLS = 180, ROWS = 52, N = COLS * ROWS;
+const C = {
+  bg: '#0B0F17', bar: '#0D1220', panel: '#0F1420', panel2: '#121A2A', sel: '#1D2740', track: '#1A2234',
+  text: '#D7DCE6', muted: '#8A94A8', dim: '#56627F', line: '#425072', label: '#6F7B98', grid: '#232C42', faint: '#1A2133', bright: '#F4F6FA',
+  accent: '#FF7A59', accent2: '#FF9C7F', good: '#3DDC84', warn: '#F5C26B', bad: '#FF6B6B', ink: '#0B0F17',
+  void: '#05070B', future: '#0C1019', focus: '#5A6A90', white: '#FFFFFF', chip: '#1F2940',
+};
+const MIXC = new Map();
+function hx(h) { const n = parseInt(h.slice(1), 16); return [n >> 16 & 255, n >> 8 & 255, n & 255]; }
+function mix(a, b, t) {
+  const k = a + b + t; let v = MIXC.get(k); if (v) return v;
+  const A = hx(a), B = hx(b);
+  v = '#' + A.map((c, i) => Math.round(c + (B[i] - c) * t).toString(16).padStart(2, '0')).join('');
+  if (MIXC.size > 20000) MIXC.clear();
+  MIXC.set(k, v); return v;
+}
+function lum(h) { const [r, g, b] = hx(h); return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255; }
+const textOn = col => lum(col) > 0.42 ? C.ink : C.bright;
+
+const G = { ch: new Array(N).fill(' '), fg: new Array(N).fill(C.text), bg: new Array(N).fill(C.bg), b: new Uint8Array(N) };
+let HITS = [];
+function clear() { G.ch.fill(' '); G.fg.fill(C.text); G.bg.fill(C.bg); G.b.fill(0); HITS = []; }
+function cell(x, y, ch, fg, bg, bold) {
+  x = x | 0; y = y | 0;
+  if (x < 0 || y < 0 || x >= COLS || y >= ROWS) return;
+  const i = y * COLS + x; G.ch[i] = ch;
+  if (fg != null) G.fg[i] = fg;
+  if (bg != null) G.bg[i] = bg;
+  G.b[i] = bold ? 1 : 0;
+}
+const bgAt = (x, y) => (x >= 0 && y >= 0 && x < COLS && y < ROWS) ? G.bg[y * COLS + x] : C.bg;
+const chAt = (x, y) => (x >= 0 && y >= 0 && x < COLS && y < ROWS) ? G.ch[y * COLS + x] : ' ';
+function put(x, y, s, fg, bg, bold, max) {
+  s = String(s); let n = 0;
+  for (const c of s) { if (max != null && n >= max) break; cell(x + n, y, c, fg, bg, bold); n++; }
+  return x + n;
+}
+const len = s => [...String(s)].length;
+function putR(xr, y, s, fg, bg, bold) { s = String(s); return put(xr - len(s) + 1, y, s, fg, bg, bold); }
+function putC(xc, y, s, fg, bg, bold) { s = String(s); return put(Math.round(xc - len(s) / 2), y, s, fg, bg, bold); }
+function segs(x, y, list, bg) { for (const sg of list) x = put(x, y, sg[0], sg[1], sg[3] != null ? sg[3] : bg, sg[2]); return x; }
+const segsLen = list => list.reduce((a, s) => a + len(s[0]), 0);
+function fillR(x, y, w, h, bg, ch, fg) { for (let j = y; j < y + h; j++) for (let i = x; i < x + w; i++) cell(i, j, ch || ' ', fg, bg, 0); }
+function hit(x, y, w, h, fn) { HITS.push({ x, y, w, h, fn }); }
+function trunc(s, n) { s = String(s); if (n <= 0) return ''; const a = [...s]; if (a.length <= n) return s; return n <= 1 ? '…' : a.slice(0, n - 1).join('') + '…'; }
+function truncL(s, n) { s = String(s); const a = [...s]; if (a.length <= n) return s; return '…' + a.slice(a.length - n + 1).join(''); }
+function padR(s, n) { s = trunc(s, n); return s + ' '.repeat(Math.max(0, n - len(s))); }
+function padL(s, n) { s = trunc(s, n); return ' '.repeat(Math.max(0, n - len(s))) + s; }
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const sum = a => a.reduce((x, y) => x + y, 0);
+
+const BS = { round: '─│╭╮╰╯', light: '─│┌┐└┘', heavy: '━┃┏┓┗┛', double: '═║╔╗╚╝' };
+function box(x, y, w, h, o) {
+  o = o || {};
+  const st = BS[o.style || 'round'], fg = o.fg || C.line, bg = o.bg || C.panel;
+  fillR(x + 1, y + 1, w - 2, h - 2, bg);
+  cell(x, y, st[2], fg, bg); cell(x + w - 1, y, st[3], fg, bg);
+  cell(x, y + h - 1, st[4], fg, bg); cell(x + w - 1, y + h - 1, st[5], fg, bg);
+  for (let i = 1; i < w - 1; i++) { cell(x + i, y, st[0], fg, bg); cell(x + i, y + h - 1, st[0], fg, bg); }
+  for (let j = 1; j < h - 1; j++) { cell(x, y + j, st[1], fg, bg); cell(x + w - 1, y + j, st[1], fg, bg); }
+  const lab = (t, yy, left) => {
+    const list = Array.isArray(t) ? t : [[t, C.muted, 0]];
+    const L = segsLen(list) + 2;
+    let cx = left ? x + 2 : x + w - 2 - L;
+    cx = put(cx, yy, ' ', fg, bg); cx = segs(cx, yy, list, bg); put(cx, yy, ' ', fg, bg);
+  };
+  if (o.title) lab(Array.isArray(o.title) ? o.title : [[o.title, C.bright, 1]], y, true);
+  if (o.right) lab(o.right, y, false);
+  if (o.footL) lab(o.footL, y + h - 1, true);
+  if (o.foot) lab(o.foot, y + h - 1, false);
+}
+
+/* sub-cell helpers ------------------------------------------------------------------ */
+const LEFT8 = ['', '▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'];
+const LOW8 = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+const QUAD = ' ▘▝▀▖▌▞▛▗▚▐▜▄▙▟█';
+const SPIN = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
+
+// Horizontal segments with 1/8-cell precision. segs: [{a,b,color}] in eighths from x*8.
+// Two colours per cell max (fg/bg), exactly like a terminal.
+function segRow(x, y, wc, list, bg) {
+  const pieces = new Map();
+  for (const s of list) {
+    let a = Math.max(0, Math.round(s.a)), b = Math.min(wc * 8, Math.round(s.b));
+    if (b <= a) { if (s.min && a < wc * 8) b = a + 1; else continue; }
+    for (let c = Math.floor(a / 8); c * 8 < b; c++) {
+      const ca = Math.max(a, c * 8) - c * 8, cb = Math.min(b, c * 8 + 8) - c * 8;
+      if (cb > ca) { let arr = pieces.get(c); if (!arr) pieces.set(c, arr = []); arr.push({ a: ca, b: cb, color: s.color }); }
+    }
+  }
+  for (const [c, arr] of pieces) {
+    const X = x + c, base = bg != null ? bg : bgAt(X, y);
+    const full = arr.find(p => p.a === 0 && p.b === 8);
+    if (full) { cell(X, y, ' ', null, full.color); continue; }
+    const L = arr.filter(p => p.a === 0).sort((p, q) => q.b - p.b)[0];
+    const R = arr.filter(p => p.b === 8).sort((p, q) => p.a - q.a)[0];
+    if (L && R) cell(X, y, LEFT8[Math.min(L.b, R.a) || 1], L.color, R.color);
+    else if (L) cell(X, y, LEFT8[L.b], L.color, base);
+    else if (R) cell(X, y, LEFT8[R.a], base, R.color);
+    else {
+      const a = Math.min(...arr.map(p => p.a)), b = Math.max(...arr.map(p => p.b)), col = arr[0].color;
+      if (b - a <= 2) cell(X, y, b - a <= 1 ? '│' : '┃', col, base);
+      else if (a < 8 - b) cell(X, y, LEFT8[b], col, base);
+      else cell(X, y, LEFT8[a], base, col);
+    }
+  }
+}
+// Vertical stacked column with 1/8 precision. list bottom->top: [{v (eighths), color}]
+function stackCol(x, yb, hr, list, bg) {
+  let cum = 0; const bs = [];
+  for (const s of list) { const a = Math.round(cum), b = Math.round(cum + s.v); cum += s.v; if (b > a) bs.push({ a, b, color: s.color }); }
+  const top = bs.length ? bs[bs.length - 1].b : 0;
+  for (let r = 0; r < hr; r++) {
+    const lo = r * 8, hi = lo + 8; if (top <= lo) break;
+    const yy = yb - r, k = bs.findIndex(p => p.a <= lo && p.b > lo); if (k < 0) continue;
+    const p = bs[k], nx = bs[k + 1];
+    if (p.b >= hi) { cell(x, yy, ' ', null, p.color); continue; }
+    const kk = p.b - lo;
+    if (nx) {
+      const fillTop = Math.min(top, hi) - lo;
+      if (fillTop === 8 || (fillTop - kk) >= (8 - fillTop)) cell(x, yy, LOW8[kk], p.color, nx.color);
+      else cell(x, yy, LOW8[fillTop], p.color, bg);
+    } else cell(x, yy, LOW8[kk], p.color, bg);
+  }
+}
+function gauge(x, y, wc, frac, color, track) {
+  track = track || C.track;
+  fillR(x, y, wc, 1, track);
+  segRow(x, y, wc, [{ a: 0, b: clamp(frac, 0, 1) * wc * 8, color }], track);
+}
+
+function spark8(x, y, vals, colorFn, bg) {
+  const mx = Math.max(1e-9, ...vals);
+  vals.forEach((v, i) => { const k = v > 0 ? clamp(Math.round(Math.sqrt(v / mx) * 8), 1, 8) : 0; cell(x + i, y, LOW8[k], colorFn(i, v), bg); });
+}
+// meter made of small squares (btop style): one step per cell, centred in the row
+function meter(x, y, wc, frac, color, track) {
+  const n = Math.round(clamp(frac, 0, 1) * wc);
+  for (let c = 0; c < wc; c++) cell(x + c, y, '■', c < n ? color : (track || C.track), null);
+}
+/* braille raster ---------------------------------------------------------------------- */
+const BRB = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
+class Dots {
+  constructor(wc, hc, vote) { this.wc = wc; this.hc = hc; this.W = wc * 2; this.H = hc * 4; this.bits = new Uint8Array(wc * hc); this.col = new Array(wc * hc).fill(null); this.vote = vote; this.votes = vote ? new Array(wc * hc) : null; }
+  set(px, py, color) {
+    px = Math.round(px); py = Math.round(py);
+    if (px < 0 || py < 0 || px >= this.W || py >= this.H) return;
+    const i = (py >> 2) * this.wc + (px >> 1);
+    this.bits[i] |= BRB[py & 3][px & 1];
+    if (this.vote) { const v = this.votes[i] || (this.votes[i] = {}); v[color] = (v[color] || 0) + 1; } else this.col[i] = color;
+  }
+  blit(x, y, bg) {
+    for (let r = 0; r < this.hc; r++) for (let c = 0; c < this.wc; c++) {
+      const i = r * this.wc + c; if (!this.bits[i]) continue;
+      let col = this.col[i];
+      if (this.vote) { let best = -1; for (const k in this.votes[i]) if (this.votes[i][k] > best) { best = this.votes[i][k]; col = k; } }
+      cell(x + c, y + r, String.fromCharCode(0x2800 + this.bits[i]), col, bg);
+    }
+  }
+}
+function sliceAt(cum, a) { for (let i = 0; i < cum.length; i++) if (a <= cum[i]) return i; return cum.length - 1; }
+// Braille pie/donut. hl = highlighted slice (drawn 1 dot further out, others dimmed slightly)
+function pieBraille(x, y, wc, hc, slices, o) {
+  o = o || {};
+  const d = new Dots(wc, hc, true), W = d.W, H = d.H, cx = W / 2, cy = H / 2;
+  const R = Math.min(W, H) / 2 - (o.hl != null ? 1.6 : 0.4), Ri = R * (o.hole || 0);
+  const tot = sum(slices.map(s => s.v)) || 1; let acc = 0; const cum = slices.map(s => (acc += s.v / tot));
+  const sweep = o.sweep == null ? 1 : o.sweep, rot = o.rot || 0;
+  for (let py = 0; py < H; py++) for (let px = 0; px < W; px++) {
+    const dx = px + 0.5 - cx, dy = py + 0.5 - cy, dd = Math.hypot(dx, dy);
+    if (dd < Ri || dd > R + 1.6) continue;
+    let a = Math.atan2(dx, -dy) / (2 * Math.PI) - rot; a = ((a % 1) + 1) % 1;
+    if (a > sweep) continue;
+    const i = sliceAt(cum, a);
+    const isHl = o.hl === i;
+    if (dd > R + (isHl ? 1.5 : 0)) continue;
+    let col = slices[i].color;
+    if (o.hl != null && o.hl >= 0 && !isHl) col = mix(col, C.panel, 0.38);
+    d.set(px, py, col);
+  }
+  d.blit(x, y, o.bg);
+}
+// Half-block raster pie: 2 colours per cell (upper/lower half), square pixels.
+function pieHalf(x, y, wc, hc, slices, o) {
+  o = o || {};
+  const W = wc, H = hc * 2, cx = W / 2, cy = H / 2, R = Math.min(W, H) / 2 - 0.1, Ri = R * (o.hole || 0);
+  const tot = sum(slices.map(s => s.v)) || 1; let acc = 0; const cum = slices.map(s => (acc += s.v / tot));
+  const sweep = o.sweep == null ? 1 : o.sweep;
+  const colAt = (px, py) => {
+    const votes = {}; let inside = 0;
+    for (let sy = 0; sy < 3; sy++) for (let sx = 0; sx < 3; sx++) {
+      const dx = px + (sx + 0.5) / 3 - cx, dy = py + (sy + 0.5) / 3 - cy, dd = Math.hypot(dx, dy);
+      if (dd > R || dd < Ri) continue;
+      let a = Math.atan2(dx, -dy) / (2 * Math.PI); if (a < 0) a += 1; if (a > sweep) continue;
+      inside++; const i = sliceAt(cum, a);
+      let col = slices[i].color; if (o.hl != null && o.hl >= 0 && o.hl !== i) col = mix(col, C.panel, 0.28);
+      votes[col] = (votes[col] || 0) + 1;
+    }
+    if (inside < 5) return null;
+    let best = null, bn = -1; for (const k in votes) if (votes[k] > bn) { bn = votes[k]; best = k; } return best;
+  };
+  for (let r = 0; r < hc; r++) for (let c = 0; c < wc; c++) {
+    const t = colAt(c, 2 * r), b = colAt(c, 2 * r + 1), X = x + c, Y = y + r, base = o.bg || bgAt(X, Y);
+    if (t && b) { if (t === b) cell(X, Y, '█', t, base); else cell(X, Y, '▀', t, b); }
+    else if (t) cell(X, Y, '▀', t, base);
+    else if (b) cell(X, Y, '▄', b, base);
+  }
+}
+// Braille area / line chart. vals: one value per dot column.
+function areaBraille(x, y, wc, hc, vals, color, o) {
+  o = o || {};
+  const d = new Dots(wc, hc, false), H = d.H;
+  const max = o.max || Math.max(1e-9, ...vals.filter(v => v != null));
+  let prev = null;
+  for (let i = 0; i < vals.length && i < d.W; i++) {
+    const v = vals[i]; if (v == null) { prev = null; continue; }
+    let hgt = Math.round(clamp(v / max, 0, 1) * H); if (o.min1 && v > 0 && hgt < 1) hgt = 1;
+    const col = o.colorFn ? o.colorFn(i, v) : color;
+    if (o.line) {
+      const top = Math.min(H - 1, H - hgt);
+      if (prev != null) { const a = Math.min(prev, top), b = Math.max(prev, top); for (let k = a; k <= b; k++) d.set(i, k, col); } else d.set(i, top, col);
+      prev = top;
+    } else for (let k = 0; k < hgt; k++) d.set(i, H - 1 - k, col);
+  }
+  d.blit(x, y, o.bg);
+}
+function resample(arr, n) {
+  if (!arr.length) return new Array(n).fill(0);
+  const out = []; for (let i = 0; i < n; i++) { const t = i * (arr.length - 1) / Math.max(1, n - 1); const a = Math.floor(t), b = Math.min(arr.length - 1, a + 1), f = t - a; out.push(arr[a] * (1 - f) + arr[b] * f); }
+  return out;
+}
+
+// stacked braille area: per dot column a bottom->top stack; each cell takes the majority colour
+function stackBraille(x, y, wc, hc, cols, max) {
+  const d = new Dots(wc, hc, true), H = d.H;
+  cols.forEach((st, i) => { let cum = 0; st.forEach(sg => { const a = Math.round(cum / max * H), b = Math.round((cum + sg.v) / max * H); for (let k = a; k < b; k++) d.set(i, H - 1 - k, sg.color); cum += sg.v; }); });
+  d.blit(x, y, null);
+}
+/* big digits: 12x12 pixel glyphs rendered with quadrant blocks -> 6 cols x 6 rows ------ */
+const FONT = {
+  '0': ['..########..', '.##########.', '####....####', '####....####', '####....####', '####....####', '####....####', '####....####', '####....####', '####....####', '.##########.', '..########..'],
+  '1': ['....####....', '..######....', '.#######....', '....####....', '....####....', '....####....', '....####....', '....####....', '....####....', '....####....', '.##########.', '.##########.'],
+  '2': ['..########..', '.##########.', '####....####', '........####', '........####', '..#########.', '.#########..', '####........', '####........', '####........', '############', '############'],
+  '3': ['..########..', '.##########.', '####....####', '........####', '........####', '....#######.', '....#######.', '........####', '........####', '####....####', '.##########.', '..########..'],
+  '4': ['####....####', '####....####', '####....####', '####....####', '####....####', '############', '############', '........####', '........####', '........####', '........####', '........####'],
+  '5': ['############', '############', '####........', '####........', '####........', '###########.', '############', '........####', '........####', '####....####', '.##########.', '..########..'],
+  '6': ['..########..', '.##########.', '####....####', '####........', '####........', '###########.', '############', '####....####', '####....####', '####....####', '.##########.', '..########..'],
+  '7': ['############', '############', '........####', '........####', '.......####.', '......####..', '.....####...', '....####....', '....####....', '....####....', '....####....', '....####....'],
+  '8': ['..########..', '.##########.', '####....####', '####....####', '####....####', '.##########.', '.##########.', '####....####', '####....####', '####....####', '.##########.', '..########..'],
+  '9': ['..########..', '.##########.', '####....####', '####....####', '####....####', '############', '.###########', '........####', '........####', '####....####', '.##########.', '..########..'],
+  '.': ['......', '......', '......', '......', '......', '......', '......', '......', '......', '......', '.####.', '.####.'],
+  'B': ['##########..', '###########.', '####....####', '####....####', '####...####.', '##########..', '###########.', '####....####', '####....####', '####....####', '###########.', '##########..'],
+};
+function bigText(x, y, str, colorAt) {
+  let cx = x;
+  [...str].forEach((ch, idx) => {
+    const g = FONT[ch]; if (!g) { cx += 3; return; }
+    const gw = g[0].length >> 1, gh = g.length >> 1, col = colorAt(idx, ch);
+    const p = (yy, xx) => g[yy][xx] === '#' ? 1 : 0;
+    for (let r = 0; r < gh; r++) for (let c = 0; c < gw; c++) {
+      const m = p(2 * r, 2 * c) | p(2 * r, 2 * c + 1) << 1 | p(2 * r + 1, 2 * c) << 2 | p(2 * r + 1, 2 * c + 1) << 3;
+      if (m) cell(cx + c, y + r, QUAD[m], col, null);
+    }
+    cx += gw + 1;
+  });
+  return cx - x - 1;
+}
+
+/* =====================================================================================
+   2. Canvas painter: backgrounds, block elements, box drawing and braille are drawn as
+      rectangles from integer cell edges (no font involved, so no seams); text via fillText.
+   ===================================================================================== */
+const cv = document.getElementById('term');
+const ctx = cv.getContext('2d', { alpha: false });
+let XE = [], YE = [], FS = 12, FONT_N = '', FONT_B = '', fullPaint = true;
+const P = { ch: new Array(N).fill(null), fg: new Array(N).fill(null), bg: new Array(N).fill(null), b: new Uint8Array(N) };
+const ASPECT = 2.0;
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  const W = window.innerWidth, H = window.innerHeight;
+  const cw = Math.max(2, Math.min(W / COLS, H / (ROWS * ASPECT)));
+  const cssW = Math.floor(cw * COLS), cssH = Math.floor(cw * ASPECT * ROWS);
+  cv.style.width = cssW + 'px'; cv.style.height = cssH + 'px';
+  cv.width = Math.round(cssW * dpr); cv.height = Math.round(cssH * dpr);
+  const cwd = cv.width / COLS, chd = cv.height / ROWS;
+  XE = Array.from({ length: COLS + 1 }, (_, i) => Math.round(i * cwd));
+  YE = Array.from({ length: ROWS + 1 }, (_, j) => Math.round(j * chd));
+  FS = cwd / 0.62;
+  const fam = "'JetBrains Mono','SF Mono',Menlo,Consolas,monospace";
+  FONT_N = `${FS.toFixed(2)}px ${fam}`; FONT_B = `bold ${FS.toFixed(2)}px ${fam}`;
+  fullPaint = true;
+}
+const BX = {};
+(function () {
+  const d = (s, u, r, dn, l) => { for (const ch of s) BX[ch.charCodeAt(0)] = [u, r, dn, l]; };
+  d('─', 0, 1, 0, 1); d('━', 0, 2, 0, 2); d('│', 1, 0, 1, 0); d('┃', 2, 0, 2, 0);
+  d('┌', 0, 1, 1, 0); d('┐', 0, 0, 1, 1); d('└', 1, 1, 0, 0); d('┘', 1, 0, 0, 1);
+  d('┏', 0, 2, 2, 0); d('┓', 0, 0, 2, 2); d('┗', 2, 2, 0, 0); d('┛', 2, 0, 0, 2);
+  d('├', 1, 1, 1, 0); d('┤', 1, 0, 1, 1); d('┬', 0, 1, 1, 1); d('┴', 1, 1, 0, 1); d('┼', 1, 1, 1, 1);
+  d('┣', 2, 2, 2, 0); d('┫', 2, 0, 2, 2); d('┳', 0, 2, 2, 2); d('┻', 2, 2, 0, 2); d('╋', 2, 2, 2, 2);
+  d('┠', 2, 1, 2, 0); d('┨', 2, 0, 2, 1); d('┯', 0, 2, 1, 2); d('┷', 1, 2, 0, 2); d('┿', 1, 2, 1, 2); d('╂', 2, 1, 2, 1);
+  d('┝', 1, 2, 1, 0); d('┥', 1, 0, 1, 2); d('┰', 0, 1, 2, 1); d('┸', 2, 1, 0, 1);
+  d('╴', 0, 0, 0, 1); d('╵', 1, 0, 0, 0); d('╶', 0, 1, 0, 0); d('╷', 0, 0, 1, 0);
+  d('╸', 0, 0, 0, 2); d('╹', 2, 0, 0, 0); d('╺', 0, 2, 0, 0); d('╻', 0, 0, 2, 0);
+  d('╼', 0, 2, 0, 1); d('╾', 0, 1, 0, 2); d('╽', 1, 0, 2, 0); d('╿', 2, 0, 1, 0);
+})();
+const DASH = { 0x2504: [3, 'h', 1], 0x2505: [3, 'h', 2], 0x2508: [4, 'h', 1], 0x2509: [4, 'h', 2], 0x254C: [2, 'h', 1], 0x254D: [2, 'h', 2],
+  0x2506: [3, 'v', 1], 0x2507: [3, 'v', 2], 0x250A: [4, 'v', 1], 0x250B: [4, 'v', 2], 0x254E: [2, 'v', 1], 0x254F: [2, 'v', 2] };
+function fr(x, y, w, h) { if (w > 0 && h > 0) ctx.fillRect(x, y, w, h); }
+function drawBoxChar(cp, x0, y0, x1, y1, fg) {
+  const w = x1 - x0, h = y1 - y0;
+  const lt = Math.max(1, Math.round(w * 0.11)), hv = Math.max(lt + 1, Math.round(w * 0.24));
+  const th = k => k === 2 ? hv : k ? lt : 0;
+  const xc = t => x0 + Math.floor((w - t) / 2), yc = t => y0 + Math.floor((h - t) / 2);
+  ctx.fillStyle = fg;
+  const ds = DASH[cp];
+  if (ds) {
+    const [n, dir, wt] = ds, t = th(wt);
+    if (dir === 'h') { const seg = w / n; for (let i = 0; i < n; i++) fr(Math.round(x0 + i * seg + seg * 0.18), yc(t), Math.max(1, Math.round(seg * 0.64)), t); }
+    else { const seg = h / n; for (let i = 0; i < n; i++) fr(xc(t), Math.round(y0 + i * seg + seg * 0.18), t, Math.max(1, Math.round(seg * 0.64))); }
+    return;
+  }
+  if (cp >= 0x256D && cp <= 0x2570) {          // rounded corners
+    const xcc = xc(lt) + lt / 2, ycc = yc(lt) + lt / 2;
+    const r = Math.min(xcc - x0, x1 - xcc, ycc - y0, y1 - ycc);
+    ctx.strokeStyle = fg; ctx.lineWidth = lt; ctx.lineCap = 'butt'; ctx.beginPath();
+    if (cp === 0x256D) { ctx.moveTo(x1, ycc); ctx.lineTo(xcc + r, ycc); ctx.arc(xcc + r, ycc + r, r, -Math.PI / 2, Math.PI, true); ctx.lineTo(xcc, y1); }
+    if (cp === 0x256E) { ctx.moveTo(x0, ycc); ctx.lineTo(xcc - r, ycc); ctx.arc(xcc - r, ycc + r, r, -Math.PI / 2, 0, false); ctx.lineTo(xcc, y1); }
+    if (cp === 0x256F) { ctx.moveTo(x0, ycc); ctx.lineTo(xcc - r, ycc); ctx.arc(xcc - r, ycc - r, r, Math.PI / 2, 0, true); ctx.lineTo(xcc, y0); }
+    if (cp === 0x2570) { ctx.moveTo(x1, ycc); ctx.lineTo(xcc + r, ycc); ctx.arc(xcc + r, ycc - r, r, Math.PI / 2, Math.PI, false); ctx.lineTo(xcc, y0); }
+    ctx.stroke(); return;
+  }
+  if (cp === 0x2571 || cp === 0x2572 || cp === 0x2573) {   // diagonals
+    ctx.strokeStyle = fg; ctx.lineWidth = lt; ctx.beginPath();
+    if (cp !== 0x2572) { ctx.moveTo(x0, y1); ctx.lineTo(x1, y0); }
+    if (cp !== 0x2571) { ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); }
+    ctx.stroke(); return;
+  }
+  if (cp >= 0x2550 && cp <= 0x256C) {          // double lines (subset)
+    const g = Math.max(1, Math.round(w * 0.16));
+    const vA = x0 + Math.round(w / 2) - Math.floor(g / 2) - lt, vB = vA + lt + g;
+    const hA = y0 + Math.round(h / 2) - Math.floor(g / 2) - lt, hB = hA + lt + g;
+    switch (cp) {
+      case 0x2550: fr(x0, hA, w, lt); fr(x0, hB, w, lt); break;
+      case 0x2551: fr(vA, y0, lt, h); fr(vB, y0, lt, h); break;
+      case 0x2554: fr(vA, hA, x1 - vA, lt); fr(vB, hB, x1 - vB, lt); fr(vA, hA, lt, y1 - hA); fr(vB, hB, lt, y1 - hB); break;
+      case 0x2557: fr(x0, hA, vB + lt - x0, lt); fr(x0, hB, vA + lt - x0, lt); fr(vB, hA, lt, y1 - hA); fr(vA, hB, lt, y1 - hB); break;
+      case 0x255A: fr(vA, hB, x1 - vA, lt); fr(vB, hA, x1 - vB, lt); fr(vA, y0, lt, hB + lt - y0); fr(vB, y0, lt, hA + lt - y0); break;
+      case 0x255D: fr(x0, hB, vB + lt - x0, lt); fr(x0, hA, vA + lt - x0, lt); fr(vB, y0, lt, hB + lt - y0); fr(vA, y0, lt, hA + lt - y0); break;
+      case 0x255F: fr(vA, y0, lt, h); fr(vB, y0, lt, h); fr(vB, yc(lt), x1 - vB, lt); break;   // ╟
+      case 0x2562: fr(vA, y0, lt, h); fr(vB, y0, lt, h); fr(x0, yc(lt), vA - x0 + lt, lt); break; // ╢
+      default: fr(x0, hA, w, lt); fr(x0, hB, w, lt);
+    }
+    return;
+  }
+  const arms = BX[cp];
+  if (!arms) return false;
+  const [u, r, dn, l] = arms;
+  const Th = Math.max(th(l), th(r)), Tv = Math.max(th(u), th(dn));
+  if (u) { const t = th(u); fr(xc(t), y0, t, (Th ? yc(Th) + Th : yc(t) + t) - y0); }
+  if (dn) { const t = th(dn); const s = Th ? yc(Th) : yc(t); fr(xc(t), s, t, y1 - s); }
+  if (l) { const t = th(l); fr(x0, yc(t), (Tv ? xc(Tv) + Tv : xc(t) + t) - x0, t); }
+  if (r) { const t = th(r); const s = Tv ? xc(Tv) : xc(t); fr(s, yc(t), x1 - s, t); }
+  return true;
+}
+function drawBlock(cp, x0, y0, x1, y1, fg, bg) {
+  const w = x1 - x0, h = y1 - y0, mx = x0 + Math.round(w / 2), my = y0 + Math.round(h / 2);
+  ctx.fillStyle = fg;
+  if (cp === 0x2580) return fr(x0, y0, w, my - y0);
+  if (cp >= 0x2581 && cp <= 0x2588) { const hh = Math.round(h * (cp - 0x2580) / 8); return fr(x0, y1 - hh, w, hh); }
+  if (cp >= 0x2589 && cp <= 0x258F) { const ww = Math.round(w * (0x2590 - cp) / 8); return fr(x0, y0, ww, h); }
+  if (cp === 0x2590) return fr(mx, y0, x1 - mx, h);
+  if (cp >= 0x2591 && cp <= 0x2593) { ctx.fillStyle = mix(bg, fg, [0.25, 0.5, 0.75][cp - 0x2591]); return fr(x0, y0, w, h); }
+  if (cp === 0x2594) return fr(x0, y0, w, Math.max(1, Math.round(h / 8)));
+  if (cp === 0x2595) { const ww = Math.max(1, Math.round(w / 8)); return fr(x1 - ww, y0, ww, h); }
+  const Q = { 0x2596: 4, 0x2597: 8, 0x2598: 1, 0x2599: 13, 0x259A: 9, 0x259B: 7, 0x259C: 11, 0x259D: 2, 0x259E: 6, 0x259F: 14 }[cp] || 0;
+  if (Q & 1) fr(x0, y0, mx - x0, my - y0);
+  if (Q & 2) fr(mx, y0, x1 - mx, my - y0);
+  if (Q & 4) fr(x0, my, mx - x0, y1 - my);
+  if (Q & 8) fr(mx, my, x1 - mx, y1 - my);
+}
+function drawBraille(bits, x0, y0, x1, y1, fg) {
+  const w = x1 - x0, h = y1 - y0; ctx.fillStyle = fg;
+  const s = Math.max(1, Math.round(Math.min(w / 2, h / 4) * 0.64));
+  for (let r = 0; r < 4; r++) for (let c = 0; c < 2; c++) if (bits & BRB[r][c])
+    fr(x0 + Math.round((c + 0.5) * w / 2 - s / 2), y0 + Math.round((r + 0.5) * h / 4 - s / 2), s, s);
+}
+function drawShape(ch, x0, y0, x1, y1, fg) {
+  const w = x1 - x0, h = y1 - y0, cx = x0 + w / 2, cy = y0 + h / 2, s = w * 0.36;
+  ctx.fillStyle = fg; ctx.strokeStyle = fg; ctx.beginPath();
+  switch (ch) {
+    case '●': ctx.arc(cx, cy, w * 0.34, 0, Math.PI * 2); ctx.fill(); return true;
+    case '•': ctx.arc(cx, cy, w * 0.2, 0, Math.PI * 2); ctx.fill(); return true;
+    case '○': ctx.lineWidth = Math.max(1, w * 0.1); ctx.arc(cx, cy, w * 0.3, 0, Math.PI * 2); ctx.stroke(); return true;
+    case '◆': ctx.moveTo(cx, cy - s * 1.25); ctx.lineTo(cx + s * 1.05, cy); ctx.lineTo(cx, cy + s * 1.25); ctx.lineTo(cx - s * 1.05, cy); break;
+    case '▲': ctx.moveTo(cx, cy - s); ctx.lineTo(cx + s, cy + s * 0.75); ctx.lineTo(cx - s, cy + s * 0.75); break;
+    case '▼': ctx.moveTo(cx - s, cy - s * 0.75); ctx.lineTo(cx + s, cy - s * 0.75); ctx.lineTo(cx, cy + s); break;
+    case '▶': ctx.moveTo(cx - s * 0.8, cy - s * 1.1); ctx.lineTo(cx + s, cy); ctx.lineTo(cx - s * 0.8, cy + s * 1.1); break;
+    case '◀': ctx.moveTo(cx + s * 0.8, cy - s * 1.1); ctx.lineTo(cx - s, cy); ctx.lineTo(cx + s * 0.8, cy + s * 1.1); break;
+    case '▸': ctx.moveTo(cx - s * 0.55, cy - s * 0.75); ctx.lineTo(cx + s * 0.65, cy); ctx.lineTo(cx - s * 0.55, cy + s * 0.75); break;
+    case '◂': ctx.moveTo(cx + s * 0.55, cy - s * 0.75); ctx.lineTo(cx - s * 0.65, cy); ctx.lineTo(cx + s * 0.55, cy + s * 0.75); break;
+    case '▴': ctx.moveTo(cx, cy - s * 0.7); ctx.lineTo(cx + s * 0.7, cy + s * 0.5); ctx.lineTo(cx - s * 0.7, cy + s * 0.5); break;
+    case '▾': ctx.moveTo(cx - s * 0.7, cy - s * 0.5); ctx.lineTo(cx + s * 0.7, cy - s * 0.5); ctx.lineTo(cx, cy + s * 0.7); break;
+    case '■': fr(Math.round(cx - w * 0.33), Math.round(cy - w * 0.33), Math.round(w * 0.66), Math.round(w * 0.66)); return true;
+    case '▪': fr(Math.round(cx - w * 0.22), Math.round(cy - w * 0.22), Math.round(w * 0.44), Math.round(w * 0.44)); return true;
+    default: return false;
+  }
+  ctx.closePath(); ctx.fill(); return true;
+}
+function drawCell(i) {
+  const x = i % COLS, y = (i / COLS) | 0;
+  const x0 = XE[x], x1 = XE[x + 1], y0 = YE[y], y1 = YE[y + 1];
+  const ch = G.ch[i], fg = G.fg[i], bg = G.bg[i];
+  ctx.fillStyle = bg; ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+  if (ch === ' ' || ch === '') return;
+  const cp = ch.charCodeAt(0);
+  if (cp >= 0x2580 && cp <= 0x259F) return drawBlock(cp, x0, y0, x1, y1, fg, bg);
+  if (cp >= 0x2500 && cp <= 0x257F) { if (drawBoxChar(cp, x0, y0, x1, y1, fg) !== false) return; }
+  if (cp >= 0x2800 && cp <= 0x28FF) return drawBraille(cp - 0x2800, x0, y0, x1, y1, fg);
+  if (drawShape(ch, x0, y0, x1, y1, fg)) return;
+  ctx.save(); ctx.beginPath(); ctx.rect(x0, y0, x1 - x0, y1 - y0); ctx.clip();
+  ctx.font = G.b[i] ? FONT_B : FONT_N; ctx.fillStyle = fg;
+  ctx.fillText(ch, (x0 + x1) / 2, y0 + (y1 - y0) * 0.5 + FS * 0.02);
+  ctx.restore();
+}
+function paint() {
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  for (let i = 0; i < N; i++) {
+    if (!fullPaint && P.ch[i] === G.ch[i] && P.fg[i] === G.fg[i] && P.bg[i] === G.bg[i] && P.b[i] === G.b[i]) continue;
+    drawCell(i); P.ch[i] = G.ch[i]; P.fg[i] = G.fg[i]; P.bg[i] = G.bg[i]; P.b[i] = G.b[i];
+  }
+  fullPaint = false;
+}
+
+/* =====================================================================================
+   3. Data: shared demo data + things this direction derives (7 days of sessions, turns,
+      tool mixes, account costs). Everything is seeded so every load looks the same.
+   ===================================================================================== */
+const MIN = 60000, HOUR = 60 * MIN, DAY = 24 * HOUR;
+const NOW0 = D.NOW.getTime();
+const fT = D.fmtTokens, fC = D.fmtCost;
+const fCK = n => n >= 10000 ? '$' + (n / 1000).toFixed(1) + 'K' : n >= 1000 ? '$' + Math.round(n).toLocaleString('en-US') : fC(n);
+const p2 = n => String(n).padStart(2, '0');
+const fmtClock = t => { const d = new Date(t); return p2(d.getHours()) + ':' + p2(d.getMinutes()) + ':' + p2(d.getSeconds()); };
+const fmtHM = t => { const d = new Date(t); return p2(d.getHours()) + ':' + p2(d.getMinutes()); };
+const DOW = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'], MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const fmtDay = t => { const d = new Date(t); return DOW[d.getDay()] + ' ' + p2(d.getDate()); };
+function fmtDur(ms) { const s = Math.max(0, Math.round(ms / 1000)); if (s < 60) return s + 's'; const m = Math.floor(s / 60); if (m < 60) return m + 'm ' + p2(s % 60) + 's'; const h = Math.floor(m / 60); return h + 'h ' + p2(m % 60) + 'm'; }
+function fmtDurS(ms) { const m = Math.round(ms / MIN); if (m < 60) return m + 'm'; return Math.floor(m / 60) + 'h ' + p2(m % 60) + 'm'; }
+function fmtAgo(ms) { const s = Math.max(0, Math.round(ms / 1000)); if (s < 60) return s + 's ago'; const m = Math.floor(s / 60); if (m < 60) return m + 'm ago'; return Math.floor(m / 60) + 'h ago'; }
+const dayStart = t => { const d = new Date(t); return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime(); };
+function hash32(s) { let h = 2166136261 >>> 0; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; } return h; }
+function noise(seed, k) { let x = (seed ^ Math.imul(k + 0x632BE5AB, 0x9E3779B1)) >>> 0; x ^= x >>> 16; x = Math.imul(x, 0x85EBCA6B) >>> 0; x ^= x >>> 13; x = Math.imul(x, 0xC2B2AE35) >>> 0; x ^= x >>> 16; return (x >>> 0) / 4294967296; }
+
+const HORDER = ['claude', 'opencode', 'codex', 'muse', 'gemini'];
+const H = {}, HC = {}; D.harnesses.forEach(h => { H[h.id] = h; HC[h.id] = h.color; });
+const MODEL = {}; D.models.forEach(m => { MODEL[m.id] = m; });
+const MC = { 'claude-opus-5-5': '#E8875F', 'claude-sonnet-5-5': '#F7C3A1', 'claude-fable-5-2': '#B8573A', 'claude-haiku-5-5': '#FFE6D6',
+  'kimi-k3': '#5AB0F6', 'qwen3-coder': '#A9D6FB', 'glm-5': '#2D77BD', 'muse-spark-1.3': '#B392FF', 'gpt-5.5-codex': '#19C39B', 'gemini-3-pro': '#4C8DF6' };
+const short = m => m.replace(/^claude-/, '');
+const ACC_SHORT = { 'alex@ (personal)': 'alex@', 'work@acme': 'work@acme', 'opencode zen': 'oc zen', 'muse dev': 'muse dev', 'codex plus': 'codex plus', 'gemini free': 'gemini free' };
+const ACC_COLOR = { 'alex@ (personal)': '#E8875F', 'work@acme': '#FFC9A8', 'opencode zen': '#5AB0F6', 'muse dev': '#B392FF', 'codex plus': '#19C39B', 'gemini free': '#4C8DF6' };
+const TOOLC = { Read: '#7FD1E8', Edit: '#FF7A59', Bash: '#3DDC84', Grep: '#F5C26B', Write: '#B392FF', Glob: '#5AB0F6', Task: '#FF9C7F', WebFetch: '#4C8DF6', TodoWrite: '#C9CFDB', other: '#5A6478' };
+const DEVS = D.devices.map(d => d.id);
+const DEV = {}; D.devices.forEach(d => { DEV[d.id] = d; });
+const DEV_TOTAL = sum(D.devices.map(d => d.allTime));
+const HCPT = {}; HORDER.forEach(h => { HCPT[h] = sum(D.models.filter(m => m.harness === h).map(m => m.cost)) / H[h].allTime; });
+const ALLTIME_COST = sum(D.models.map(m => m.cost));
+
+const SES = [], BYID = {};
+function addSession(s) {
+  s.perM = MODEL[s.model].perM; s.seed = hash32(s.id + '|' + s.title); s.flash = -9999;
+  s.spark = new Array(24).fill(0).map((_, i) => s.live ? (0.2 + noise(s.seed, i) * 0.8) * 40000 : 0);
+  SES.push(s); BYID[s.id] = s; return s;
+}
+D.sessions.forEach(s0 => {
+  const start = NOW0 - s0.startedMinAgo * MIN, live = s0.status === 'live';
+  addSession({ id: s0.id, harness: s0.harness, model: s0.model, account: s0.account, device: s0.device, project: s0.project, title: s0.title,
+    start, end: live ? null : start + s0.durationMin * MIN, live, tokens: s0.tokens, cost: s0.cost, toolCalls: s0.toolCalls,
+    lastEvent: live ? NOW0 - s0.lastActivitySecAgo * 1000 : null });
+});
+(function derive() {
+  const R = D.rng(1204);
+  const LD = [['macbook', 'claude', 1], ['macbook', 'opencode', 0.45], ['macbook', 'codex', 0.24], ['macbook', 'gemini', 0.14],
+    ['win-desk', 'claude', 0.8], ['win-desk', 'opencode', 0.38], ['win-desk', 'muse', 0.42], ['win-laptop', 'claude', 0.38], ['win-laptop', 'muse', 0.14]];
+  const PROF = [0.05, 0.03, 0.02, 0.01, 0.01, 0.01, 0.02, 0.05, 0.25, 0.7, 1, 0.95, 0.6, 0.75, 1, 0.95, 0.85, 0.7, 0.45, 0.35, 0.45, 0.55, 0.4, 0.15];
+  const TITLES = [...new Set(D.sessions.map(s => s.title))].concat(['Tune query planner', 'Add retry to S3 upload', 'Write migration for invoices', 'Fix hydration warning',
+    'Review PR 482', 'Generate OpenAPI client', 'Upgrade to Node 24', 'Add OTel tracing', 'Debug flaky CI job', 'Split monolith config', 'Add rate limit headers',
+    'Benchmark JSON parser', 'Fix N+1 in orders', 'Add CSV import', 'Remove dead code', 'Cache pricing table']);
+  const RATE = { claude: 420e3, opencode: 210e3, muse: 160e3, codex: 130e3, gemini: 90e3 };
+  const pickModel = h => { const ms = D.models.filter(m => m.harness === h); let r = R() * sum(ms.map(m => m.allTime)); for (const m of ms) { r -= m.allTime; if (r <= 0) return m.id; } return ms[0].id; };
+  const accFor = h => { const as = D.accounts.filter(a => a.harness === h); let r = R() * sum(as.map(a => a.allTime)); for (const a of as) { r -= a.allTime; if (r <= 0) return a.label; } return as[0].label; };
+  const pickProj = () => { let r = R() * sum(D.projects.map(p => p.allTime)); for (const p of D.projects) { r -= p.allTime; if (r <= 0) return p.id; } return 'other'; };
+  const out = [];
+  const overlaps = (dev, h, a, b) => SES.concat(out).some(s => s.device === dev && s.harness === h && a < (s.end == null ? Infinity : s.end) + 3 * MIN && b > s.start - 3 * MIN);
+  const today0 = dayStart(NOW0);
+  for (let d = 6; d >= 0; d--) {
+    const day0 = today0 - d * DAY, wd = new Date(day0).getDay(), wk = (wd === 0 || wd === 6) ? 0.35 : 1;
+    for (const [dev, h, w] of LD) {
+      let t = day0 + (7 * 60 + R() * 120) * MIN;
+      while (t < day0 + 23.5 * HOUR) {
+        const hr = new Date(t).getHours();
+        if (R() < Math.min(0.9, PROF[hr] * w * wk * 1.15)) {
+          const dur = Math.round(5 + Math.pow(R(), 1.3) * 80), end = t + dur * MIN;
+          const ok = end < NOW0 - 2 * MIN && !(dev === 'win-laptop' && end > NOW0 - 130 * MIN) && !overlaps(dev, h, t, end);
+          if (ok) {
+            const model = pickModel(h), tokens = Math.round(dur * RATE[h] * (0.45 + R() * 1.1));
+            out.push({ harness: h, model, account: accFor(h), device: dev, project: pickProj(), title: TITLES[Math.floor(R() * TITLES.length)],
+              start: t, end, live: false, tokens, cost: +(tokens / 1e6 * MODEL[model].perM).toFixed(2), toolCalls: Math.round(tokens / 1e6 * (4 + R() * 6)), lastEvent: null });
+          }
+          t = end + (4 + R() * 40) * MIN;
+        } else t += (15 + R() * 45) * MIN;
+      }
+    }
+  }
+  out.sort((a, b) => b.start - a.start).forEach((s, i) => { s.id = 's' + (8940 - i); addSession(s); });
+})();
+SES.sort((a, b) => b.start - a.start);
+const endOf = s => s.end == null ? demoNow : s.end;
+
+// per-session turns + tool mix (deterministic from the session seed; live ones grow)
+function detail(s) {
+  if (s._d) return s._d;
+  const R = D.rng(s.seed);
+  const n = clamp(Math.round(s.toolCalls / 4) + 3, 5, 70);
+  const ws = []; for (let k = 0; k < n; k++) ws.push((0.35 + k / n) * (0.45 + R()));
+  const sw = sum(ws);
+  const turns = ws.map(w => { const t = s.tokens * w / sw, cache = t * (0.45 + R() * 0.25), out = t * (0.04 + R() * 0.06); return { cache, inp: t - cache - out, out, tool: null }; });
+  const TW = { Read: 0.26, Edit: 0.2, Bash: 0.16, Grep: 0.12, Write: 0.07, Glob: 0.06, Task: 0.05, WebFetch: 0.04, TodoWrite: 0.04 };
+  const tmp = {}; for (const k in TW) tmp[k] = TW[k] * (0.4 + R() * 1.2);
+  const tw = sum(Object.values(tmp)); const tools = {}; let as = 0;
+  for (const k in tmp) { tools[k] = Math.floor(s.toolCalls * tmp[k] / tw); as += tools[k]; }
+  tools.Read += s.toolCalls - as;
+  const toolNames = Object.keys(TW);
+  turns.forEach((t, i) => { t.tool = toolNames[Math.floor(noise(s.seed, i + 99) * 5)]; });
+  return (s._d = { turns, tools, newTurnAt: -9999, toolFlash: null, toolFlashAt: -9999 });
+}
+const tsum = t => t.cache + t.inp + t.out;
+
+/* ranges, splits ------------------------------------------------------------------------ */
+const RANGES = ['24h', '7d', '30d', '90d', 'all'];
+const RANGE_LABEL = { '24h': 'last 24h', '7d': 'last 7 days', '30d': 'last 30 days', '90d': 'last 90 days', 'all': 'all time' };
+function rangeTokens(h, range, offset) {
+  offset = offset || 0;
+  const pick = e => h === 'all' ? e.total : e.byHarness[h];
+  if (range === '24h') { const arr = D.hourly.slice(D.hourly.length - 24 * (offset + 1), D.hourly.length - 24 * offset); return sum(arr.map(pick)); }
+  const n = range === '7d' ? 7 : range === '30d' ? 30 : range === '90d' ? 90 : D.daily.length;
+  if (range === 'all' && offset) return 0;
+  const arr = D.daily.slice(Math.max(0, D.daily.length - n * (offset + 1)), D.daily.length - n * offset);
+  return sum(arr.map(pick));
+}
+const devShare = () => S.device === 'all' ? 1 : DEV[S.device].allTime / DEV_TOTAL;
+function rangeCost(h, range, offset) { const hs = h === 'all' ? HORDER : [h]; return sum(hs.map(x => rangeTokens(x, range, offset) * HCPT[x])); }
+function accountSplit(range) {
+  return D.accounts.map(a => { const share = a.allTime / H[a.harness].allTime, tok = rangeTokens(a.harness, range) * share * devShare();
+    return { id: a.id, name: ACC_SHORT[a.label], full: a.label, color: ACC_COLOR[a.label], harness: a.harness, plan: a.plan, tokens: tok, cost: tok * HCPT[a.harness] }; });
+}
+function modelSplit(h, range) {
+  return D.models.filter(m => h === 'all' || m.harness === h).map(m => { const tok = rangeTokens(m.harness, range) * m.allTime / H[m.harness].allTime * devShare();
+    return { id: m.id, name: short(m.id), full: m.id, color: MC[m.id], harness: m.harness, tokens: tok, cost: tok / 1e6 * m.perM, plan: '$' + m.perM.toFixed(2) + '/M' }; });
+}
+
+/* =====================================================================================
+   4. State, live feed, clock
+   ===================================================================================== */
+const qp = new URLSearchParams(location.search);
+const hp = new URLSearchParams(location.hash.replace(/^#/, ''));
+const param = k => hp.get(k) || qp.get(k);
+const TABS = ['dashboard', 'sessions', 'accounts', 'devices', 'models', 'projects'];
+const TAB_LABEL = ['Dashboard', 'Sessions', 'Accounts', 'Devices', 'Models', 'Projects'];
+const HARN = ['all', 'claude', 'opencode', 'codex', 'muse', 'gemini'];
+const HARN_LABEL = { all: 'All', claude: 'Claude', opencode: 'OpenCode', codex: 'Codex', muse: 'Muse', gemini: 'Gemini' };
+const DEVF = ['all'].concat(DEVS);
+const SPEEDS = [1, 12, 60];
+const S = {
+  tab: 0, harness: 'all', range: '30d', device: 'all', scale: 'hourly', help: false, paused: false, speed: 12,
+  sel: 's8998', toast: null,
+};
+(function initState() {
+  const t = param('tab'); if (t) { const i = TABS.indexOf(t.toLowerCase()); S.tab = i >= 0 ? i : clamp((+t || 1) - 1, 0, 5); }
+  const h = param('harness'); if (h && HARN.includes(h)) S.harness = h;
+  const r = param('range'); if (r && RANGES.includes(r)) S.range = r;
+  const dv = param('device'); if (dv && DEVF.includes(dv)) S.device = dv;
+  const sc = param('scale') || param('view'); if (sc === 'daily' || sc === 'hourly') S.scale = sc;
+  if (param('help') === '1') S.help = true;
+  const sel = param('sel'); if (sel && BYID[sel]) S.sel = sel;
+  const sp = param('speed'); if (sp && +sp > 0) S.speed = +sp;
+})();
+const REDUCED = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+const STATIC = REDUCED || param('static') === '1';
+
+let demoNow = NOW0, realNow = performance.now(), T0 = realNow, frame = 0;
+const LIVE_ADD = { claude: 2412870, opencode: 512330, muse: 151204, codex: 38411, gemini: 21635 };
+const LIVE0 = Object.assign({}, LIVE_ADD);
+const liveDelta = h => (h === 'all' ? HORDER : [h]).reduce((a, x) => a + LIVE_ADD[x] - LIVE0[x], 0);
+// share of the live token rate that belongs to the current filters
+function liveFrac() {
+  const all = SES.filter(s => s.live), mine = all.filter(s => passH(s) && passD(s));
+  return all.length ? sum(mine.map(s => s.perM ? 1 : 1)) / all.length : 0;
+}
+const allTimeFor = h => (h === 'all' ? sum(HORDER.map(x => H[x].allTime + LIVE_ADD[x])) : H[h].allTime + LIVE_ADD[h]) * devShare();
+const RATE = { samples: [], burst: 0, cur: 318000 };
+for (let i = 0; i < 160; i++) RATE.samples.push(260e3 + 110e3 * noise(77, i) + (noise(78, i) > 0.85 ? 160e3 * noise(79, i) : 0));
+const EV = [];
+const FR = D.rng(31337), XR = D.rng(4242);
+let extra = null, extraN = 0, extraNextAt = 0, nextEvAt = 0, lastSync = NOW0 - 38 * 1000, syncFlash = -9999, syncDev = 'win-desk';
+let burstAlert = null, lastSampleAt = 0, lastBinAt = 0, evTimes = [];
+const passH = s => S.harness === 'all' || s.harness === S.harness;
+const passD = s => S.device === 'all' || s.device === S.device;
+const seriesKey = s => S.harness === 'all' ? s.harness : s.model;
+const seriesColor = s => S.harness === 'all' ? HC[s.harness] : MC[s.model];
+
+function pushEv(e) { e.t = demoNow; e.real = realNow; EV.push(e); if (EV.length > 400) EV.shift(); evTimes.push(realNow); }
+function bump(s, tok, kind, tool) {
+  s.tokens += tok; s.cost = s.tokens / 1e6 * s.perM; s.lastEvent = demoNow; s.flash = realNow;
+  LIVE_ADD[s.harness] += tok; RATE.burst += tok * 2.2; s.spark[s.spark.length - 1] += tok;
+  const d = detail(s);
+  if (kind === 'tokens') { d.turns.push({ cache: tok * 0.55, inp: tok * 0.37, out: tok * 0.08, tool: null }); d.newTurnAt = realNow; }
+  else { d.tools[tool] = (d.tools[tool] || 0) + 1; s.toolCalls++; d.turns[d.turns.length - 1].inp += tok; d.toolFlash = tool; d.toolFlashAt = realNow; }
+  if (kind === 'tokens' && tok > 52000) burstAlert = { s, tok, at: realNow };
+}
+function emitShared() {
+  const ev = D.nextEvent(); const s = BYID[ev.session]; if (!s || !s.live) return;
+  const tok = ev.kind === 'tokens' ? ev.tokens : Math.round(ev.tokens * 0.12);
+  bump(s, tok, ev.kind, ev.tool);
+  pushEv({ kind: ev.kind, sid: s.id, harness: s.harness, model: s.model, device: s.device, project: s.project, tool: ev.tool,
+    detail: ev.kind === 'tool' ? (ev.tool === 'Bash' ? 'npm test' : ev.file) : 'turn ' + detail(s).turns.length, tokens: tok });
+}
+const XTITLES = ['Fix hydration warning', 'Generate OpenAPI client', 'Add OTel tracing', 'Debug flaky CI job', 'Tune query planner', 'Add CSV import'];
+const XFILES = ['src/app/page.tsx', 'api/openapi.yaml', 'pkg/otel/trace.go', '.github/workflows/ci.yml', 'db/planner.sql', 'src/import/csv.ts'];
+function spawnExtra() {
+  const h = ['opencode', 'codex', 'muse', 'gemini'][extraN % 4], dev = extraN % 2 ? 'macbook' : 'win-desk';
+  const ms = D.models.filter(m => m.harness === h), as = D.accounts.filter(a => a.harness === h);
+  const s = addSession({ id: 's' + (9001 + extraN), harness: h, model: ms[extraN % ms.length].id, account: as[0].label, device: dev,
+    project: ['web-app', 'docs-site', 'infra', 'reports'][extraN % 4], title: XTITLES[extraN % XTITLES.length], start: demoNow, end: null, live: true,
+    tokens: 0, cost: 0, toolCalls: 0, lastEvent: demoNow });
+  s.spark.fill(0); s._d = { turns: [{ cache: 0, inp: 9000, out: 1200, tool: null }], tools: {}, newTurnAt: realNow, toolFlash: null, toolFlashAt: -9999 };
+  s.tokens = 10200; s.cost = s.tokens / 1e6 * s.perM; s.maxEv = 16 + Math.floor(XR() * 18); s.nEv = 0; s.file = XFILES[extraN % XFILES.length];
+  SES.sort((a, b) => b.start - a.start);
+  extra = s; extraN++;
+  pushEv({ kind: 'start', sid: s.id, harness: h, model: s.model, device: dev, project: s.project, detail: s.title, tokens: 0 });
+}
+function emitExtra() {
+  const s = extra; s.nEv++;
+  if (s.nEv > s.maxEv) {
+    s.live = false; s.end = demoNow; extra = null; extraNextAt = realNow + 5000 + XR() * 7000;
+    pushEv({ kind: 'end', sid: s.id, harness: s.harness, model: s.model, device: s.device, project: s.project, detail: fmtDurS(s.end - s.start) + ' · ' + fC(s.cost), tokens: s.tokens });
+    return;
+  }
+  const kind = XR() < 0.65 ? 'tool' : 'tokens', tools = ['Read', 'Edit', 'Bash', 'Grep', 'Write', 'Glob'], tool = tools[Math.floor(XR() * tools.length)];
+  const tok = kind === 'tokens' ? Math.round(3000 + XR() * 38000) : Math.round(300 + XR() * 4000);
+  bump(s, tok, kind, tool);
+  pushEv({ kind, sid: s.id, harness: s.harness, model: s.model, device: s.device, project: s.project, tool, detail: kind === 'tool' ? (tool === 'Bash' ? 'pnpm lint' : s.file) : 'turn ' + detail(s).turns.length, tokens: tok });
+}
+function emit() {
+  if (!extra && realNow >= extraNextAt) { spawnExtra(); return; }
+  if (extra && FR() < 0.3) emitExtra(); else emitShared();
+}
+function doSync() {
+  lastSync = demoNow; syncFlash = realNow; syncDev = syncDev === 'win-desk' ? 'macbook' : 'win-desk';
+  const n = 1 + Math.floor(FR() * 4), kb = Math.round(8 + FR() * 60);
+  pushEv({ kind: 'sync', sid: null, harness: null, device: syncDev, project: 'OneDrive', detail: (syncDev === 'macbook' ? 'pushed ' : 'pulled ') + n + ' sessions · ' + kb + ' KB', tokens: 0 });
+  SYNCLOG.push({ t: demoNow, dev: syncDev, dir: syncDev === 'macbook' ? '↑' : '↓', n, kb, real: realNow });
+}
+const SYNCLOG = [];
+(function seedSyncLog() {
+  for (let k = 22; k >= 1; k--) {
+    const dev = k % 3 === 0 ? 'macbook' : 'win-desk';
+    SYNCLOG.push({ t: NOW0 - k * 2 * MIN - 38000, dev, dir: dev === 'macbook' ? '↑' : '↓', n: 1 + (k * 7) % 4, kb: 12 + (k * 37) % 60, real: -9999 });
+  }
+  SYNCLOG.push({ t: NOW0 - 128 * MIN, dev: 'win-laptop', dir: '↑', n: 2, kb: 31, real: -9999, last: true });
+  SYNCLOG.sort((a, b) => a.t - b.t);
+})();
+(function prefill() {
+  // a backlog so the stream is full on first paint; spaced back in demo time
+  const save = demoNow;
+  for (let i = 0; i < 26; i++) { demoNow = NOW0 - (26 - i) * 6500; realNow = -9999; emitShared(); }
+  demoNow = save; realNow = performance.now();
+  extraNextAt = realNow + 2300;
+})();
+
+function tick() {
+  const now = performance.now(), dt = Math.min(500, now - realNow); realNow = now;
+  if (!S.paused) {
+    demoNow += dt * S.speed;
+    while (realNow >= nextEvAt) { emit(); nextEvAt = (nextEvAt || realNow) + 180 + FR() * 560; if (nextEvAt < realNow - 2000) nextEvAt = realNow; }
+    if (demoNow - lastSync >= 2 * MIN) doSync();
+    if (realNow - lastSampleAt > 250) {
+      lastSampleAt = realNow; RATE.burst *= 0.55;
+      const v = 250e3 + 70e3 * noise(78, frame) + RATE.burst;
+      RATE.samples.push(v); RATE.samples.shift(); RATE.cur = RATE.cur * 0.7 + v * 0.3;
+    }
+    if (realNow - lastBinAt > 1000) { lastBinAt = realNow; SES.forEach(s => { if (s.live) { s.spark.push(0); s.spark.shift(); } }); }
+  }
+  frame++;
+  render();
+}
+
+/* =====================================================================================
+   5. Screens
+   ===================================================================================== */
+const spin = () => SPIN[Math.floor(realNow / 90) % 10];
+const sweepT = () => STATIC ? 1 : clamp((realNow - T0) / 1100, 0, 1);
+const ease = t => 1 - Math.pow(1 - t, 3);
+function selectSession(id) { S.sel = id; }
+const liveSessions = () => SES.filter(s => s.live && passH(s) && passD(s)).sort((a, b) => b.start - a.start);
+
+function drawTop() {
+  fillR(0, 0, COLS, 1, C.bar);
+  put(0, 0, ' ◆ agentmon ', C.ink, C.accent, true);
+  let x = 14;
+  TAB_LABEL.forEach((t, i) => {
+    const act = i === S.tab, lab = ` ${i + 1} ${t} `, bg = act ? C.chip : C.bar;
+    put(x, 0, lab, act ? C.bright : C.muted, bg, act); cell(x + 1, 0, String(i + 1), act ? C.accent : C.dim, bg, act);
+    hit(x, 0, len(lab), 1, () => { S.tab = i; }); x += len(lab) + 1;
+  });
+  const lv = SES.filter(s => s.live).length;
+  const pulse = Math.floor(realNow / 500) % 2 === 0;
+  const right = [[spin() + ' ', C.good], ['●', pulse ? C.good : mix(C.good, C.bar, 0.5)], [' ' + lv + ' live', C.text, 1], ['  │  ', C.dim],
+    ['↓ synced ' + fmtAgo(demoNow - lastSync), realNow - syncFlash < 700 ? C.good : C.muted], [' · OneDrive', C.muted], ['  │  ', C.dim],
+    [S.paused ? '‖ paused ' : (S.speed !== 1 ? '×' + S.speed + ' ' : ''), S.paused ? C.warn : C.dim], [fmtClock(demoNow) + ' ', C.bright, 1]];
+  segs(COLS - segsLen(right), 0, right, C.bar);
+}
+function drawFilters() {
+  fillR(0, 1, COLS, 1, C.bg);
+  let x = 1;
+  const lbl = t => { x = put(x, 1, t + ' ', C.label, C.bg, 1); };
+  const chip = (text, on, onBg, onFg, fn, dot) => {
+    const t = ' ' + (dot ? '● ' : '') + text + ' ';
+    put(x, 1, t, on ? onFg : C.muted, on ? onBg : C.bg, on);
+    if (dot) cell(x + 1, 1, '●', on ? onFg : dot, on ? onBg : C.bg);
+    hit(x, 1, len(t), 1, fn); x += len(t);
+  };
+  lbl('harness');
+  HARN.forEach(h => chip(HARN_LABEL[h], S.harness === h, h === 'all' ? C.text : HC[h], C.ink, () => { S.harness = h; }, h === 'all' ? null : HC[h]));
+  x = put(x + 1, 1, '│ ', C.dim, C.bg); lbl('range');
+  RANGES.forEach(r => chip(r, S.range === r, '#2A3550', C.bright, () => { S.range = r; }));
+  x = put(x + 1, 1, '│ ', C.dim, C.bg); lbl('device');
+  DEVF.forEach(d => chip(d, S.device === d, '#2A3550', C.bright, () => { S.device = d; }));
+  x = put(x + 1, 1, '│ ', C.dim, C.bg); lbl('view');
+  ['hourly', 'daily'].forEach(v => chip(v, S.scale === v, '#2A3550', C.bright, () => { S.scale = v; }));
+  putR(COLS - 2, 1, '/ search', C.dim, C.bg);
+}
+function drawKeys() {
+  fillR(0, ROWS - 1, COLS, 1, C.bar);
+  const common = [['1-6', 'tabs'], ['h', 'harness'], ['t', 'range'], ['v', 'device'], ['d', 'daily/hourly']];
+  const per = S.tab === 0 ? [['←→', 'session'], ['↑↓ jk', 'lane'], ['enter', 'open'], ['space', 'pause'], ['f', 'speed']]
+    : S.tab === 1 ? [['↑↓ jk', 'select'], ['y', 'copy resume'], ['space', 'pause']] : [['space', 'pause'], ['f', 'speed']];
+  let x = 1;
+  per.concat(common).concat([['?', 'help'], ['q', 'quit']]).forEach(([k, l]) => {
+    x = put(x, ROWS - 1, ' ' + k + ' ', C.bright, C.chip, 1); x = put(x, ROWS - 1, ' ' + l + '  ', C.muted, C.bar);
+  });
+  putR(COLS - 2, ROWS - 1, 'agentmon 0.4 · mock data', C.dim, C.bar);
+}
+
+/* ---------- hero: ALL-TIME TOKENS ---------- */
+let prevDigits = '', digitFlash = [];
+function drawHero(x, y, w, h) {
+  const hs = S.harness;
+  box(x, y, w, h, { title: [['ALL-TIME TOKENS', C.accent, 1], [hs === 'all' ? ' · all harnesses' : ' · ' + H[hs].name.toUpperCase(), C.muted, 0], [S.device !== 'all' ? ' · ' + S.device : '', C.muted, 0]],
+    right: [['since ' + (hs === 'all' ? 'Mar 11 2025' : (() => { const d = new Date(H[hs].since + 'T00:00:00'); return MON[d.getMonth()] + ' ' + d.getDate() + ' ' + d.getFullYear(); })()), C.muted, 0]] });
+  const val = allTimeFor(hs);
+  const str = (val / 1e9).toFixed(4);
+  for (let i = 0; i < str.length; i++) if (prevDigits && str[i] !== prevDigits[i] && prevDigits.length === str.length) digitFlash[i] = realNow;
+  prevDigits = str;
+  const bw = bigText(x + 3, y + 1, str + 'B', (i, ch) => ch === 'B' ? C.accent : (realNow - (digitFlash[i] || -9999) < 450 ? C.accent2 : C.bright));
+  const rx = x + 3 + bw + 4, aw = x + w - 2 - rx;
+  // exact counter
+  segs(rx, y + 1, [[Math.round(val).toLocaleString('en-US'), C.bright, 1], [' tokens', C.muted]]);
+  const todayTok = ((hs === 'all' ? D.daily[D.daily.length - 1].total : D.daily[D.daily.length - 1].byHarness[hs]) + liveDelta(hs)) * devShare();
+  const tr = liveFrac() ? [['today ', C.muted], [fT(todayTok), C.text, 1], ['  ' + spin() + ' ', C.good], ['live', C.good]] : [['today ', C.muted], [fT(todayTok), C.text, 1], ['  · idle', C.muted]];
+  segs(rx + aw - segsLen(tr), y + 1, tr);
+  const costAll = (hs === 'all' ? ALLTIME_COST : sum(D.models.filter(m => m.harness === hs).map(m => m.cost))) * devShare();
+  const sess = Math.round(D.summary.sessionsAllTime * (hs === 'all' ? 1 : H[hs].allTime / D.summary.allTimeTokens) * devShare());
+  segs(rx, y + 2, [[fCK(costAll), C.accent2, 1], [' est. cost', C.muted], ['  ·  ', C.dim], [sess.toLocaleString('en-US'), C.text, 1], [' sessions', C.muted], ['  ·  ', C.dim],
+    [S.device === 'all' ? '3' : '1', C.text, 1], [' devices', C.muted], ['  ·  ', C.dim], [hs === 'all' ? '6' : String(D.accounts.filter(a => a.harness === hs).length), C.text, 1], [' accounts', C.muted]]);
+  // throughput sparkline (braille area, scrolling)
+  put(rx, y + 3, 'THROUGHPUT', C.label, null, 1);
+  const lf = liveFrac();
+  segs(rx, y + 4, lf ? [[fT(RATE.cur * lf), C.accent, 1], ['/min', C.muted]] : [['idle', C.muted, 1]]);
+  const sw = aw - 13, smp = RATE.samples.slice(-sw * 2);
+  areaBraille(rx + 13, y + 3, sw, 2, smp, C.accent, { max: Math.max(...RATE.samples) * 1.05, colorFn: i => i >= smp.length - 4 ? C.accent2 : mix(C.accent, C.panel, 0.25 * (1 - i / smp.length)) });
+  // range stats
+  const rt = rangeTokens(hs, S.range) * devShare(), rp = rangeTokens(hs, S.range, 1) * devShare();
+  const rc = rangeCost(hs, S.range) * devShare(), rcp = rangeCost(hs, S.range, 1) * devShare();
+  const rs = Math.round(D.summary.sessionsAllTime * rt / D.summary.allTimeTokens);
+  const delta = (a, b) => { if (!b) return ['', C.muted]; const p = (a / b - 1) * 100; return [(p >= 0 ? ' ▲' : ' ▼') + Math.abs(p).toFixed(0) + '%', p >= 0 ? C.good : C.bad]; };
+  const d1 = delta(rt, rp), d2 = delta(rc, rcp);
+  segs(rx, y + 5, [[padR(RANGE_LABEL[S.range].toUpperCase(), 13), C.label, 1], [fT(rt), C.bright, 1], [d1[0], d1[1]], ['   ', C.muted], [fCK(rc), C.text, 1], [d2[0], d2[1]], ['   ', C.muted], [rs.toLocaleString('en-US'), C.text, 1], [' sessions', C.muted]]);
+  const ndays = S.range === '24h' ? 1 : S.range === '7d' ? 7 : S.range === '30d' ? 30 : S.range === '90d' ? 90 : D.daily.length;
+  const dd = D.daily.slice(-ndays); let pk = dd[0];
+  dd.forEach(e => { if ((hs === 'all' ? e.total : e.byHarness[hs]) > (hs === 'all' ? pk.total : pk.byHarness[hs])) pk = e; });
+  const pkd = new Date(pk.date + 'T00:00:00');
+  segs(rx, y + 6, [[padR('', 13), C.dim], ['avg ', C.muted], [fT(rt / ndays), C.text], ['/day', C.muted], ['  ·  ', C.dim], ['peak ', C.muted], [MON[pkd.getMonth()] + ' ' + pkd.getDate(), C.text], [' ' + fT((hs === 'all' ? pk.total : pk.byHarness[hs]) * devShare()), C.muted],
+    ['  ·  ', C.dim], [rp ? 'prev ' + fT(rp) : 'since day one', C.muted]]);
+  // share bar + legend
+  const parts = hs === 'all' ? HORDER.map(k => ({ name: k, v: H[k].allTime + LIVE_ADD[k], color: HC[k] })) : modelSplit(hs, 'all').map(m => ({ name: m.name, v: m.tokens, color: m.color }));
+  const tot = sum(parts.map(p => p.v)) || 1, BW = bw;
+  const sw2 = ease(sweepT());
+  // thin share bar: lower half-blocks, one colour per cell (nearest segment), so it sits clear of the digits
+  const bounds = []; let acc = 0; parts.forEach(p => { acc += p.v / tot; bounds.push(acc); });
+  for (let c = 0; c < BW; c++) {
+    const f = (c + 0.5) / BW; if (f > sw2) { cell(x + 3 + c, y + 7, '▄', C.track); continue; }
+    const k = bounds.findIndex(b => f <= b); cell(x + 3 + c, y + 7, '▄', parts[k < 0 ? parts.length - 1 : k].color);
+  }
+  let lx = x + 3 + BW + 4;
+  parts.forEach(p => {
+    const pct = p.v / tot * 100, item = [['■', p.color], [' ' + p.name + ' ', C.text], [(pct < 1 ? pct.toFixed(1) : pct.toFixed(0)) + '%', C.muted], ['  ', C.muted]];
+    if (lx + segsLen(item) > x + w - 1) return; lx = segs(lx, y + 7, item);
+  });
+}
+
+/* ---------- timeline ---------- */
+const TL = { lanes: [], ws: 0, we: 0 };
+function buildLanes(ws, we) {
+  const daily = S.scale === 'daily', byModel = S.harness !== 'all';
+  const vis = SES.filter(s => passH(s) && passD(s) && s.start < we && endOf(s) > ws);
+  const order = byModel ? D.models.map(m => m.id) : HORDER, groups = {};
+  vis.forEach(s => { const k = s.device + '|' + seriesKey(s); (groups[k] || (groups[k] = [])).push(s); });
+  const keys = Object.keys(groups).sort((p, q) => { const [dp, sp] = p.split('|'), [dq, sq] = q.split('|'); return (DEVS.indexOf(dp) - DEVS.indexOf(dq)) || (order.indexOf(sp) - order.indexOf(sq)); });
+  const lanes = []; let devIdx = -1, lastDev = null;
+  keys.forEach(k => {
+    const [dev, key] = k.split('|'); if (dev !== lastDev) { devIdx++; lastDev = dev; }
+    const ss = groups[k].sort((a, b) => a.start - b.start), subs = [];
+    ss.forEach(s => {
+      if (daily) { if (!subs.length) subs.push({ list: [], lastEnd: 0 }); subs[0].list.push(s); return; }
+      const sub = subs.find(u => u.lastEnd <= s.start - MIN);
+      if (sub) { sub.list.push(s); sub.lastEnd = endOf(s); } else subs.push({ list: [s], lastEnd: endOf(s) });
+    });
+    subs.forEach((sub, i) => lanes.push({ device: dev, key, sub: i, devIdx, sessions: sub.list, color: byModel ? MC[key] : HC[key], label: byModel ? short(key) : key }));
+  });
+  return lanes;
+}
+function stripHourly(ws, we, pw) {
+  const bw = (we - ws) / pw, buckets = new Map();
+  SES.forEach(s => {
+    if (!passH(s) || !passD(s)) return;
+    const e = Math.min(endOf(s), demoNow); if (e <= ws - bw || s.start >= we) return;
+    const rate = Math.min(9e5, s.tokens / Math.max(1, (endOf(s) - s.start) / MIN));
+    for (let k = Math.floor(Math.max(s.start, ws - bw) / bw); k * bw < e; k++) {
+      const ov = Math.min(e, (k + 1) * bw) - Math.max(s.start, k * bw); if (ov <= 0) continue;
+      let m = buckets.get(k); if (!m) buckets.set(k, m = {});
+      const key = seriesKey(s); m[key] = (m[key] || 0) + ov / MIN * rate * (0.35 + 1.3 * noise(s.seed, k));
+    }
+  });
+  const cols = [];
+  for (let i = 0; i < pw; i++) { const k = Math.floor((ws + (i + 0.5) * bw) / bw); cols.push(k * bw <= demoNow ? (buckets.get(k) || null) : null); }
+  return { cols, per: bw / MIN, unit: '/min' };
+}
+const H0 = new Date(D.hourly[0].ts).getTime();
+function stripDaily(ws, we, pw) {
+  const bw = (we - ws) / pw, cols = [];
+  for (let i = 0; i < pw; i++) {
+    const t = ws + (i + 0.5) * bw; if (t > demoNow) { cols.push(null); continue; }
+    const idx = clamp(Math.floor((t - H0) / HOUR), 0, D.hourly.length - 1), e = D.hourly[idx], m = {};
+    if (S.harness === 'all') HORDER.forEach(h => { m[h] = e.byHarness[h] * devShare(); });
+    else D.models.filter(md => md.harness === S.harness).forEach(md => { m[md.id] = e.byHarness[S.harness] * md.allTime / H[S.harness].allTime * (0.7 + 0.6 * noise(hash32(md.id), idx)) * devShare(); });
+    cols.push(m);
+  }
+  return { cols, per: 1, unit: '/h' };
+}
+function drawTimeline(x, y, w, h) {
+  const daily = S.scale === 'daily', byModel = S.harness !== 'all';
+  const LW = 26, ax = x + 1 + LW, px0 = ax + 1, pw = x + w - 1 - px0;
+  let ws, we;
+  if (daily) { ws = dayStart(demoNow) - 6 * DAY; we = ws + 7 * DAY; } else { we = demoNow + 22 * MIN; ws = we - 382 * MIN; }
+  TL.ws = ws; TL.we = we;
+  const span = we - ws, X = t => (t - ws) / span * pw, nowF = X(demoNow), nowC = Math.floor(nowF), nowFrac = nowF - nowC;
+  const perCol = span / pw / MIN;
+  box(x, y, w, h, { fg: C.focus, title: [['TIMELINE', C.bright, 1], [daily ? '  last 7 days' : '  last 6 hours', C.text, 0], ['  · lanes = device × ' + (byModel ? 'model' : 'harness') + ' · 1 col ≈ ' + (perCol >= 60 ? (perCol / 60).toFixed(1) + ' h' : perCol.toFixed(1) + ' min'), C.muted, 0]],
+    footL: (byModel ? D.models.filter(m => m.harness === S.harness).map(m => [['●', MC[m.id]], [' ' + short(m.id) + '  ', C.muted]]) : HORDER.map(k => [['●', HC[k]], [' ' + k + '  ', C.muted]])).flat().concat([['▌', C.text], [' live  ', C.muted], ['▌', mix(C.text, C.panel, 0.35)], [' done  ', C.muted], ['╱', C.dim], [' ahead', C.muted]]),
+    foot: [['←→', C.text], [' session  ', C.muted], ['↑↓', C.text], [' lane  ', C.muted], ['d', C.text], [daily ? ' hourly' : ' daily', C.muted]] });
+  // now marker on the top border
+  const nowLab = ' now ' + fmtClock(demoNow) + ' ';
+  if (nowC >= 0 && nowC < pw) { put(px0 + nowC - len(nowLab), y, nowLab, C.accent, C.panel, 1); cell(px0 + nowC, y, '▼', C.accent, C.panel); }
+  const rS = y + 1, SH = 4, rA = y + 5, rL = y + 6, NL = h - 8, rI = y + h - 2;
+  // ticks
+  const ticks = [];
+  if (!daily) { for (let t = Math.ceil(ws / (30 * MIN)) * 30 * MIN; t < we; t += 30 * MIN) ticks.push({ t, c: Math.round(X(t)), major: new Date(t).getMinutes() === 0 }); }
+  else { for (let k = 0; k <= 7; k++) ticks.push({ t: ws + k * DAY, c: Math.round(X(ws + k * DAY)), major: true }); }
+  // strip
+  const st = daily ? stripDaily(ws, we, pw) : stripHourly(ws, we, pw);
+  const order = byModel ? D.models.filter(m => m.harness === S.harness).map(m => ({ key: m.id, color: MC[m.id] })) : HORDER.map(k => ({ key: k, color: HC[k] }));
+  let maxV = 0; st.cols.forEach(v => { if (v) maxV = Math.max(maxV, sum(Object.values(v))); }); maxV = maxV || 1;
+  for (let r = 0; r < SH; r++) { cell(ax, rS + r, r === 0 ? '┬' : '│', C.dim, C.panel); }
+  for (let i = 0; i < pw; i++) for (let r = 0; r < SH; r++) if (i > nowF) cell(px0 + i, rS + r, ' ', null, C.future);
+  ticks.forEach(tk => { if (tk.c > 0 && tk.c < pw && tk.c < nowF) for (let r = 0; r < SH; r++) cell(px0 + tk.c, rS + r, '┊', C.grid, C.panel); });
+  st.cols.forEach((v, i) => {
+    if (!v) return; const cur = i === nowC || (i === nowC - 1 && nowFrac < 0.15);
+    stackCol(px0 + i, rS + SH - 1, SH, order.filter(o => v[o.key] > 0).map(o => ({ v: v[o.key] / maxV * SH * 8, color: cur ? mix(o.color, C.white, 0.35) : o.color })), C.panel);
+  });
+  if (nowC >= 0 && nowC < pw) for (let r = 0; r < SH; r++) { const ch = chAt(px0 + nowC, rS + r); if (ch === ' ' || ch === '┊') cell(px0 + nowC, rS + r, nowFrac < 0.3 ? '▏' : nowFrac > 0.7 ? '▕' : '│', C.accent, null); }
+  put(x + 2, rS, 'THROUGHPUT', C.label, null, 1);
+  segs(x + 2, rS + 1, [['peak ', C.muted], [fT(maxV / st.per), C.text], [st.unit, C.muted]]);
+  const nz = st.cols.filter(Boolean).map(v => sum(Object.values(v)));
+  segs(x + 2, rS + 2, [['avg  ', C.muted], [fT(sum(nz) / Math.max(1, nz.length) / st.per), C.text], [st.unit, C.muted]]);
+  segs(x + 2, rS + 3, liveFrac() ? [['now  ', C.muted], [fT(RATE.cur * liveFrac()), C.accent, 1], ['/min', C.muted]] : [['now  ', C.muted], ['idle', C.muted, 1]]);
+  // axis row
+  fillR(x + 1, rA, w - 2, 1, C.panel);
+  put(x + 2, rA, padR('DEVICE', 11) + '  ' + (byModel ? 'MODEL' : 'HARNESS'), C.label, null, 1);
+  cell(ax, rA, '┼', C.dim);
+  for (let i = 0; i < pw; i++) cell(px0 + i, rA, '─', C.dim);
+  ticks.forEach((tk, n) => {
+    if (tk.c < 0 || tk.c >= pw) return;
+    cell(px0 + tk.c, rA, '┬', C.dim);
+    if (daily) {
+      if (n >= 7) return;
+      const cm = Math.round((X(tk.t) + X(tk.t + DAY)) / 2), lab = fmtDay(tk.t), isToday = dayStart(demoNow) === tk.t, wd = new Date(tk.t).getDay();
+      put(px0 + cm - 3, rA, ' ' + lab + ' ', isToday ? C.accent : (wd === 0 || wd === 6) ? C.muted : C.text, null, isToday);
+    } else {
+      const lab = fmtHM(tk.t); if (tk.c + 6 >= pw || (nowC >= tk.c - 1 && nowC <= tk.c + 6)) return;
+      put(px0 + tk.c + 1, rA, lab, tk.major ? C.text : C.muted, null, tk.major);
+    }
+  });
+  if (nowC >= 0 && nowC < pw && '─┬'.includes(chAt(px0 + nowC, rA))) cell(px0 + nowC, rA, '┼', C.accent);
+  // lanes (a blank row between device groups when there is room)
+  const L = buildLanes(ws, we); TL.lanes = L;
+  const selLane = L.findIndex(l => l.sessions.some(s => s.id === S.sel));
+  const ngroups = new Set(L.map(l => l.device)).size, disp = [];
+  if (L.length + ngroups - 1 <= NL) L.forEach((ln, i) => { if (i > 0 && L[i - 1].device !== ln.device) disp.push({ sep: true }); disp.push({ li: i }); });
+  else {
+    const cap = L.length > NL ? NL - 1 : NL; let off = 0; if (selLane >= cap) off = selLane - cap + 1;
+    for (let i = off; i < Math.min(L.length, off + cap); i++) disp.push({ li: i });
+    if (L.length > cap) disp.push({ more: L.length - off - cap });
+  }
+  for (let k = 0; k < NL; k++) {
+    const ry = rL + k, dd = disp[k] || {}, ln = dd.li != null ? L[dd.li] : null;
+    const lbg = ln ? (ln.devIdx % 2 ? C.panel2 : C.panel) : C.panel;
+    fillR(x + 1, ry, w - 2, 1, lbg);
+    cell(ax, ry, '│', C.dim, lbg);
+    const fbg = mix(lbg, C.void, 0.35);
+    for (let i = 0; i < pw; i++) {
+      if (i > nowF) cell(px0 + i, ry, (i + k) % 2 ? ' ' : '╱', mix(C.grid, fbg, 0.25), fbg);
+      else if (daily) { const wd = new Date(ws + (i + 0.5) / pw * span).getDay(); if (wd === 0 || wd === 6) cell(px0 + i, ry, ' ', null, mix(lbg, C.void, 0.22)); }
+    }
+    ticks.forEach(tk => { if (tk.c > 0 && tk.c < pw && tk.c < nowF) cell(px0 + tk.c, ry, '┊', C.grid, lbg); });
+    if (dd.more) put(x + 2, ry, '↓ ' + dd.more + ' more lanes · ↑↓', C.muted, lbg);
+    if (ln) {
+      const li = dd.li, first = li === 0 || L[li - 1].device !== ln.device, isSelLane = selLane === li;
+      if (isSelLane) cell(x + 1, ry, '▌', C.accent, lbg);
+      if (first) put(x + 2, ry, padR(ln.device, 10), DEV[ln.device].online ? C.text : C.muted, lbg, isSelLane);
+      cell(x + 13, ry, ln.sub ? '•' : '●', ln.color, lbg);
+      put(x + 15, ry, padR(ln.sub ? '└ #' + (ln.sub + 1) : ln.label, 10), ln.sub ? C.muted : C.text, lbg);
+      if (ln.sessions.some(s => s.live)) cell(x + 26, ry, spin(), C.good, lbg);
+      const bars = [];
+      ln.sessions.forEach(s => {
+        const e = endOf(s), a = X(s.start) * 8, b = X(e) * 8; if (b < 0 || a > pw * 8) return;
+        const sel = s.id === S.sel; let col = s.live ? ln.color : mix(ln.color, lbg, 0.32);
+        if (sel) col = mix(ln.color, C.white, 0.2);
+        if (s.live && realNow - s.flash < 260) col = mix(ln.color, C.white, 0.5);
+        bars.push({ a, b, color: col, s, min: true });
+      });
+      segRow(px0, ry, pw, bars, null);
+      bars.forEach(br => {
+        const s = br.s, c0 = Math.max(0, Math.ceil(br.a / 8 - 1e-6)), c1 = Math.min(pw, Math.floor(br.b / 8 + 1e-6)), n = c1 - c0;
+        const ca = Math.max(0, Math.floor(br.a / 8)), cb = Math.min(pw, Math.ceil(br.b / 8));
+        hit(px0 + ca, ry, Math.max(1, cb - ca), 1, () => selectSession(s.id));
+        if (n < 4) return;
+        const ink = textOn(br.color), bold = s.id === S.sel || s.live, tok = fT(s.tokens), room = n - 2;
+        if (room >= len(s.title) + len(tok) + 3) { put(px0 + c0 + 1, ry, s.title, ink, null, bold); putR(px0 + c1 - 2, ry, tok, ink === C.ink ? mix(C.ink, br.color, 0.35) : C.muted, null, 0); }
+        else put(px0 + c0 + 1, ry, trunc(s.title, room), ink, null, bold);
+      });
+    }
+    if (nowC >= 0 && nowC < pw) { const ch = chAt(px0 + nowC, ry); if (ch === ' ' || ch === '┊' || ch === '╱') cell(px0 + nowC, ry, nowFrac < 0.3 ? '▏' : nowFrac > 0.7 ? '▕' : '│', C.accent, null); }
+  }
+  if (!L.length) putC(px0 + pw / 2, rL + 2, 'no sessions in this window for the current filters', C.muted, null);
+  // selected session span marker
+  fillR(x + 1, rI, w - 2, 1, C.panel);
+  cell(ax, rI, '│', C.dim);
+  const ss = BYID[S.sel];
+  put(x + 2, rI, 'SELECTED', C.label, null, 1);
+  if (ss) {
+    put(x + 11, rI, ss.id, C.accent2, null, 1);
+    const a = X(ss.start), b = X(endOf(ss));
+    const info = (ss.live ? fmtHM(ss.start) + ' → now' : fmtHM(ss.start) + ' → ' + fmtHM(ss.end)) + ' · ' + fmtDurS(endOf(ss) - ss.start) + ' · ' + fT(ss.tokens) + ' · ' + fC(ss.cost);
+    if (b >= 0 && a < pw) {
+      const c0 = clamp(Math.floor(a), 0, pw - 1), c1 = clamp(Math.floor(b), 0, pw - 1);
+      if (c1 === c0) cell(px0 + c0, rI, '┼', C.accent); else { cell(px0 + c0, rI, '├', C.accent); for (let c = c0 + 1; c < c1; c++) cell(px0 + c, rI, '─', C.accent); cell(px0 + c1, rI, '┤', C.accent); }
+      if (c1 + 2 + len(info) < pw) put(px0 + c1 + 2, rI, info, C.text); else putR(px0 + c0 - 2, rI, info, C.text);
+    } else put(px0 + 1, rI, '◀ ' + info + '  (outside this window, press d)', C.muted);
+  }
+}
+
+/* ---------- event stream ---------- */
+function evPass(e) {
+  if (e.kind === 'sync') return S.device === 'all' || e.device === S.device;
+  return (S.harness === 'all' || e.harness === S.harness) && (S.device === 'all' || e.device === S.device);
+}
+const HFILES = ['src/index.ts', 'README.md', 'package.json', 'src/api/routes.ts', 'tests/unit.spec.ts', 'docs/notes.md', 'infra/main.tf', 'src/db/schema.sql'];
+let HIST = { key: '', list: [] };
+function historyEvents() {
+  const key = S.harness + '|' + S.device;
+  if (HIST.key === key) return HIST.list;
+  const out = [], lo = NOW0 - 9 * HOUR;
+  SES.forEach(s => {
+    if (!passH(s) || !passD(s) || endOf(s) < lo || s.start > NOW0) return;
+    const d = detail(s), n = d.turns.length, e = s.live ? NOW0 - 30000 : s.end;
+    const base = { sid: s.id, harness: s.harness, model: s.model, device: s.device, project: s.project, real: -9999 };
+    out.push(Object.assign({ kind: 'start', detail: s.title, tokens: 0, t: s.start }, base));
+    for (let i = Math.max(0, n - 5); i < n; i++) {
+      const tu = d.turns[i], t = s.start + (i + 0.5) / n * (e - s.start), tool = i % 2 ? null : (tu.tool || 'Read');
+      out.push(Object.assign(tool ? { kind: 'tool', tool, detail: tool === 'Bash' ? 'npm test' : HFILES[(s.seed + i) % HFILES.length], tokens: Math.round(tsum(tu) * 0.1) }
+        : { kind: 'tokens', detail: 'turn ' + (i + 1), tokens: Math.round(tsum(tu)) }, base, { t }));
+    }
+    if (!s.live) out.push(Object.assign({ kind: 'end', detail: fmtDurS(s.end - s.start) + ' · ' + fC(s.cost), tokens: s.tokens, t: s.end }, base));
+  });
+  out.sort((a, b) => a.t - b.t);
+  HIST = { key, list: out }; return out;
+}
+function drawEvents(x, y, w, h) {
+  evTimes = evTimes.filter(t => realNow - t < 5000);
+  const rate = evTimes.length / 5;
+  box(x, y, w, h, { title: [['EVENT STREAM', C.bright, 1], ['  tool calls · token bursts · sessions · sync', C.muted]],
+    right: S.paused ? [['‖ paused', C.warn, 1]] : [['●', Math.floor(realNow / 400) % 2 ? C.bad : mix(C.bad, C.panel, 0.5)], [' ' + rate.toFixed(1) + ' ev/s', C.muted]],
+    foot: [['space', C.text], [S.paused ? ' resume' : ' pause', C.muted]] });
+  const ix = x + 1, iw = w - 2;
+  put(ix + 1, y + 1, padR('TIME', 11) + padR('DEVICE', 11) + padR('PROJECT', 10) + padR('EVENT', 8) + padR('DETAIL', 15) + padL('TOKENS', 7), C.label, null, 1);
+  const rows = h - 3; let list = EV.filter(evPass).slice(-rows);
+  if (list.length < rows) { const t0 = list.length ? list[0].t : Infinity; list = historyEvents().filter(e => e.t < t0).slice(-(rows - list.length)).concat(list); }
+  list.forEach((e, k) => {
+    const ry = y + h - 1 - list.length + k, age = realNow - e.real, isSel = e.sid === S.sel;
+    const bg = age < 250 ? mix(C.accent, C.panel, 0.8) : age < 600 ? mix(C.accent, C.panel, 0.88) : age < 1100 ? mix(C.accent, C.panel, 0.94) : C.panel;
+    fillR(ix, ry, iw, 1, bg);
+    if (isSel) cell(ix, ry, '▌', C.accent, bg);
+    const col = e.harness ? (S.harness === 'all' ? HC[e.harness] : MC[e.model]) : C.muted;
+    put(ix + 1, ry, fmtClock(e.t), k === list.length - 1 ? C.bright : isSel ? C.accent2 : C.muted, bg);
+    cell(ix + 10, ry, e.kind === 'sync' ? '↕' : '●', col, bg);
+    put(ix + 12, ry, padR(e.device, 10), C.muted, bg);
+    put(ix + 23, ry, padR(e.project, 9), C.text, bg);
+    let kind, kcol, det = e.detail || '', dcol = C.muted;
+    if (e.kind === 'tool') { kind = e.tool === 'WebFetch' ? 'Fetch' : e.tool === 'TodoWrite' ? 'Todo' : e.tool; kcol = TOOLC[e.tool] || C.text; }
+    else if (e.kind === 'tokens') { kind = '▲ turn'; kcol = C.accent2; dcol = C.text; }
+    else if (e.kind === 'start') { kind = '▶ START'; kcol = C.good; dcol = C.bright; }
+    else if (e.kind === 'end') { kind = '■ END'; kcol = C.muted; }
+    else { kind = '↕ SYNC'; kcol = '#7FD1E8'; }
+    put(ix + 33, ry, padR(kind, 7), kcol, bg, e.kind === 'start' || e.kind === 'tokens');
+    put(ix + 41, ry, e.kind === 'tool' ? padR(truncL(det, 14), 14) : padR(det, 14), dcol, bg);
+    if (e.tokens) {
+      putR(ix + 61, ry, (e.kind === 'end' ? '' : '+') + fT(e.tokens), e.kind === 'tokens' ? C.bright : C.muted, bg, e.kind === 'tokens');
+      if (e.kind !== 'end') { const tb = mix(C.track, bg, 0.3), v = clamp(e.tokens / 60000, 0, 1) * 3 * 8; fillR(ix + 63, ry, 3, 1, tb); segRow(ix + 63, ry, 3, [{ a: 0, b: Math.max(1, v), color: e.kind === 'tokens' ? C.accent : mix(col, C.panel, 0.2) }], tb); }
+    }
+    if (e.sid) hit(ix, ry, iw, 1, () => selectSession(e.sid));
+  });
+}
+
+/* ---------- drill-in ---------- */
+function resumeCmd(s) { return { claude: 'claude --resume ', opencode: 'opencode --session ', codex: 'codex resume ', muse: 'muse resume ', gemini: 'gemini --resume ' }[s.harness] + s.id; }
+function drawDrill(x, y, w, h, s) {
+  const blink = Math.floor(realNow / 500) % 2 === 0;
+  box(x, y, w, h, { title: [['SESSION', C.bright, 1], [s ? '  ' + s.id : '', C.accent2, 0]],
+    right: s ? (s.live ? [[spin() + ' ', C.good], ['●', blink ? C.good : mix(C.good, C.panel, 0.5)], [' LIVE', C.good, 1]] : [['■ DONE', C.muted, 1]]) : null,
+    foot: [['enter', C.text], [' open  ', C.muted], ['y', C.text], [' copy resume', C.muted]] });
+  if (!s) { putC(x + w / 2, y + h / 2, 'select a session with ←→ or a click', C.muted); return; }
+  const ix = x + 2, iw = w - 4, col = seriesColor(s), d = detail(s);
+  let ry = y + 1;
+  const dur = endOf(s) - s.start;
+  const durTxt = s.live ? 'running ' + fmtDur(dur) : fmtHM(s.start) + '–' + fmtHM(s.end) + ' · ' + fmtDurS(dur);
+  put(ix, ry, trunc(s.title, iw - len(durTxt) - 2), C.bright, null, 1); putR(ix + iw - 1, ry, durTxt, s.live ? C.good : C.muted);
+  ry++;
+  const meta = [['●', col], [' ' + s.harness, C.text], [' · ', C.dim], [short(s.model), C.text], [' · ', C.dim], [ACC_SHORT[s.account], C.muted], [' · ', C.dim], [s.device, C.muted], [' · ', C.dim], [s.project, C.muted]];
+  segs(ix, ry, meta);
+  const lastTxt = s.live ? 'last ' + fmtAgo(demoNow - (s.lastEvent || demoNow)) : '';
+  if (lastTxt && segsLen(meta) + 2 + len(lastTxt) <= iw) putR(ix + iw - 1, ry, lastTxt, C.muted);
+  ry++;
+  const T = d.turns, cacheTot = sum(T.map(t => t.cache)), all = sum(T.map(tsum)) || 1;
+  segs(ix, ry, [['TOKENS ', C.label, 1], [fT(s.tokens), C.bright, 1], ['  COST ', C.label, 1], [fC(s.cost), C.accent2, 1], ['  TOOLS ', C.label, 1], [String(s.toolCalls), C.bright, 1],
+    ['  TURNS ', C.label, 1], [String(T.length), C.bright, 1], ['  CACHE ', C.label, 1], [Math.round(cacheTot / all * 100) + '%', C.bright, 1]]);
+  ry++;
+  const RW = 22, LWc = iw - RW - 2, rx = ix + LWc + 2;
+  const cCache = mix(col, C.panel, 0.55), cOut = mix(col, C.white, 0.55);
+  segs(ix, ry, [['PER TURN  ', C.label, 1], ['■', cCache], [' cache ', C.muted], ['■', col], [' in ', C.muted], ['■', cOut], [' out', C.muted]]);
+  put(rx, ry, 'TOOL MIX', C.label, null, 1);
+  for (let r = ry; r < y + h - 1 && r <= ry + (h > 30 ? 21 : 99); r++) cell(rx - 2, r, '│', C.faint, null);
+  ry++;
+  const big = h > 30;
+  const nW = big ? 20 : h - 2 - 4 - 1 - 3;
+  // waterfall
+  const n = T.length, k0 = Math.max(0, n - nW);
+  let base = 0; for (let i = 0; i < k0; i++) base += tsum(T[i]);
+  let top = base; for (let i = k0; i < n; i++) top += tsum(T[i]);
+  const BWc = LWc - 4 - 7, scale = BWc * 8 / Math.max(1, top - base);
+  let cum = base;
+  for (let i = k0; i < n; i++) {
+    const t = T[i], r = ry + (i - k0), fresh = s.live && i === n - 1 && realNow - d.newTurnAt < 1400;
+    put(ix, r, padL('t' + (i + 1), 3), fresh ? C.accent2 : C.muted);
+    const a0 = (cum - base) * scale, c1 = a0 + t.cache * scale, i1 = c1 + t.inp * scale, o1 = i1 + t.out * scale;
+    for (let c = 0; c < Math.floor(a0 / 8); c += 2) cell(ix + 4 + c, r, '·', C.faint, null);
+    segRow(ix + 4, r, BWc, [{ a: a0, b: c1, color: cCache, min: true }, { a: c1, b: i1, color: fresh ? mix(col, C.white, 0.4) : col }, { a: i1, b: o1, color: cOut }], C.panel);
+    putR(ix + LWc - 1, r, '+' + fT(tsum(t)), fresh ? C.accent2 : C.muted, null, fresh);
+    cum += tsum(t);
+  }
+  const ra = ry + nW;
+  cell(ix + 3, ra, '└', C.dim); for (let c = 0; c < BWc; c++) cell(ix + 4 + c, ra, '─', C.dim); cell(ix + 4 + BWc, ra, '┘', C.dim);
+  put(ix + 5, ra, ' ' + fT(base) + ' ', C.muted); putR(ix + 3 + BWc - 1, ra, ' ' + fT(top) + ' ', C.bright, null, 1);
+  putR(ix + LWc - 1, ra, 'Σ', C.dim);
+  // tool pie + legend
+  const tl = Object.entries(d.tools).sort((a, b) => b[1] - a[1]), top5 = tl.slice(0, 5), rest = sum(tl.slice(5).map(e => e[1]));
+  const slices = top5.map(([k, v]) => ({ k, v, color: TOOLC[k] })); if (rest) slices.push({ k: 'other', v: rest, color: TOOLC.other });
+  const flashI = realNow - d.toolFlashAt < 900 ? slices.findIndex(sl => sl.k === d.toolFlash) : -1;
+  const pw2 = big ? 20 : 14, ph = big ? 10 : 7, ppx = rx + Math.floor((RW - pw2) / 2);
+  pieBraille(ppx, ry, pw2, ph, slices, { hole: 0.5, hl: flashI >= 0 ? flashI : null, sweep: ease(sweepT()) });
+  const tot = sum(slices.map(sl => sl.v));
+  putC(ppx + pw2 / 2, ry + Math.floor(ph / 2) - 1, String(tot), C.bright, null, 1);
+  putC(ppx + pw2 / 2, ry + Math.floor(ph / 2), 'calls', C.muted);
+  slices.forEach((sl, i) => {
+    const lr = ry + ph + Math.floor(i / 2), lc = rx + (i % 2) * 12; if (lr >= ra + 1) return;
+    segs(lc, lr, [['■', sl.color], [' ' + padR(sl.k === 'TodoWrite' ? 'Todo' : sl.k === 'WebFetch' ? 'Fetch' : sl.k, 5), i === flashI ? C.bright : C.text, i === flashI], [padL(Math.round(sl.v / tot * 100) + '%', 4), C.muted]]);
+  });
+  // cost so far
+  let rc = ra + 1;
+  const perMin = s.cost / Math.max(1, dur / MIN);
+  segs(ix, rc, [['COST SO FAR  ', C.label, 1], [fC(s.cost), C.accent2, 1], ['  ·  ' + fC(perMin) + '/min  ·  $' + s.perM.toFixed(2) + '/M tok', C.muted]]);
+  if (s.live) putR(ix + iw - 1, rc, '▲ live', blink ? C.good : mix(C.good, C.panel, 0.4), null, 1);
+  rc++;
+  let cc = 0; const curve = T.map(t => (cc += tsum(t) / 1e6 * s.perM));
+  const cw2 = iw, vals = resample(curve, cw2 * 2);
+  areaBraille(ix, rc, cw2, 2, vals, C.accent2, { max: (curve[curve.length - 1] || 1) * 1.02, colorFn: (i) => i > vals.length - 3 && s.live ? C.bright : mix(C.accent2, C.panel, 0.3 - 0.3 * i / vals.length) });
+  if (!big) return;
+  // big mode (Sessions tab): recent activity + resume command
+  let rr = rc + 3;
+  put(ix, rr, 'RECENT ACTIVITY', C.label, null, 1); for (let c = ix + 16; c < ix + iw; c++) cell(c, rr, '─', C.line);
+  rr++;
+  const room = y + h - 1 - 4 - rr;
+  const mine = EV.filter(e => e.sid === s.id).slice(-room);
+  const older = Math.max(0, room - mine.length), firstT = mine.length ? mine[0].t : endOf(s);
+  const nT = Math.min(older, T.length);
+  T.slice(Math.max(0, T.length - mine.length - nT), T.length - mine.length).forEach((t, k) => {
+    const r = rr + k, ti = T.length - mine.length - nT + k;
+    const tt = Math.min(firstT - (nT - k) * 9000, s.start + (ti + 0.5) / T.length * (firstT - s.start));
+    put(ix, r, fmtClock(tt), C.dim); put(ix + 10, r, padR(t.tool || 'Read', 8), mix(TOOLC[t.tool] || C.text, C.panel, 0.35));
+    put(ix + 19, r, padR('turn ' + (ti + 1) + ' · cache ' + Math.round(t.cache / tsum(t) * 100) + '%', 26), C.muted); putR(ix + iw - 1, r, '+' + fT(tsum(t)), C.dim);
+  });
+  mine.forEach((e, k) => {
+    const r = rr + nT + k, fresh = realNow - e.real < 900; put(ix, r, fmtClock(e.t), fresh ? C.bright : C.muted);
+    put(ix + 10, r, padR(e.kind === 'tool' ? e.tool : e.kind === 'tokens' ? '▲ turn' : e.kind.toUpperCase(), 8), e.kind === 'tool' ? TOOLC[e.tool] : C.accent2);
+    put(ix + 19, r, padR(e.kind === 'tool' ? truncL(e.detail, 26) : e.detail, 26), C.text);
+    if (e.tokens) putR(ix + iw - 1, r, '+' + fT(e.tokens), fresh ? C.accent2 : C.muted);
+  });
+  const rz = y + h - 4;
+  put(ix, rz, 'RESUME', C.label, null, 1);
+  fillR(ix, rz + 1, iw, 1, '#151C2C'); segs(ix + 1, rz + 1, [['$ ', C.muted], [resumeCmd(s), C.bright]], '#151C2C'); putR(ix + iw - 2, rz + 1, 'y copy', C.dim, '#151C2C');
+}
+
+/* ---------- right side panel ---------- */
+function drawLive(x, y, w, h) {
+  const lv = liveSessions();
+  const recent = SES.filter(s => !s.live && passH(s) && passD(s) && s.end && s.end <= demoNow).sort((a, b) => b.end - a.end);
+  box(x, y, w, h, { title: [['LIVE NOW', C.bright, 1]], right: lv.length ? [[String(lv.length), C.good, 1], [' live · ', C.muted], [fT(RATE.cur * liveFrac()), C.text], ['/min', C.muted]] : [['none live · showing recent', C.muted]] });
+  const slots = lv.concat(recent).slice(0, Math.floor((h - 2) / 2));
+  slots.forEach((s, i) => {
+    const ry = y + 1 + i * 2, sel = s.id === S.sel, bg = sel ? C.sel : C.panel, col = seriesColor(s);
+    fillR(x + 1, ry, w - 2, 2, bg);
+    if (sel) { cell(x + 1, ry, '▌', C.accent, bg); cell(x + 1, ry + 1, '▌', C.accent, bg); }
+    if (s.live) {
+      const fl = realNow - s.flash < 260;
+      cell(x + 2, ry, spin(), C.good, bg); cell(x + 4, ry, '●', fl ? C.white : col, bg);
+      put(x + 6, ry, padR(S.harness === 'all' ? s.harness : short(s.model), 9), C.text, bg, 1);
+      put(x + 16, ry, padR(s.project, 10), C.text, bg); put(x + 27, ry, padR(s.device, 10), C.muted, bg);
+      putR(x + w - 3, ry, fmtDur(demoNow - s.start), C.text, bg);
+      put(x + 4, ry + 1, padR(s.title, 24), C.bright, bg);
+      const sp = []; for (let k = 0; k < s.spark.length; k += 2) sp.push(s.spark[k] + s.spark[k + 1]);
+      spark8(x + 29, ry + 1, sp, (k) => k >= sp.length - 1 ? mix(col, C.white, 0.35) : mix(col, bg, 0.15), bg);
+      putR(x + w - 3, ry + 1, fT(s.tokens), fl ? C.white : C.bright, bg, 1);
+    } else {
+      cell(x + 2, ry, '■', C.dim, bg); cell(x + 4, ry, '●', mix(col, C.panel, 0.4), bg);
+      put(x + 6, ry, padR(S.harness === 'all' ? s.harness : short(s.model), 9), C.muted, bg);
+      put(x + 16, ry, padR(s.project, 10), C.muted, bg); put(x + 27, ry, padR(s.device, 10), C.dim, bg);
+      putR(x + w - 3, ry, 'ended ' + fmtAgo(demoNow - s.end), C.muted, bg);
+      put(x + 4, ry + 1, padR(s.title, 30), C.muted, bg); putR(x + w - 3, ry + 1, fT(s.tokens), C.muted, bg);
+    }
+    hit(x + 1, ry, w - 2, 2, () => selectSession(s.id));
+  });
+}
+function drawDonut(x, y, w, h) {
+  const byModel = S.harness !== 'all';
+  const items = (byModel ? modelSplit(S.harness, S.range) : accountSplit(S.range)).filter(i => i.cost > 0).sort((a, b) => b.cost - a.cost);
+  const tot = sum(items.map(i => i.cost)) || 1;
+  box(x, y, w, h, { title: [[byModel ? 'COST BY MODEL' : 'COST BY ACCOUNT', C.bright, 1]], right: [[RANGE_LABEL[S.range], C.muted]] });
+  const hl = STATIC ? 0 : Math.floor((realNow - T0) / 2600) % items.length;
+  const dw = 22, dh = 11;
+  pieBraille(x + 2, y + 1, dw, dh, items.map(i => ({ v: i.cost, color: i.color })), { hole: 0.56, hl, sweep: ease(sweepT()) });
+  const cx = x + 2 + dw / 2;
+  putC(cx, y + 5, fCK(tot), C.bright, null, 1);
+  putC(cx, y + 6, S.range === 'all' ? 'all-time' : S.range, C.muted);
+  const lx = x + 26;
+  items.slice(0, 7).forEach((it, i) => {
+    const ry = y + 1 + i, on = i === hl;
+    segs(lx, ry, [['●', it.color], [' ' + padR(it.name, 10) + ' ', on ? C.bright : C.text, on], [padL(fCK(it.cost), 7), on ? C.bright : C.muted], [padL(Math.round(it.cost / tot * 100) + '%', 4), on ? C.accent2 : C.dim, on]]);
+  });
+  const it = items[hl];
+  if (it) {
+    put(lx, y + h - 3, '▸ ' + trunc(byModel ? it.full : it.full, 21), C.bright, null, 1);
+    segs(lx, y + h - 2, [[fT(it.tokens), C.text], [' tok · ', C.muted], [byModel ? it.plan : it.plan + ' · ' + it.harness, C.muted]]);
+  }
+}
+function drawQuotas(x, y, w, h) {
+  const qs = D.quotas.filter(q => S.harness === 'all' || q.harness === S.harness);
+  box(x, y, w, h, { title: [['QUOTAS', C.bright, 1]], right: [['used · resets in', C.muted]] });
+  if (!qs.length) { put(x + 2, y + 2, H[S.harness].name + ' has no plan limits', C.muted); put(x + 2, y + 3, 'billed per token through the API', C.dim); return; }
+  const sw = ease(sweepT());
+  qs.slice(0, h - 2).forEach((q, i) => {
+    const ry = y + 1 + i, pct = q.usedPct, colr = pct >= 80 ? C.bad : pct >= 60 ? C.warn : C.good;
+    cell(x + 2, ry, '●', HC[q.harness]);
+    put(x + 4, ry, padR(q.account, 10), C.text); put(x + 15, ry, padR(q.window, 4), C.muted);
+    meter(x + 20, ry, 14, pct / 100 * sw, colr, '#232C40');
+    const blink = pct >= 80 && Math.floor(realNow / 600) % 2 === 0;
+    putR(x + 38, ry, pct + '%', blink ? C.bright : colr, null, pct >= 80);
+    putR(x + w - 3, ry, q.resetsIn, C.muted);
+  });
+}
+function drawAlerts(x, y, w, h) {
+  const list = D.alerts.filter(a => S.harness === 'all' || a.text.includes(S.harness) || a.kind !== 'QUOTA');
+  box(x, y, w, h, { title: [['ALERTS', C.bright, 1]], right: [[String(list.length + (burstAlert && realNow - burstAlert.at < 9000 ? 1 : 0)), C.warn, 1], [' open', C.muted]] });
+  const chipC = { QUOTA: C.bad, SPEND: C.warn, SYNC: C.dim, BURST: C.accent2 };
+  const rows = list.map(a => ({ kind: a.kind, text: a.text }));
+  if (burstAlert && realNow - burstAlert.at < 9000) rows.unshift({ kind: 'BURST', text: burstAlert.s.id + ' +' + fT(burstAlert.tok) + ' in one turn · ' + burstAlert.s.project, fresh: realNow - burstAlert.at < 1200 });
+  else rows.push({ kind: 'OK', text: 'no anomalies in the live feed · checked ' + fmtHM(demoNow) });
+  rows.slice(0, h - 2).forEach((a, i) => {
+    const ry = y + 1 + i, cb = chipC[a.kind] || '#1B2A22', cf = a.kind === 'OK' ? C.good : a.kind === 'SYNC' ? C.text : C.ink;
+    put(x + 2, ry, ' ' + padR(a.kind, 5) + ' ', cf, cb, 1);
+    put(x + 10, ry, trunc(a.text, w - 12), a.fresh ? C.bright : a.kind === 'OK' ? C.muted : C.text);
+  });
+}
+function deviceSplit(dev) {
+  const m = {}; HORDER.forEach(h => { m[h] = 0; });
+  SES.forEach(s => { if (s.device === dev) m[s.harness] += s.tokens; });
+  const t = sum(Object.values(m)) || 1; HORDER.forEach(h => { m[h] = m[h] / t; }); return m;
+}
+const DSPLIT = {}; DEVS.forEach(d => { DSPLIT[d] = deviceSplit(d); });
+function devStatus(d) {
+  if (d.id === 'macbook') return ['this device', C.good];
+  if (!d.online) return ['asleep · synced ' + fmtAgo(demoNow - (NOW0 - 128 * MIN)), C.muted];
+  return ['synced ' + fmtAgo(demoNow - lastSync), realNow - syncFlash < 700 ? C.good : C.text];
+}
+function drawDevicesPanel(x, y, w, h) {
+  box(x, y, w, h, { title: [['DEVICES', C.bright, 1]], right: [['OneDrive', '#7FD1E8'], [' · every 2m', C.muted]] });
+  D.devices.forEach((d, i) => {
+    const ry = y + 1 + i * 3, act = S.device === 'all' || S.device === d.id, fl = realNow - syncFlash < 700 && syncDev === d.id;
+    const bg = fl ? mix('#7FD1E8', C.panel, 0.85) : C.panel;
+    fillR(x + 1, ry, w - 2, 1, bg);
+    cell(x + 2, ry, '●', d.online ? C.good : C.dim, bg);
+    put(x + 4, ry, padR(d.id, 11), act ? C.bright : C.muted, bg, act); put(x + 15, ry, padR(d.os, 11), C.muted, bg);
+    const [stt, stc] = devStatus(d); putR(x + w - 3, ry, stt, stc, bg);
+    const sp = DSPLIT[d.id], BW = 34; let acc = 0;
+    fillR(x + 4, ry + 1, BW, 1, C.track);
+    segRow(x + 4, ry + 1, BW, HORDER.filter(hh => S.harness === 'all' || hh === S.harness).map(hh => { const a = acc; acc += sp[hh] * BW * 8 * ease(sweepT()); return { a, b: acc, color: act ? HC[hh] : mix(HC[hh], C.panel, 0.5) }; }), C.track);
+    putR(x + w - 3, ry + 1, fT(d.allTime * (S.harness === 'all' ? 1 : sp[S.harness])), act ? C.text : C.muted, null, 1);
+    const ses = Math.round(D.summary.sessionsAllTime * d.allTime / DEV_TOTAL);
+    put(x + 4, ry + 2, ses.toLocaleString('en-US') + ' sessions · ' + (d.id === 'macbook' ? 'writes locally' : d.online ? 'pushes every 2m' : 'offline, will catch up'), C.dim);
+    hit(x + 1, ry, w - 2, 3, () => { S.device = S.device === d.id ? 'all' : d.id; });
+  });
+  const ry = y + h - 2, rem = 2 * MIN - (demoNow - lastSync), frac = 1 - rem / (2 * MIN);
+  segs(x + 2, ry, [['↕', '#7FD1E8'], [' OneDrive/agentmon ', C.muted]]);
+  gauge(x + 23, ry, 14, frac, mix('#7FD1E8', C.panel, 0.2));
+  putR(x + w - 3, ry, 'next ' + Math.floor(Math.max(0, rem) / MIN) + ':' + p2(Math.floor(Math.max(0, rem) / 1000) % 60), C.muted);
+}
+function drawRightPanel(x, y) {
+  drawLive(x, y, 52, 10); drawDonut(x, y + 10, 52, 13); drawQuotas(x, y + 23, 52, 8); drawAlerts(x, y + 31, 52, 6); drawDevicesPanel(x, y + 37, 52, 12);
+}
+
+/* ---------- Dashboard ---------- */
+function ensureSel() {
+  const s = BYID[S.sel];
+  if (s && passH(s) && passD(s)) return s;
+  const lv = liveSessions(); const alt = lv[0] || SES.find(x => passH(x) && passD(x));
+  if (alt) S.sel = alt.id; return alt || null;
+}
+function drawDashboard() {
+  const s = ensureSel();
+  drawHero(0, 2, 128, 9);
+  drawTimeline(0, 11, 128, 20);
+  drawEvents(0, 31, 68, 20);
+  drawDrill(68, 31, 60, 20, s);
+  drawRightPanel(128, 2);
+}
+
+/* ---------- Sessions tab ---------- */
+const SL = { list: [] };
+function inRange(s) { const lim = { '24h': DAY, '7d': 7 * DAY }[S.range]; return !lim || s.start > demoNow - lim || s.live; }
+function drawSessionsTab() {
+  const s = ensureSel();
+  const W = 118;
+  const list = SES.filter(x => passH(x) && passD(x) && inRange(x)).sort((a, b) => (b.live - a.live) || (b.start - a.start));
+  SL.list = list;
+  const totTok = sum(list.map(x => x.tokens)), totCost = sum(list.map(x => x.cost));
+  box(0, 2, W, 49, { fg: C.focus, title: [['SESSIONS', C.bright, 1], ['  ' + list.length + ' shown · ' + fT(totTok) + ' tokens · ' + fCK(totCost), C.muted]],
+    right: [['live first, then newest', C.muted]], foot: [['↑↓', C.text], [' select  ', C.muted], ['enter', C.text], [' details  ', C.muted], ['t', C.text], [' range', C.muted]] });
+  const ix = 1;
+  const cols = [[3, 'HARNESS'], [15, 'TITLE'], [44, 'PROJECT'], [55, 'MODEL'], [70, 'DEVICE'], [81, 'START'], [88, '  DUR'], [95, 'TOKENS'], [102, '   COST'], [110, 'TURNS']];
+  cols.forEach(([cx, t]) => put(ix + cx, 3, t, C.label, null, 1));
+  // rows with day headers
+  const rows = []; let lastDay = null;
+  list.forEach(x => {
+    const dk = x.live ? 'live' : dayStart(x.start);
+    if (dk !== lastDay) { lastDay = dk; const grp = list.filter(y2 => (y2.live ? 'live' : dayStart(y2.start)) === dk); rows.push({ day: dk, n: grp.length, tok: sum(grp.map(g => g.tokens)), cost: sum(grp.map(g => g.cost)) }); }
+    rows.push({ s: x });
+  });
+  const vis = 46, si = rows.findIndex(r => r.s && r.s.id === S.sel);
+  let off = 0; if (si >= vis - 3) off = Math.min(rows.length - vis, si - vis + 6); off = Math.max(0, off);
+  rows.slice(off, off + vis).forEach((r, k) => {
+    const ry = 4 + k;
+    if (!r.s) {
+      const lab = r.day === 'live' ? ' LIVE NOW ' : ' ' + (r.day === dayStart(demoNow) ? 'Today · ' : r.day === dayStart(demoNow) - DAY ? 'Yesterday · ' : '') + fmtDay(r.day) + ' ' + MON[new Date(r.day).getMonth()] + ' ';
+      for (let c = ix + 1; c < W - 2; c++) cell(c, ry, '─', C.line);
+      put(ix + 2, ry, lab, r.day === 'live' ? C.good : C.text, null, 1);
+      putR(W - 4, ry, ' ' + r.n + ' sessions · ' + fT(r.tok) + ' · ' + fCK(r.cost) + ' ', C.muted);
+      return;
+    }
+    const x = r.s, sel = x.id === S.sel, bg = sel ? C.sel : C.panel, col = seriesColor(x);
+    fillR(ix, ry, W - 2, 1, bg);
+    if (sel) cell(ix, ry, '▌', C.accent, bg);
+    cell(ix + 1, ry, x.live ? spin() : '·', x.live ? C.good : C.dim, bg);
+    cell(ix + 3, ry, '●', col, bg); put(ix + 5, ry, padR(x.harness, 9), C.text, bg);
+    put(ix + 15, ry, padR(x.title, 28), sel ? C.bright : C.text, bg, sel);
+    put(ix + 44, ry, padR(x.project, 10), C.muted, bg); put(ix + 55, ry, padR(short(x.model), 14), C.muted, bg);
+    put(ix + 70, ry, padR(x.device, 10), C.muted, bg); put(ix + 81, ry, fmtHM(x.start), C.text, bg);
+    putR(ix + 92, ry, fmtDurS(endOf(x) - x.start), x.live ? C.good : C.muted, bg);
+    putR(ix + 100, ry, fT(x.tokens), C.bright, bg, 1); putR(ix + 108, ry, fC(x.cost), C.accent2, bg);
+    const tv = detail(x).turns.slice(-12).map(tsum);
+    areaBraille(ix + 110, ry, 6, 1, resample(tv, 12), col, { min1: true, bg });
+    hit(ix, ry, W - 2, 1, () => selectSession(x.id));
+  });
+  if (rows.length > vis) { const th = Math.max(1, Math.round(vis * vis / rows.length)), tp = Math.round(off / (rows.length - vis) * (vis - th)); for (let k = 0; k < vis; k++) cell(W - 1, 4 + k, k >= tp && k < tp + th ? '┃' : '│', k >= tp && k < tp + th ? C.muted : C.dim, C.panel); }
+  drawDrill(W, 2, COLS - W, 49, s);
+}
+
+/* ---------- Accounts tab ---------- */
+const EXTRA_Q = { 'opencode zen': { window: 'month', usedPct: 38, resetsIn: 'Jan 1', label: 'budget $60' }, 'muse dev': { window: 'week', usedPct: 41, resetsIn: 'Mon 09:00', label: 'Pro' } };
+function ring(x, y, pct, color, label, sub) {
+  const sw = ease(sweepT());
+  pieBraille(x, y, 12, 6, [{ v: pct * sw, color }, { v: 100 - pct * sw, color: '#2A3450' }], { hole: 0.62 });
+  putC(x + 6, y + 2, Math.round(pct * sw) + '%', C.bright, null, 1); putC(x + 6, y + 3, label, C.muted);
+  if (sub) putC(x + 6, y + 6, sub, C.dim);
+}
+function drawAccountsTab() {
+  const accs = D.accounts.filter(a => S.harness === 'all' || a.harness === S.harness);
+  const split = accountSplit(S.range);
+  const cw = [43, 42, 43], chh = [24, 25];
+  accs.forEach((a, i) => {
+    const cx = [0, 43, 85][i % 3], cy = i < 3 ? 2 : 26, w = cw[i % 3], h = chh[i < 3 ? 0 : 1];
+    const col = ACC_COLOR[a.label], sp = split.find(z => z.full === a.label);
+    box(cx, cy, w, h, { title: [['●', col], [' ' + a.label, C.bright, 1]], right: [[' ' + a.plan.toUpperCase() + ' ', C.ink, 1, col]] });
+    const ix = cx + 2, iw = w - 4;
+    segs(ix, cy + 1, [[H[a.harness].name, C.text], [' · ' + (a.harness === 'claude' ? '3 devices' : a.harness === 'opencode' ? '2 devices' : '1 device'), C.muted]]);
+    segs(ix, cy + 3, [[fT(a.allTime), C.bright, 1], [' tokens all-time', C.muted]]);
+    segs(ix, cy + 4, [[fCK(a.allTime * HCPT[a.harness]), C.accent2, 1], [' est. all-time  ·  ', C.muted], [fCK(sp.cost), C.text], [' ' + S.range, C.muted]]);
+    const qs = D.quotas.filter(q => q.account === ACC_SHORT[a.label] || (q.account === 'alex@' && a.label.startsWith('alex@')) || q.account === a.label);
+    put(ix, cy + 6, 'QUOTA', C.label, null, 1);
+    if (qs.length) qs.slice(0, 2).forEach((q, k) => ring(ix + 2 + k * 18, cy + 7, q.usedPct, q.usedPct >= 80 ? C.bad : q.usedPct >= 60 ? C.warn : C.good, q.window, 'resets ' + q.resetsIn));
+    else { const e = EXTRA_Q[a.label]; if (e) ring(ix + 2, cy + 7, e.usedPct, C.good, e.window, e.label + ' · ' + e.resetsIn); }
+    // 30 day chart
+    const days = D.daily.slice(-30).map((d, k) => d.byHarness[a.harness] * a.allTime / H[a.harness].allTime * (0.75 + 0.5 * noise(hash32(a.id), k)));
+    const ry = cy + 15;
+    put(ix, ry, 'LAST 30 DAYS', C.label, null, 1); putR(ix + iw - 1, ry, 'peak ' + fT(Math.max(...days)), C.muted);
+    areaBraille(ix, ry + 1, iw, 3, resample(days, iw * 2), col, { colorFn: k => mix(col, C.panel, 0.5 - 0.5 * k / (iw * 2)) });
+    // top models
+    const ms = D.models.filter(m => m.harness === a.harness).slice(0, h - 21);
+    const mt = sum(ms.map(m => m.allTime));
+    ms.forEach((m, k) => { const r = ry + 5 + k; if (r >= cy + h - 3) return; put(ix, r, padR(short(m.id), 14), C.text); gauge(ix + 15, r, iw - 22, m.allTime / mt * ease(sweepT()), MC[m.id]); putR(ix + iw - 1, r, Math.round(m.allTime / mt * 100) + '%', C.muted); });
+    const mineS = SES.filter(z => z.account === a.label).sort((p, q) => (q.live - p.live) || (endOf(q) - endOf(p)));
+    const la = mineS[0], lr = cy + h - 2;
+    if (la) segs(ix, lr, [[la.live ? spin() + ' live ' : 'last ', la.live ? C.good : C.label, 1], [trunc(la.title, iw - 22), C.text], ['  ' + (la.live ? fmtDurS(demoNow - la.start) : fmtAgo(demoNow - la.end)), C.muted]]);
+    hit(cx, cy, w, h, () => { if (la) S.sel = la.id; });
+  });
+  if (accs.length < 6) for (let i = accs.length; i < 6; i++) { const cx = [0, 43, 85][i % 3], cy = i < 3 ? 2 : 26; box(cx, cy, cw[i % 3], chh[i < 3 ? 0 : 1], { fg: C.faint }); if (i === accs.length) putC(cx + 21, cy + 10, 'other accounts hidden by the harness filter', C.dim); }
+  drawRightPanel(128, 2);
+}
+
+/* ---------- Devices tab ---------- */
+function deviceIcon(x, y, d, act) {
+  const fg = act ? C.muted : C.dim, scr = d.online ? '#0A1424' : '#090C12';
+  put(x, y, '╭──────────╮', fg); for (let r = 1; r <= 3; r++) { cell(x, y + r, '│', fg); fillR(x + 1, y + r, 10, 1, scr); cell(x + 11, y + r, '│', fg); }
+  if (d.online) {
+    const sp = DSPLIT[d.id];
+    for (let c = 0; c < 10; c++) {
+      const hh = HORDER[Math.floor(noise(hash32(d.id) + c, Math.floor(realNow / 700)) * 10 * sp.claude) > 3 ? 0 : (c % 4) + 1] || 'claude';
+      const v = 2 + Math.floor(noise(hash32(d.id) + c, Math.floor(realNow / (STATIC ? 1e9 : 350)) + c) * 22);
+      stackCol(x + 1 + c, y + 3, 3, [{ v, color: mix(HC[hh], scr, 0.15) }], scr);
+    }
+  } else { put(x + 3, y + 2, 'z z z', C.dim, scr); }
+  if (d.os === 'macOS' || d.id === 'win-laptop') { put(x, y + 4, '╰──────────╯', fg); put(x - 1, y + 5, '▝▀▀▀▀▀▀▀▀▀▀▀▀▘', fg); }
+  else { put(x, y + 4, '╰────┬┬────╯', fg); put(x + 3, y + 5, '▗▄▟▙▄▖', fg); }
+}
+function drawDevicesTab() {
+  box(0, 2, COLS, 23, { title: [['SYNC TOPOLOGY', C.bright, 1], ['  every device writes its own file into a shared OneDrive folder · no server', C.muted]], right: [['next sync in ' + Math.max(0, Math.ceil((2 * MIN - (demoNow - lastSync)) / 1000)) + 's', C.muted]] });
+  const pos = { macbook: [4, 5], 'win-desk': [136, 5], 'win-laptop': [69, 17] };
+  // cloud
+  const cx0 = 64, cy0 = 6, cwid = 52;
+  box(cx0, cy0, cwid, 8, { style: 'double', fg: realNow - syncFlash < 700 ? '#7FD1E8' : C.focus, title: [['OneDrive/agentmon', '#7FD1E8', 1]] });
+  segs(cx0 + 3, cy0 + 2, [['2,931', C.bright, 1], [' sessions  ·  ', C.muted], ['41.2 MB', C.text], ['  ·  ', C.muted], ['4', C.text], [' files', C.muted]]);
+  segs(cx0 + 3, cy0 + 3, [['last write ', C.muted], [fmtClock(lastSync), C.text], [' by ', C.muted], [syncDev, C.text]]);
+  segs(cx0 + 3, cy0 + 4, [['conflicts ', C.muted], ['0', C.good, 1], ['  ·  merge: newest wins per session id', C.muted]]);
+  const rem = 2 * MIN - (demoNow - lastSync);
+  gauge(cx0 + 3, cy0 + 6, cwid - 16, 1 - rem / (2 * MIN), mix('#7FD1E8', C.panel, 0.2)); putR(cx0 + cwid - 4, cy0 + 6, 'next ' + Math.max(0, Math.ceil(rem / 1000)) + 's', C.muted);
+  // links + packets
+  const t = realNow / 80;
+  const link = (pts, active, dir, label) => {
+    pts.forEach(([px, py, ch]) => cell(px, py, ch, active ? C.dim : C.faint, C.panel));
+    if (active && !STATIC) {
+      const L = pts.length, k = Math.floor(t) % (L + 6); const idx = dir > 0 ? k : L - 1 - k;
+      for (let tr = 0; tr < 4; tr++) { const j = dir > 0 ? idx - tr : idx + tr; if (j >= 0 && j < L) cell(pts[j][0], pts[j][1], tr === 0 ? '◆' : '•', mix('#7FD1E8', C.panel, tr * 0.25), C.panel); }
+    }
+    if (label) put(label[0], label[1], label[2], active ? C.muted : C.dim, C.panel);
+  };
+  const hl = []; for (let px = 46; px < cx0; px++) hl.push([px, 9, '─']);
+  link(hl, true, 1, [49, 8, '↑ push · ' + (syncDev === 'macbook' ? 'now' : '2m')]);
+  const hr = []; for (let px = cx0 + cwid; px < 133; px++) hr.push([px, 9, '─']);
+  link(hr, true, -1, [cx0 + cwid + 2, 8, '↓ pull  ↑ push']);
+  const vl = []; for (let py = cy0 + 8; py < 17; py++) vl.push([90, py, '┆']);
+  link(vl, false, 1, [92, 15, 'asleep · last push 12:47']);
+  // sync health (left) and files (right) fill the lower corners
+  put(5, 17, 'SYNC HEALTH · 24h', C.label, null, 1);
+  segs(5, 18, [['412', C.bright, 1], [' pushes  ·  ', C.muted], ['418', C.bright, 1], [' pulls  ·  ', C.muted], ['0', C.good, 1], [' conflicts', C.muted]]);
+  segs(5, 19, [['median ', C.muted], ['3.2s', C.text, 1], ['  ·  p95 ', C.muted], ['8.9s', C.text, 1], ['  ·  slowest ', C.muted], ['win-desk 11:02', C.text]]);
+  const lat = []; for (let k = 0; k < 96; k++) lat.push(2 + 4 * Math.pow(noise(555, k), 3) + (k === 44 ? 7 : 0));
+  areaBraille(5, 20, 48, 2, lat, '#7FD1E8', { colorFn: (k, v) => v > 7 ? C.warn : mix('#7FD1E8', C.panel, 0.25) });
+  put(5, 22, 'latency per sync, last 24h', C.dim);
+  put(122, 17, 'FILES IN OneDrive/agentmon', C.label, null, 1);
+  [['macbook.db', 24.1], ['win-desk.db', 11.9], ['win-laptop.db', 5.1], ['index.json', 0.1]].forEach(([f, mb], k) => {
+    put(122, 18 + k, padR(f, 15), C.text); putR(144, 18 + k, mb.toFixed(1) + ' MB', C.muted); meter(146, 18 + k, 24, mb / 24.1, k === 3 ? C.dim : '#7FD1E8', '#232C40');
+  });
+  D.devices.forEach(d => {
+    const [px, py] = pos[d.id], act = S.device === 'all' || S.device === d.id;
+    deviceIcon(px + 1, py, d, act);
+    const ix = px + 16;
+    segs(ix, py, [['●', d.online ? C.good : C.dim], [' ' + d.id, act ? C.bright : C.muted, 1]]);
+    put(ix, py + 1, d.os, C.muted);
+    const [stt, stc] = devStatus(d); put(ix, py + 2, stt, stc);
+    segs(ix, py + 3, [[fT(d.allTime), C.text, 1], [' tok · ', C.muted], [Math.round(D.summary.sessionsAllTime * d.allTime / DEV_TOTAL).toLocaleString('en-US'), C.text], [' sess', C.muted]]);
+    const sp = DSPLIT[d.id]; let acc = 0; fillR(ix, py + 4, 24, 1, C.track);
+    segRow(ix, py + 4, 24, HORDER.map(hh => { const a = acc; acc += sp[hh] * 24 * 8; return { a, b: acc, color: HC[hh] }; }), C.track);
+    const lv = SES.filter(s => s.live && s.device === d.id).length;
+    put(ix, py + 5, lv ? lv + ' live session' + (lv > 1 ? 's' : '') : 'no live sessions', lv ? C.good : C.dim);
+    hit(px, py, 42, 6, () => { S.device = S.device === d.id ? 'all' : d.id; });
+  });
+  // activity by device (7 days, hourly, coloured by dominant harness)
+  box(0, 25, 112, 26, { title: [['ACTIVITY BY DEVICE', C.bright, 1], ['  7 days · tokens/hour', C.muted]], right: HORDER.map(k => [['●', HC[k]], [' ' + k + ' ', C.muted]]).flat() });
+  const DH = D.devices.map(d => {
+    const sh = d.allTime / DEV_TOTAL, seed = hash32(d.id);
+    return D.hourly.map((e, k) => {
+      const f = (d.id === 'win-laptop' && k > D.hourly.length - 3) ? 0 : sh * (0.45 + 1.1 * noise(seed, k));
+      return HORDER.map(hh => ({ v: e.byHarness[hh] * f * DSPLIT[d.id][hh] * 1.6, color: HC[hh] })).filter(z => z.v > 0);
+    });
+  });
+  const cw2 = 94, dmax = Math.max(...DH.flatMap(arr => arr.map(st => sum(st.map(z => z.v))))) * 1.02;
+  D.devices.forEach((d, i) => {
+    const ry = 26 + i * 8, act = S.device === 'all' || S.device === d.id;
+    put(2, ry, d.id, act ? C.bright : C.muted, null, 1); put(2, ry + 1, fT(d.allTime) + ' total', C.muted);
+    put(2, ry + 2, d.online ? (d.id === 'macbook' ? 'this device' : 'online') : 'asleep', d.online ? C.good : C.dim);
+    const cols = []; for (let k = 0; k < cw2 * 2; k++) cols.push(DH[i][Math.floor(k / (cw2 * 2) * DH[i].length)].map(z => ({ v: z.v, color: act ? z.color : mix(z.color, C.panel, 0.55) })));
+    stackBraille(15, ry, cw2, 6, cols, dmax);
+    for (let c = 15; c < 15 + cw2; c++) if (chAt(c, ry + 6) === ' ') cell(c, ry + 6, '─', C.line);
+    for (let dd = 0; dd < 7; dd++) { const c = 15 + Math.round(dd * 24 / D.hourly.length * cw2); cell(c, ry + 6, '┴', C.dim); if (i === 2) put(c + 1, ry + 7, fmtDay(new Date(D.hourly[dd * 24].ts).getTime()), C.muted); }
+  });
+  // sync log
+  box(112, 25, 68, 26, { title: [['SYNC LOG', C.bright, 1]], right: [[SYNCLOG.length + ' entries', C.muted]] });
+  put(114, 26, padR('TIME', 10) + padR('DEVICE', 12) + padR('DIR', 6) + padR('SESSIONS', 10) + padR('SIZE', 8) + 'RESULT', C.label, null, 1);
+  SYNCLOG.slice(-23).reverse().forEach((e, k) => {
+    const ry = 27 + k, fresh = realNow - e.real < 900, bg = fresh ? mix('#7FD1E8', C.panel, 0.85) : C.panel;
+    fillR(113, ry, 66, 1, bg);
+    put(114, ry, fmtClock(e.t), fresh ? C.bright : C.muted, bg); put(124, ry, e.dev, C.text, bg);
+    put(136, ry, e.dir + (e.dir === '↑' ? ' push' : ' pull'), e.dir === '↑' ? C.accent2 : '#7FD1E8', bg);
+    put(142, ry, padL(String(e.n), 4), C.text, bg); put(152, ry, e.kb + ' KB', C.muted, bg);
+    put(160, ry, e.last ? 'ok · then slept' : 'ok', C.good, bg);
+  });
+}
+
+/* ---------- Models tab ---------- */
+function drawModelsTab() {
+  const ms = modelSplit(S.harness, S.range).sort((a, b) => b.tokens - a.tokens);
+  const tot = sum(ms.map(m => m.tokens)) || 1, totC = sum(ms.map(m => m.cost));
+  box(0, 2, 128, 16, { title: [['MODELS', C.bright, 1], ['  ' + ms.length + ' models · ' + RANGE_LABEL[S.range] + ' · ' + fT(tot) + ' tokens · ' + fCK(totC), C.muted]], fg: C.focus });
+  put(2, 3, padR('MODEL', 20) + padR('HARNESS', 10) + padL('TOKENS', 8) + '  ' + padR('SHARE', 34) + padL('COST', 9) + padL('$/M', 7) + '   ' + padR('30-DAY TREND', 22) + 'Δ 30d', C.label, null, 1);
+  ms.forEach((m, i) => {
+    const ry = 4 + i; if (ry > 16) return;
+    cell(2, ry, '●', m.color); put(4, ry, padR(m.name, 18), C.bright, null, 1); put(22, ry, padR(m.harness, 10), C.muted);
+    putR(39, ry, fT(m.tokens), C.text, null, 1);
+    gauge(42, ry, 32, m.tokens / ms[0].tokens * ease(sweepT()), m.color);
+    putR(84, ry, fCK(m.cost), C.accent2); putR(91, ry, MODEL[m.id].perM.toFixed(2), C.muted);
+    const tr = D.daily.slice(-30).map((d, k) => d.byHarness[m.harness] * (0.6 + 0.8 * noise(hash32(m.id), k)));
+    areaBraille(95, ry, 20, 1, resample(tr, 40), m.color, { line: true });
+    const ch = (sum(tr.slice(-15)) / sum(tr.slice(0, 15)) - 1) * 100;
+    putR(124, ry, (ch >= 0 ? '▲' : '▼') + Math.abs(ch).toFixed(0) + '%', ch >= 0 ? C.good : C.bad);
+  });
+  const tr0 = 4 + Math.min(ms.length, 10);
+  for (let c = 2; c < 126; c++) cell(c, tr0, '─', C.line);
+  segs(4, tr0 + 1, [['Σ ', C.label, 1], [fT(tot), C.bright, 1], [' tokens  ·  ', C.muted], [fCK(totC), C.accent2, 1], ['  ·  blended ', C.muted], ['$' + (totC / tot * 1e6).toFixed(2) + '/M', C.text, 1]]);
+  const tsh = [], csh = []; let ta = 0, ca = 0;
+  ms.forEach(m => { const a1 = ta; ta += m.tokens / tot * 34 * 8; tsh.push({ a: a1, b: ta, color: m.color }); const a2 = ca; ca += m.cost / (totC || 1) * 34 * 8; csh.push({ a: a2, b: ca, color: m.color }); });
+  put(66, tr0 + 1, 'tokens', C.muted); segRow(73, tr0 + 1, 34, tsh, C.panel);
+  put(66, tr0 + 2, 'cost', C.muted); segRow(73, tr0 + 2, 34, csh, C.panel);
+  put(109, tr0 + 1, '← same order,', C.dim); put(109, tr0 + 2, '  price shifts it', C.dim);
+  // half-block pie
+  box(0, 18, 46, 33, { title: [['TOKEN SHARE', C.bright, 1]], right: [['half-block raster', C.dim]] });
+  const hl = STATIC ? -1 : Math.floor((realNow - T0) / 2200) % ms.length;
+  pieHalf(7, 20, 32, 16, ms.map(m => ({ v: m.tokens, color: m.color })), { hole: 0.42, hl, sweep: ease(sweepT()) });
+  putC(23, 27, fT(tot), C.bright, null, 1); putC(23, 28, 'tokens', C.muted);
+  ms.forEach((m, i) => { const ry = 37 + Math.floor(i / 2), cx = 3 + (i % 2) * 21; if (ry > 49) return; segs(cx, ry, [['■', m.color], [' ' + padR(m.name, 12), i === hl ? C.bright : C.text, i === hl], [padL((m.tokens / tot * 100).toFixed(m.tokens / tot < 0.1 ? 1 : 0) + '%', 6), C.muted]]); });
+  const byCost = ms.slice().sort((a, b) => b.cost - a.cost), cheap = ms.slice().sort((a, b) => MODEL[a.id].perM - MODEL[b.id].perM);
+  const ry0 = 37 + Math.ceil(ms.length / 2) + 1;
+  if (ry0 + 2 < 50) {
+    for (let c = 2; c < 44; c++) cell(c, ry0, '┄', C.line);
+    segs(3, ry0 + 1, [['most cost  ', C.muted], ['●', byCost[0].color], [' ' + byCost[0].name + ' ', C.text, 1], [Math.round(byCost[0].cost / (totC || 1) * 100) + '% of spend', C.muted]]);
+    segs(3, ry0 + 2, [['cheapest   ', C.muted], ['●', cheap[0].color], [' ' + cheap[0].name + ' ', C.text, 1], ['$' + MODEL[cheap[0].id].perM.toFixed(2) + '/M', C.muted]]);
+    if (ry0 + 3 < 50) segs(3, ry0 + 3, [['priciest   ', C.muted], ['●', cheap[cheap.length - 1].color], [' ' + cheap[cheap.length - 1].name + ' ', C.text, 1], ['$' + MODEL[cheap[cheap.length - 1].id].perM.toFixed(2) + '/M', C.muted]]);
+  }
+  // multi-line braille chart: 90 days
+  box(46, 18, 82, 33, { title: [['TOKENS PER DAY', C.bright, 1], ['  last 90 days · one line per ' + (S.harness === 'all' ? 'harness' : 'model'), C.muted]] });
+  const days = D.daily.slice(-90), cwid = 70, chh = 24, cx0 = 55, cy0 = 20;
+  const series = S.harness === 'all' ? HORDER.map(hh => ({ color: HC[hh], vals: days.map(d => d.byHarness[hh]) }))
+    : D.models.filter(m => m.harness === S.harness).map(m => ({ color: MC[m.id], vals: days.map((d, k) => d.byHarness[S.harness] * m.allTime / H[S.harness].allTime * (0.7 + 0.6 * noise(hash32(m.id), k))) }));
+  const mx = Math.max(...series.flatMap(s2 => s2.vals)) * 1.05, sq = v => Math.sqrt(v / mx);
+  for (let k = 0; k <= 4; k++) { const ry = cy0 + Math.round(k * (chh - 1) / 4); putR(cx0 - 2, ry, fT(mx * Math.pow(1 - k / 4, 2)), C.muted); for (let c = cx0; c < cx0 + cwid; c++) cell(c, ry, '┈', C.line); }
+  putR(cx0 + cwid - 1, cy0 - 1, '√ scale so small harnesses stay visible', C.dim);
+  const dd = new Dots(cwid, chh, false);
+  series.slice().reverse().forEach(s2 => {
+    const v = resample(s2.vals, cwid * 2); let prev = null;
+    v.forEach((val, i) => { const yy = Math.round((1 - sq(val)) * (chh * 4 - 1)); if (prev != null) { const a = Math.min(prev, yy), b = Math.max(prev, yy); for (let k = a; k <= b; k++) dd.set(i, k, s2.color); } else dd.set(i, yy, s2.color); prev = yy; });
+  });
+  dd.blit(cx0, cy0, null);
+  for (let k = 0; k < 4; k++) { const idx = Math.round(k * 89 / 3), d = new Date(days[idx].date + 'T00:00:00'); put(cx0 + Math.round(idx / 89 * (cwid - 6)), cy0 + chh + 1, MON[d.getMonth()] + ' ' + d.getDate(), C.muted); }
+  let lx = cx0; (S.harness === 'all' ? HORDER.map(hh => [hh, HC[hh]]) : D.models.filter(m => m.harness === S.harness).map(m => [short(m.id), MC[m.id]])).forEach(([nm, cc]) => { lx = segs(lx, cy0 + chh + 3, [['━━', cc], [' ' + nm + '   ', C.muted]]); });
+  drawRightPanel(128, 2);
+}
+
+/* ---------- Projects tab ---------- */
+function projectStats() {
+  return D.projects.map(p => {
+    const m = {}; HORDER.forEach(h => { m[h] = 0; }); let n = 0, last = 0;
+    SES.forEach(s => { if (s.project === p.id && passD(s)) { m[s.harness] += s.tokens; n++; last = Math.max(last, endOf(s)); } });
+    const t = sum(Object.values(m)) || 1; HORDER.forEach(h => { m[h] /= t; });
+    const dom = HORDER.reduce((a, b) => m[a] >= m[b] ? a : b);
+    const tok = p.allTime * (S.harness === 'all' ? 1 : m[S.harness]);
+    const recent = sum(SES.filter(s => s.project === p.id && passH(s) && passD(s) && s.start > demoNow - DAY).map(s => s.tokens));
+    return { id: p.id, tok, split: m, dom, n, last, recent, live: SES.some(s => s.live && s.project === p.id && passH(s)), cost: sum(HORDER.map(h => p.allTime * m[h] * HCPT[h])) * (S.harness === 'all' ? 1 : m[S.harness]) };
+  }).filter(p => p.tok > 0).sort((a, b) => b.tok - a.tok);
+}
+function treemap(items, x, y, w, h, out) {
+  if (!items.length) return;
+  if (items.length === 1) { out.push({ it: items[0], x, y, w, h }); return; }
+  const tot = sum(items.map(i => i.tok)); let acc = 0, k = 0;
+  while (k < items.length - 1 && (acc + items[k].tok) <= tot / 2) acc += items[k++].tok;
+  if (k === 0) { acc = items[0].tok; k = 1; }
+  const f = acc / tot;
+  if (w * 1 > h * 2.2) { const w1 = Math.round(w * f); treemap(items.slice(0, k), x, y, w1, h, out); treemap(items.slice(k), x + w1, y, w - w1, h, out); }
+  else { const h1 = Math.round(h * f); treemap(items.slice(0, k), x, y, w, h1, out); treemap(items.slice(k), x, y + h1, w, h - h1, out); }
+}
+function drawProjectsTab() {
+  const ps = projectStats(), tot = sum(ps.map(p => p.tok)) || 1;
+  box(0, 2, 128, 26, { title: [['PROJECTS', C.bright, 1], ['  area = all-time tokens · colour = tokens in the last 24h', C.muted]], fg: C.focus,
+    right: [['cold ', C.muted], ['■', '#2B3A5A'], ['■', '#5A4E6A'], ['■', '#8E5E5E'], ['■', '#C46A4E'], ['■', C.accent], [' hot', C.muted]] });
+  const maxRecent = Math.max(1, ...ps.map(p => p.recent));
+  const rects = []; treemap(ps, 1, 3, 126, 24, rects);
+  const hlI = STATIC ? -1 : Math.floor((realNow - T0) / 1800) % ps.length;
+  rects.forEach(({ it, x, y, w, h }) => {
+    const on = ps[hlI] && ps[hlI].id === it.id, heat = it.recent / maxRecent;
+    const base = mix('#2B3A5A', C.accent, heat), bg = mix(base, C.panel, on ? 0.25 : 0.42), edge = mix(base, C.white, 0.2);
+    fillR(x, y, w, h, bg);
+    for (let c = x; c < x + w; c++) cell(c, y + h - 1, '▁', C.panel, bg);
+    for (let r = y; r < y + h; r++) cell(x + w - 1, r, '▕', C.panel, bg);
+    cell(x, y, '▘', edge, bg);
+    if (w >= 8 && h >= 2) {
+      put(x + 1, y, trunc(it.id, w - 3), C.bright, bg, 1);
+      if (it.live && w >= len(it.id) + 10) put(x + w - 8, y, spin() + ' live', C.good, bg, 1);
+      else if (it.live) cell(x + w - 3, y, spin(), C.good, bg);
+      if (h >= 3) put(x + 1, y + 1, trunc(fT(it.tok) + ' · ' + (it.tok / tot * 100).toFixed(1) + '%', w - 3), C.text, bg);
+      if (h >= 4) put(x + 1, y + 2, trunc(fCK(it.cost) + ' · ' + it.n + ' sess', w - 3), C.muted, bg);
+      if (h >= 6 && w >= 12) { let acc = 0; const bw = w - 3; segRow(x + 1, y + h - 2, bw, HORDER.map(hh => { const a = acc; acc += it.split[hh] * bw * 8; return { a, b: acc, color: HC[hh] }; }), bg); }
+    }
+  });
+  box(0, 28, 128, 23, { title: [['RANKING', C.bright, 1], ['  last 7 days of sessions feed the split and trend', C.muted]] });
+  put(2, 29, padR('PROJECT', 12) + padR('TOKENS', 40) + padL('COST', 9) + padL('SESS', 6) + '  ' + padR('HARNESS SPLIT', 24) + padR('14-DAY TREND', 22) + 'LAST ACTIVE', C.label, null, 1);
+  ps.forEach((p, i) => {
+    const ry = 30 + i * 2; if (ry > 49) return;
+    put(2, ry, padR(p.id, 11), C.bright, null, 1);
+    gauge(14, ry, 30, p.tok / ps[0].tok * ease(sweepT()), mix(HC[p.dom], C.panel, 0.1)); put(45, ry, fT(p.tok), C.text, null, 1);
+    putR(60, ry, fCK(p.cost), C.accent2); putR(66, ry, String(p.n), C.muted);
+    let acc = 0; fillR(69, ry, 22, 1, C.track); segRow(69, ry, 22, HORDER.map(hh => { const a = acc; acc += p.split[hh] * 22 * 8; return { a, b: acc, color: HC[hh] }; }), C.track);
+    const tr = D.daily.slice(-14).map((d, k) => d.total * (0.5 + noise(hash32(p.id), k)));
+    spark8(93, ry, resample(tr, 20), (k) => mix(HC[p.dom], C.panel, 0.3 - 0.3 * k / 20), null);
+    put(115, ry, p.last ? (SES.some(s => s.live && s.project === p.id) ? '● live' : fmtAgo(demoNow - p.last)) : '—', SES.some(s => s.live && s.project === p.id) ? C.good : C.muted);
+  });
+  drawRightPanel(128, 2);
+}
+
+/* ---------- overlays ---------- */
+function dimAll() { for (let i = 0; i < N; i++) { G.fg[i] = mix(G.fg[i], C.void, 0.62); G.bg[i] = mix(G.bg[i], C.void, 0.5); } }
+function drawHelp() {
+  const w = 100, h = 31, x = Math.floor((COLS - w) / 2), y = Math.floor((ROWS - h) / 2);
+  box(x, y, w, h, { style: 'double', fg: C.accent, bg: '#111827', title: [['agentmon · keys', C.bright, 1]], foot: [['q', C.text], [' or ', C.muted], ['esc', C.text], [' close', C.muted]] });
+  const col = (cx, cy, title, rows) => { put(cx, cy, title, C.accent2, null, 1); rows.forEach(([k, d], i) => { put(cx, cy + 1 + i, padR(k, 10), C.bright, null, 1); put(cx + 10, cy + 1 + i, d, C.text); }); };
+  col(x + 4, y + 2, 'NAVIGATE', [['1 … 6', 'switch tab (or click a tab)'], ['← →', 'previous / next session in a lane'], ['↑ ↓  k j', 'lane above / below'], ['enter', 'open the session in Sessions'], ['click', 'select a bar, row or tab']]);
+  col(x + 52, y + 2, 'FILTER', [['h', 'next harness (splits go by model)'], ['a', 'all harnesses'], ['t', 'cycle range 24h … all'], ['v', 'cycle device'], ['d', 'timeline daily / hourly']]);
+  col(x + 4, y + 9, 'LIVE', [['space', 'pause / resume the stream'], ['f', 'demo clock ×1 · ×12 · ×60'], ['y', 'copy the resume command']]);
+  col(x + 52, y + 9, 'OTHER', [['?', 'this help'], ['q  esc', 'close overlay / quit'], ['/', 'search (not in the mockup)']]);
+  put(x + 4, y + 14, 'READING THE TIMELINE', C.accent2, null, 1);
+  ['One lane per device × harness (× model when a harness is selected); each bar is a session.',
+   'Live bars are bright and grow at their right edge; the orange line is now. The strip on',
+   'top is tokens per column, stacked. Tool calls and turns stream into the log as they land.']
+    .forEach((l, i) => put(x + 4, y + 15 + i, l, C.text));
+  put(x + 4, y + 19, 'GLYPHS USED  (all drawn as cell geometry, so they join without gaps)', C.accent2, null, 1);
+  segs(x + 4, y + 20, [['box       ', C.muted], ['─ │ ╭ ╮ ╰ ╯ ┬ ┴ ┼ ├ ┤ ┊ ┆ ┄ ═ ║ ╔ ╗ ╱', C.text], ['     shapes  ', C.muted], ['● • ◆ ▲ ▼ ▶ ◀ ▸ ■', C.text]]);
+  segs(x + 4, y + 21, [['blocks    ', C.muted], ['▁ ▂ ▃ ▄ ▅ ▆ ▇ █  ▏ ▎ ▍ ▌ ▋ ▊ ▉  ▀ ▐', C.text], ['   quadrants  ', C.muted], ['▖ ▗ ▘ ▝ ▚ ▞ ▙ ▛ ▜ ▟', C.text]]);
+  segs(x + 4, y + 22, [['braille   ', C.muted], ['⠁ ⠃ ⠇ ⡇ ⣇ ⣧ ⣷ ⣿', C.text], ['     arrows  ', C.muted], ['← → ↑ ↓ ↕', C.text], ['     text  ', C.muted], ['· × … Σ √ ‖', C.text]]);
+  segRow(x + 4, y + 24, 30, [{ a: 0, b: 85, color: HC.claude }, { a: 85, b: 141, color: HC.opencode }, { a: 141, b: 190, color: HC.muse }, { a: 190, b: 221, color: HC.codex }], C.track);
+  put(x + 36, y + 24, '← 1/8-cell bar ends: fg/bg swap, max two colours a cell', C.muted);
+  const demo = [{ v: 3, color: HC.claude }, { v: 1, color: HC.opencode }, { v: 1, color: HC.muse }];
+  pieBraille(x + 4, y + 25, 10, 5, demo, { hole: 0.4 });
+  pieHalf(x + 16, y + 25, 10, 5, demo, { hole: 0.3 });
+  put(x + 28, y + 27, '← the same pie as a braille raster and as a half-block raster', C.muted);
+}
+function drawToast() {
+  const t = ' ' + S.toast.text + ' ', w = len(t);
+  put(COLS - w - 2, ROWS - 3, t, C.ink, C.warn, 1);
+}
+
+/* ---------- render ---------- */
+const SCREENS = [drawDashboard, drawSessionsTab, drawAccountsTab, drawDevicesTab, drawModelsTab, drawProjectsTab];
+function render() {
+  clear();
+  drawTop(); drawFilters();
+  SCREENS[S.tab]();
+  drawKeys();
+  if (S.toast && realNow < S.toast.until) drawToast();
+  if (S.help) { dimAll(); drawHelp(); }
+  paint();
+}
+
+/* =====================================================================================
+   6. Input
+   ===================================================================================== */
+function toast(text) { S.toast = { text, until: (STATIC ? Infinity : realNow + 2600) }; }
+function moveSel(dx, dy) {
+  if (S.tab === 1) {
+    const L = SL.list; let i = L.findIndex(s => s.id === S.sel);
+    i = clamp(i + (dy || dx), 0, L.length - 1); if (L[i]) S.sel = L[i].id; return;
+  }
+  const L = TL.lanes; if (!L.length) return;
+  let li = L.findIndex(l => l.sessions.some(s => s.id === S.sel));
+  if (li < 0) { const ln = L[0]; S.sel = ln.sessions[ln.sessions.length - 1].id; return; }
+  const lane = L[li], idx = lane.sessions.findIndex(s => s.id === S.sel);
+  if (dx) { const nx = lane.sessions[idx + dx]; if (nx) S.sel = nx.id; }
+  if (dy) {
+    const nl = L[li + dy]; if (!nl) return;
+    const cur = lane.sessions[idx], mid = (cur.start + endOf(cur)) / 2; let best = nl.sessions[0], bd = Infinity;
+    nl.sessions.forEach(s => { const d = Math.abs((s.start + endOf(s)) / 2 - mid); if (d < bd) { bd = d; best = s; } });
+    S.sel = best.id;
+  }
+}
+function cyc(arr, v) { return arr[(arr.indexOf(v) + 1) % arr.length]; }
+window.addEventListener('keydown', e => {
+  const k = e.key;
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (STATIC) S.toast = null;
+  if (S.help) { if (k === 'Escape' || k === 'q' || k === '?') S.help = false; e.preventDefault(); render(); return; }
+  if (k >= '1' && k <= '6') S.tab = +k - 1;
+  else if (k === 'h') S.harness = cyc(HARN, S.harness);
+  else if (k === 'a') S.harness = 'all';
+  else if (k === 't') S.range = cyc(RANGES, S.range);
+  else if (k === 'v') S.device = cyc(DEVF, S.device);
+  else if (k === 'd') S.scale = S.scale === 'daily' ? 'hourly' : 'daily';
+  else if (k === '?') S.help = true;
+  else if (k === 'Escape' || k === 'q') toast(k === 'q' ? 'q quits agentmon · disabled in this mockup' : 'nothing to close');
+  else if (k === ' ') S.paused = !S.paused;
+  else if (k === 'f') { S.speed = cyc(SPEEDS, S.speed); toast('demo clock ×' + S.speed); }
+  else if (k === 'y') { const s = BYID[S.sel]; if (s) toast('copied: ' + resumeCmd(s)); }
+  else if (k === 'ArrowLeft') moveSel(-1, 0);
+  else if (k === 'ArrowRight') moveSel(1, 0);
+  else if (k === 'ArrowUp' || k === 'k') moveSel(0, -1);
+  else if (k === 'ArrowDown' || k === 'j') moveSel(0, 1);
+  else if (k === 'Enter') { if (S.tab === 0) S.tab = 1; }
+  else return;
+  e.preventDefault(); render();
+});
+function cellFromEvent(e) { const r = cv.getBoundingClientRect(); return [Math.floor((e.clientX - r.left) / r.width * COLS), Math.floor((e.clientY - r.top) / r.height * ROWS)]; }
+cv.addEventListener('click', e => {
+  if (S.help) { S.help = false; render(); return; }
+  const [cx, cy] = cellFromEvent(e);
+  for (let k = HITS.length - 1; k >= 0; k--) { const h = HITS[k]; if (cx >= h.x && cx < h.x + h.w && cy >= h.y && cy < h.y + h.h) { h.fn(); render(); return; } }
+});
+cv.addEventListener('mousemove', e => {
+  const [cx, cy] = cellFromEvent(e);
+  cv.style.cursor = HITS.some(h => cx >= h.x && cx < h.x + h.w && cy >= h.y && cy < h.y + h.h) ? 'pointer' : 'default';
+});
+window.addEventListener('resize', () => { resize(); render(); });
+
+resize();
+if (STATIC) { realNow = performance.now(); T0 = realNow - 5000; render(); }
+else { render(); setInterval(tick, 100); }
+cv.focus();
+})();
+</script>
+</body>
+</html>
