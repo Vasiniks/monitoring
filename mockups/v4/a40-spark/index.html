@@ -1,0 +1,893 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>monitoring · mntr</title>
+<style>
+  html,body{margin:0;height:100%;background:#05070B;overflow:hidden}
+  canvas{position:absolute;display:block;outline:none}
+</style>
+</head>
+<body>
+<canvas id="term" tabindex="0" aria-label="mntr terminal dashboard. Press ? for keys."></canvas>
+<script src="../shared/data.js"></script>
+<script>
+(function () {
+'use strict';
+const D = window.AGENTMON_DEMO;
+const COLS = 180, ROWS = 52, N = COLS * ROWS;
+const FONT = "'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace";
+const REDUCED = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+const FPS = 10;
+
+const C = {
+  bg: '#0B0F17', panel: '#0F1420', panel2: '#101827',
+  text: '#D7DCE6', muted: '#8A94A8', dim: '#34405C', bright: '#F4F6FA',
+  accent: '#FF7A59', accent2: '#FF9C7F', good: '#3DDC84', warn: '#F5C26B', bad: '#FF6B6B',
+  bar: '#111827', chip: '#1C2538', label: '#5F6B86', faint: '#232D42', grid: '#1A2233', track: '#161D2C', sel: '#172036'
+};
+const DEVCOL = { macbook: '#C9D3E6', 'win-desk': '#7F9CC9', 'win-laptop': '#56658A' };
+
+const _rgb = new Map();
+function rgb(h){let v=_rgb.get(h);if(!v){v=[parseInt(h.slice(1,3),16),parseInt(h.slice(3,5),16),parseInt(h.slice(5,7),16)];_rgb.set(h,v);}return v;}
+const _mix = new Map();
+function mix(a,b,t){t=Math.round(Math.max(0,Math.min(1,t))*100)/100; if(t===0)return a; if(t===1)return b; const key=a+b+t; let v=_mix.get(key); if(v)return v; const A=rgb(a),B=rgb(b); v='#'+[0,1,2].map(i=>Math.round(A[i]+(B[i]-A[i])*t).toString(16).padStart(2,'0')).join(''); if(_mix.size>30000)_mix.clear(); _mix.set(key,v); return v;}
+const clamp=(v,a,b)=>v<a?a:v>b?b:v;
+const sum=a=>a.reduce((s,v)=>s+v,0);
+
+const GC=new Array(N).fill(' '),GF=new Array(N).fill(C.text),GB=new Array(N).fill(C.bg),GW=new Uint8Array(N);
+const HITS=[];
+function clearAll(){GC.fill(' ');GF.fill(C.text);GB.fill(C.bg);GW.fill(0);HITS.length=0;}
+function setc(x,y,ch,fg,bg,bold){if(x<0||y<0||x>=COLS||y>=ROWS)return; const i=y*COLS+x; GC[i]=ch; if(fg)GF[i]=fg; if(bg)GB[i]=bg; GW[i]=bold?1:0;}
+function getbg(x,y){return (x<0||y<0||x>=COLS||y>=ROWS)?C.bg:GB[y*COLS+x];}
+function put(x,y,s,fg,bg,bold){s=String(s);for(let k=0;k<s.length;k++)setc(x+k,y,s[k],fg,bg,bold);return x+s.length;}
+function putR(xr,y,s,fg,bg,bold){s=String(s);put(xr-s.length+1,y,s,fg,bg,bold);return xr-s.length+1;}
+function trunc(s,n){s=String(s);return s.length<=n?s:s.slice(0,Math.max(0,n-1))+'\u2026';}
+function fillBg(x,y,w,h,bg){for(let j=y;j<y+h;j++)for(let i=x;i<x+w;i++)setc(i,j,' ',null,bg,0);}
+function hit(x,y,w,h,fn){HITS.push([x,y,w,h,fn]);}
+function segs(x,y,list,bg){for(const [s,fg,b] of list)x=put(x,y,s,fg,bg,b);return x;}
+function segLen(list){return list.reduce((n,s)=>n+String(s[0]).length,0);}
+
+function box(x,y,w,h,title,meta,opt){
+  opt=opt||{}; const bc=opt.border||C.dim, bg=opt.bg||C.panel;
+  fillBg(x,y,w,h,bg);
+  const hz=opt.double?'═':'─', vt=opt.double?'║':'│';
+  for(let i=x+1;i<x+w-1;i++){setc(i,y,hz,bc,bg); setc(i,y+h-1,hz,bc,bg);}
+  for(let j=y+1;j<y+h-1;j++){setc(x,j,vt,bc,bg); setc(x+w-1,j,vt,bc,bg);}
+  if(opt.double){setc(x,y,'╔',bc,bg); setc(x+w-1,y,'╗',bc,bg); setc(x,y+h-1,'╚',bc,bg); setc(x+w-1,y+h-1,'╝',bc,bg);}
+  else {setc(x,y,'╭',bc,bg); setc(x+w-1,y,'╮',bc,bg); setc(x,y+h-1,'╰',bc,bg); setc(x+w-1,y+h-1,'╯',bc,bg);}
+  let tx=x+2;
+  if(title){tx=put(tx,y,' ',C.bright,bg); if(opt.mark){tx=put(tx,y,opt.mark,opt.markColor||C.accent,bg,true); tx=put(tx,y,' ',C.bright,bg);} if(Array.isArray(title))tx=segs(tx,y,title,bg); else tx=put(tx,y,title,opt.titleColor||C.bright,bg,true); tx=put(tx,y,' ',C.bright,bg);}
+  if(meta){if(Array.isArray(meta)){const L=segLen(meta)+2; let mx=x+w-2-L; mx=put(mx,y,' ',C.muted,bg); mx=segs(mx,y,meta,bg); put(mx,y,' ',C.muted,bg);} else putR(x+w-3,y,' '+meta+' ',C.muted,bg);}
+}
+
+function halfBlit(x0,y0,w,h,fn){
+  for(let cy=0;cy<h;cy++)for(let cx=0;cx<w;cx++){
+    const t=fn(cx,cy*2), b=fn(cx,cy*2+1), X=x0+cx, Y=y0+cy;
+    if(!t&&!b)continue;
+    if(t&&b){if(t===b)setc(X,Y,'█',t); else setc(X,Y,'▀',t,b);}
+    else if(t)setc(X,Y,'▀',t); else setc(X,Y,'▄',b);
+  }
+}
+const QUAD=[' ','▘','▝','▀','▖','▌','▞','▛','▗','▚','▐','▜','▄','▙','▟','█'];
+function quadBlit(x0,y0,w,h,fn){
+  for(let cy=0;cy<h;cy++)for(let cx=0;cx<w;cx++){
+    const X=x0+cx,Y=y0+cy;
+    const p=[fn(2*cx,2*cy),fn(2*cx+1,2*cy),fn(2*cx,2*cy+1),fn(2*cx+1,2*cy+1)];
+    if(!p[0]&&!p[1]&&!p[2]&&!p[3])continue;
+    const base=getbg(X,Y),cnt=new Map();
+    for(const c of p){const k=c||base;cnt.set(k,(cnt.get(k)||0)+1);}
+    const arr=[...cnt.entries()].sort((a,b)=>b[1]-a[1]||(a[0]===base?1:-1));
+    if(arr.length===1){setc(X,Y,'█',arr[0][0]);continue;}
+    let fg,bg; const t0=arr[0][0],t1=arr[1][0];
+    if(t0===base){bg=base;fg=t1;}else if(t1===base){bg=base;fg=t0;}else{fg=t0;bg=t1;}
+    let bits=0; p.forEach((c,i)=>{const k=c||base; if(k===fg||(k!==bg&&k!==base))bits|=(1<<i);});
+    if(bits===15)setc(X,Y,'█',fg); else setc(X,Y,QUAD[bits],fg,bg);
+  }
+}
+const BR_BITS=[[0x01,0x08],[0x02,0x10],[0x04,0x20],[0x40,0x80]];
+function brailleBlit(x0,y0,w,h,fn,pick){
+  for(let cy=0;cy<h;cy++)for(let cx=0;cx<w;cx++){
+    let bits=0; const cnt=new Map();
+    for(let r=0;r<4;r++)for(let c=0;c<2;c++){
+      const col=fn(cx*2+c,cy*4+r);
+      if(col){bits|=BR_BITS[r][c]; cnt.set(col,(cnt.get(col)||0)+1);}
+    }
+    if(!bits)continue;
+    let fg; if(pick)fg=pick([...cnt.keys()],cnt); else {let best=0; for(const [k,v] of cnt)if(v>best){best=v;fg=k;}}
+    setc(x0+cx,y0+cy,String.fromCharCode(0x2800+bits),fg);
+  }
+}
+const VB=[' ','▁','▂','▃','▄','▅','▆','▇','█'];
+const HB=[' ','▏','▎','▍','▌','▋','▊','▉','█'];
+function hbar(x,y,w,frac,fg,track){
+  const tot=clamp(Math.round(frac*w*8),0,w*8);
+  for(let i=0;i<w;i++){const v=clamp(tot-i*8,0,8); if(v===8)setc(x+i,y,'█',fg); else if(v>0)setc(x+i,y,HB[v],fg,track||null); else setc(x+i,y,' ',null,track||null);}
+}
+function lbar(x,y,w,frac,fg,track){
+  const tot=clamp(Math.round(frac*w*2),0,w*2);
+  for(let i=0;i<w;i++){const v=clamp(tot-i*2,0,2); if(v===2)setc(x+i,y,'━',fg); else if(v===1)setc(x+i,y,'╸',fg); else if(track)setc(x+i,y,'─',track);}
+}
+function stackH(x,y,w,parts,track){
+  const total=w*8; const edges=[]; let acc=0;
+  for(const p of parts){const a=Math.round(acc*total); acc+=p.v; const b=Math.round(acc*total); if(b>a)edges.push([a,b,p.color]);}
+  for(let i=0;i<w;i++){
+    const c0=i*8,c1=c0+8,ps=[];
+    for(const [a,b,col] of edges){const o=Math.min(b,c1)-Math.max(a,c0); if(o>0)ps.push([o,col]);}
+    if(!ps.length){setc(x+i,y,' ',null,track||null);continue;}
+    if(ps.length===1){if(ps[0][0]>=8)setc(x+i,y,'█',ps[0][1]); else setc(x+i,y,HB[ps[0][0]],ps[0][1],track||null);continue;}
+    const rest=ps.slice(1).sort((a,b)=>b[0]-a[0])[0];
+    setc(x+i,y,HB[ps[0][0]],ps[0][1],rest[1]);
+  }
+}
+
+// canvas renderer
+const cv=document.getElementById('term');
+const ctx=cv.getContext('2d',{alpha:false});
+const mctx=document.createElement('canvas').getContext('2d');
+const colX=new Int32Array(COLS+1),rowY=new Int32Array(ROWS+1);
+let cellW=8,cellH=16,fontPx=13,baseOff=12,LT=1,HT=2;
+let PC=null,PF=null,PB=null,PW=null;
+const glyphW=new Map();
+function layout(){
+  const dpr=window.devicePixelRatio||1,W=window.innerWidth,H=window.innerHeight,margin=8,RATIO=2.0;
+  const cw=Math.max(2,Math.min((W-2*margin)/COLS,(H-2*margin)/(ROWS*RATIO)));
+  const devW=Math.floor(cw*COLS*dpr),devH=Math.floor(cw*RATIO*ROWS*dpr);
+  cv.width=devW;cv.height=devH;
+  cv.style.width=(devW/dpr)+'px'; cv.style.height=(devH/dpr)+'px';
+  cv.style.left=Math.round((W-devW/dpr)/2)+'px'; cv.style.top=Math.round((H-devH/dpr)/2)+'px';
+  for(let i=0;i<=COLS;i++)colX[i]=Math.round(i*devW/COLS);
+  for(let j=0;j<=ROWS;j++)rowY[j]=Math.round(j*devH/ROWS);
+  cellW=devW/COLS; cellH=devH/ROWS;
+  mctx.font='100px '+FONT; const adv=mctx.measureText('M').width/100;
+  fontPx=Math.max(5,Math.min(cellW/adv*0.99,cellH*0.74));
+  mctx.font=fontPx+'px '+FONT;
+  const mm=mctx.measureText('Mg');
+  const a=mm.fontBoundingBoxAscent||fontPx*0.8,d=mm.fontBoundingBoxDescent||fontPx*0.22;
+  baseOff=(cellH-(a+d))/2+a;
+  LT=Math.max(1,Math.round(cellW/8)); HT=Math.max(2,Math.round(cellW/4));
+  glyphW.clear(); PC=null;
+}
+function gw(ch,bold){
+  const k=bold?ch+'\u0001':ch; let v=glyphW.get(k);
+  if(v===undefined){mctx.font=(bold?'700 ':'')+fontPx+'px '+FONT; v=mctx.measureText(ch).width; glyphW.set(k,v);}
+  return v;
+}
+function R(x,y,w,h){if(w>0&&h>0)ctx.fillRect(x,y,w,h);}
+function drawBlock(cp,fg,bg,x0,y0,x1,y1){
+  const w=x1-x0,h=y1-y0,xm=x0+Math.round(w/2),ym=y0+Math.round(h/2);
+  ctx.fillStyle=fg;
+  switch(cp){
+    case 0x2580:R(x0,y0,w,ym-y0);return;
+    case 0x2588:R(x0,y0,w,h);return;
+    case 0x2590:R(xm,y0,x1-xm,h);return;
+    case 0x2591:case 0x2592:case 0x2593:ctx.fillStyle=mix(bg,fg,[0.25,0.5,0.75][cp-0x2591]);R(x0,y0,w,h);return;
+    case 0x2594:R(x0,y0,w,Math.max(1,Math.round(h/8)));return;
+    case 0x2595:{const t=Math.max(1,Math.round(w/8));R(x1-t,y0,t,h);return;}
+  }
+  if(cp>=0x2581&&cp<=0x2587){const k=cp-0x2580;const yy=y0+Math.round(h*(8-k)/8);R(x0,yy,w,y1-yy);return;}
+  if(cp>=0x2589&&cp<=0x258F){const k=8-(cp-0x2588);R(x0,y0,Math.round(w*k/8),h);return;}
+  const q={0x2596:4,0x2597:8,0x2598:1,0x2599:13,0x259A:9,0x259B:7,0x259C:11,0x259D:2,0x259E:6,0x259F:14}[cp];
+  if(q){if(q&1)R(x0,y0,xm-x0,ym-y0); if(q&2)R(xm,y0,x1-xm,ym-y0); if(q&4)R(x0,ym,xm-x0,y1-ym); if(q&8)R(xm,ym,x1-xm,y1-ym);}
+}
+const BOXT={};
+(function(){
+  const t=('0101 0202 1010 2020 - - - - - - - - 0110 0210 0120 0220 0011 0012 0021 0022 1100 1200 2100 2200 1001 1002 2001 2002 '+
+    '1110 1210 2110 1120 2120 2210 1220 2220 1011 1012 2011 1021 2021 2012 1022 2022 0111 0112 0211 0212 0121 0122 0221 0222 '+
+    '1101 1102 1201 1202 2101 2102 2201 2202 1111 1112 1211 1212 2111 1121 2121 2112 2211 1122 1221 2212 1222 2122 2221 2222').split(' ');
+  t.forEach((s,i)=>{if(s!=='-')BOXT[0x2500+i]=s.split('').map(Number);});
+  '0303 3030 0310 0130 0330 0013 0031 0033 1300 3100 3300 1003 3001 3003 1310 3130 3330 1013 3031 3033 0313 0131 0333 1303 3101 3303 1313 3131 3333'.split(' ').forEach((s,i)=>BOXT[0x2550+i]=s.split('').map(Number));
+  '0001 1000 0100 0010 0002 2000 0200 0020 0201 1020 0102 2010'.split(' ').forEach((s,i)=>BOXT[0x2574+i]=s.split('').map(Number));
+})();
+const DASH={0x2504:[3,0,1],0x2505:[3,0,2],0x2506:[3,1,1],0x2507:[3,1,2],0x2508:[4,0,1],0x2509:[4,0,2],0x250A:[4,1,1],0x250B:[4,1,2],0x254C:[2,0,1],0x254D:[2,0,2],0x254E:[2,1,1],0x254F:[2,1,2]};
+function drawBoxCh(cp,fg,x0,y0,x1,y1){
+  const w=x1-x0,h=y1-y0,cx=x0+Math.floor(w/2),cy=y0+Math.floor(h/2);
+  ctx.fillStyle=fg;
+  const dd=DASH[cp];
+  if(dd){
+    const [n,vert,wt]=dd,t=wt===2?HT:LT;
+    if(!vert){const s=w/n; for(let k=0;k<n;k++){const a=x0+Math.round(k*s),b=x0+Math.round(k*s+s*0.62);R(a,cy-Math.floor(t/2),Math.max(1,b-a),t);}}
+    else {const s=h/n; for(let k=0;k<n;k++){const a=y0+Math.round(k*s),b=y0+Math.round(k*s+s*0.62);R(cx-Math.floor(t/2),a,t,Math.max(1,b-a));}}
+    return true;
+  }
+  if(cp>=0x256D&&cp<=0x2570){
+    const t=LT,lx=cx-Math.floor(t/2)+t/2,ly=cy-Math.floor(t/2)+t/2,rad=Math.min(w,h)*0.5;
+    ctx.strokeStyle=fg;ctx.lineWidth=t;ctx.lineCap='butt';ctx.beginPath();
+    if(cp===0x256D){ctx.moveTo(x1,ly);ctx.arcTo(lx,ly,lx,y1,rad);ctx.lineTo(lx,y1);}
+    else if(cp===0x256E){ctx.moveTo(x0,ly);ctx.arcTo(lx,ly,lx,y1,rad);ctx.lineTo(lx,y1);}
+    else if(cp===0x256F){ctx.moveTo(x0,ly);ctx.arcTo(lx,ly,lx,y0,rad);ctx.lineTo(lx,y0);}
+    else {ctx.moveTo(x1,ly);ctx.arcTo(lx,ly,lx,y0,rad);ctx.lineTo(lx,y0);}
+    ctx.stroke();return true;
+  }
+  const a=BOXT[cp]; if(!a)return false;
+  const [u,r,d,l]=a;
+  if(u===3||r===3||d===3||l===3){
+    const t=LT,g=Math.max(1,Math.round(cellW/5));
+    const Hl=(xa,xb,yy)=>R(Math.min(xa,xb),yy-Math.floor(t/2),Math.abs(xb-xa)+t,t);
+    const Vl=(ya,yb,xx)=>R(xx-Math.floor(t/2),Math.min(ya,yb),t,Math.abs(yb-ya)+t);
+    const hz=l||r,vt=u||d;
+    if(hz&&!vt){R(x0,cy-g-Math.floor(t/2),w,t);R(x0,cy+g-Math.floor(t/2),w,t);return true;}
+    if(vt&&!hz){R(cx-g-Math.floor(t/2),y0,t,h);R(cx+g-Math.floor(t/2),y0,t,h);return true;}
+    const sx=r?1:-1,sy=d?1:-1,xe=r?x1:x0-1,ye=d?y1:y0-1;
+    Hl(cx-sx*g,xe,cy-sy*g); Vl(cy-sy*g,ye,cx-sx*g);
+    Hl(cx+sx*g,xe,cy+sy*g); Vl(cy+sy*g,ye,cx+sx*g);
+    return true;
+  }
+  const th=k=>k===2?HT:LT;
+  if(u)R(cx-Math.floor(th(u)/2),y0,th(u),cy-y0);
+  if(d)R(cx-Math.floor(th(d)/2),cy,th(d),y1-cy);
+  if(l)R(x0,cy-Math.floor(th(l)/2),cx-x0,th(l));
+  if(r)R(cx,cy-Math.floor(th(r)/2),x1-cx,th(r));
+  const T=Math.max(u?th(u):0,d?th(d):0,l?th(l):0,r?th(r):0);
+  R(cx-Math.floor(T/2),cy-Math.floor(T/2),T,T);
+  return true;
+}
+function drawBraille(bits,fg,x0,y0,x1,y1){
+  const w=x1-x0,h=y1-y0;ctx.fillStyle=fg;
+  const s=Math.max(1,Math.round(Math.min(w/2,h/4)*0.66));
+  for(let r=0;r<4;r++)for(let c=0;c<2;c++)if(bits&BR_BITS[r][c])
+    R(x0+Math.round(w*(c*2+1)/4-s/2),y0+Math.round(h*(r*2+1)/8-s/2),s,s);
+}
+function poly(pts){ctx.beginPath();ctx.moveTo(pts[0],pts[1]);for(let i=2;i<pts.length;i+=2)ctx.lineTo(pts[i],pts[i+1]);ctx.closePath();ctx.fill();}
+function drawShape(ch,fg,x0,y0,x1,y1){
+  const w=x1-x0,h=y1-y0,cx=x0+w/2,cy=y0+h/2,s=Math.min(w,h);
+  ctx.fillStyle=fg;
+  switch(ch){
+    case '●':ctx.beginPath();ctx.arc(cx,cy,s*0.34,0,7);ctx.fill();return true;
+    case '•':ctx.beginPath();ctx.arc(cx,cy,s*0.2,0,7);ctx.fill();return true;
+    case '○':ctx.strokeStyle=fg;ctx.lineWidth=Math.max(1,s/8);ctx.beginPath();ctx.arc(cx,cy,s*0.3,0,7);ctx.stroke();return true;
+    case '◆':poly([cx,cy-s*0.42,cx+s*0.42,cy,cx,cy+s*0.42,cx-s*0.42,cy]);return true;
+    case '◇':ctx.strokeStyle=fg;ctx.lineWidth=Math.max(1,s/9);ctx.beginPath();ctx.moveTo(cx,cy-s*0.38);ctx.lineTo(cx+s*0.38,cy);ctx.lineTo(cx,cy+s*0.38);ctx.lineTo(cx-s*0.38,cy);ctx.closePath();ctx.stroke();return true;
+    case '▲':poly([cx,cy-s*0.38,cx+s*0.42,cy+s*0.3,cx-s*0.42,cy+s*0.3]);return true;
+    case '▼':poly([cx,cy+s*0.38,cx+s*0.42,cy-s*0.3,cx-s*0.42,cy-s*0.3]);return true;
+    case '■':R(Math.round(cx-s*0.34),Math.round(cy-s*0.34),Math.round(s*0.68),Math.round(s*0.68));return true;
+    case '▪':R(Math.round(cx-s*0.2),Math.round(cy-s*0.2),Math.round(s*0.4),Math.round(s*0.4));return true;
+  }
+  return false;
+}
+function present(){
+  const full=!PC;
+  if(full){PC=new Array(N);PF=new Array(N);PB=new Array(N);PW=new Uint8Array(N);}
+  let curFont='';
+  ctx.textBaseline='alphabetic';
+  for(let i=0;i<N;i++){
+    const ch=GC[i],fg=GF[i],bg=GB[i],bw=GW[i];
+    if(!full&&PC[i]===ch&&PB[i]===bg&&PW[i]===bw&&(PF[i]===fg||ch===' '))continue;
+    PC[i]=ch;PF[i]=fg;PB[i]=bg;PW[i]=bw;
+    const x=i%COLS,y=(i/ COLS)|0,x0=colX[x],x1=colX[x+1],y0=rowY[y],y1=rowY[y+1];
+    ctx.fillStyle=bg;ctx.fillRect(x0,y0,x1-x0,y1-y0);
+    if(ch===' ')continue;
+    const cp=ch.charCodeAt(0);
+    if(cp>=0x2580&&cp<=0x259F){drawBlock(cp,fg,bg,x0,y0,x1,y1);continue;}
+    if(cp>=0x2500&&cp<=0x257F&&drawBoxCh(cp,fg,x0,y0,x1,y1))continue;
+    if(cp>=0x2800&&cp<=0x28FF){drawBraille(cp-0x2800,fg,x0,y0,x1,y1);continue;}
+    if(drawShape(ch,fg,x0,y0,x1,y1))continue;
+    const font=(bw?'700 ':'')+fontPx+'px '+FONT;
+    const gwid=gw(ch,bw),cwid=x1-x0;
+    ctx.save();ctx.beginPath();ctx.rect(x0,y0,cwid,y1-y0);ctx.clip();
+    ctx.font=font;curFont=font;ctx.fillStyle=fg;
+    if(gwid>cwid*1.04){ctx.translate(x0,0);ctx.scale(cwid/gwid,1);ctx.fillText(ch,0,y0+baseOff);}
+    else ctx.fillText(ch,x0+(cwid-gwid)/2,y0+baseOff);
+    ctx.restore();
+  }
+  void curFont;
+}
+
+// ── demo state ──
+const HID=D.harnesses.map(h=>h.id),HBY={};D.harnesses.forEach(h=>HBY[h.id]=h);
+const MBY={};D.models.forEach(m=>MBY[m.id]=m);
+const isH=k=>!!HBY[k];
+const ND=D.daily.length, NH=D.hourly.length;
+const rr=D.rng(20261204);
+const TABS=['Dashboard','Sessions','Accounts','Devices','Models','Projects'];
+const RANGES=['24h','7d','30d','90d','all'];
+const FILTER_ORDER=['all','claude','opencode','codex','muse','gemini'];
+const HNAME={claude:'Claude',opencode:'OpenCode',codex:'Codex',muse:'Muse',gemini:'Gemini'};
+const DEV=D.devices, DEVID=DEV.map(d=>d.id), DEVTOT=sum(DEV.map(d=>d.allTime));
+const MON=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+const WD=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
+function dOf(s){const[a,b,c]=s.slice(0,10).split('-').map(Number);return new Date(a,b-1,c);}
+function fmtDay(s){const d=dOf(s);return WD[d.getDay()]+' '+MON[d.getMonth()]+' '+String(d.getDate()).padStart(2,'0');}
+const fmtT=D.fmtTokens;
+
+// derived splits simplified
+const MD={};
+HID.forEach(hid=>{
+  const ms=D.models.filter(m=>m.harness===hid), hd=D.daily.map(d=>d.byHarness[hid]);
+  if(ms.length===1){MD[ms[0].id]=Float64Array.from(hd);return;}
+  const k=ms.map(()=> (rr()*2-1)*1.4);
+  const sh=ms.map((m,i)=>Float64Array.from(hd,(v,di)=>m.allTime*Math.exp(k[i]*(di/ND-0.5))*(0.7+rr()*0.6)));
+  for(let it=0;it<8;it++){
+    for(let di=0;di<ND;di++){let s=0; for(let i=0;i<ms.length;i++)s+=sh[i][di]; if(s>0)for(let i=0;i<ms.length;i++)sh[i][di]/=s;}
+    if(it===7)break;
+    ms.forEach((m,i)=>{let tot=0;for(let di=0;di<ND;di++)tot+=hd[di]*sh[i][di]; const f=tot>0?m.allTime/tot:1; for(let di=0;di<ND;di++)sh[i][di]*=f;});
+  }
+  ms.forEach((m,i)=>MD[m.id]=Float64Array.from(hd,(v,di)=>v*sh[i][di]));
+});
+const DEVW=D.daily.map(()=>{const w=DEV.map(d=>d.allTime/DEVTOT*(0.7+rr()*0.6)); const s=sum(w); return w.map(v=>v/s);});
+const S={tab:0,harness:'all',range:'30d',view:'daily',device:'all',help:false,cursor:null,sel:0,detail:false,focusSlice:null,focusUntil:0};
+function keysNow(){return S.harness==='all'?HID:D.models.filter(m=>m.harness===S.harness).map(m=>m.id);}
+function keyColor(k){if(isH(k))return HBY[k].color; const m=MBY[k]; const ms=D.models.filter(x=>x.harness===m.harness); const i=ms.indexOf(m); const shades=[m.harness, mix(HBY[m.harness].color,'#FFFFFF',0.45), mix(HBY[m.harness].color,C.bg,0.4), mix(HBY[m.harness].color,'#FFFFFF',0.75)]; return shades[i%4];}
+function keyName(k){return isH(k)?k:k.replace(/^claude-/,'');}
+function hOf(k){return isH(k)?k:MBY[k].harness;}
+function devIdx(){return DEVID.indexOf(S.device);}
+function devF(di){return S.device==='all'?1:DEVW[di][devIdx()];}
+function devAll(){return S.device==='all'?1:DEV[devIdx()].allTime/DEVTOT;}
+// live
+const LIVE={tok:{},dev:{},ver:0,costToday:0,rateHist:Array.from({length:24},()=>2.1e5*(0.55+rr()*0.9)),rateAcc:0};
+const LIVE_BASE={claude:9.81e6,opencode:1.93e6,muse:0.47e6,codex:0.15e6,gemini:0.034e6};
+function dayV(k,di){let v=isH(k)?D.daily[di].byHarness[k]:MD[k][di]; v*=devF(di); if(di===ND-1)v+=(LIVE.tok[k]||0); return v;}
+function hourV(k,hi){const h=D.hourly[hi]; let v; if(isH(k))v=h.byHarness[k]; else {const di=Math.floor(hi/7); const hid=MBY[k].harness, dv=D.daily[di]?D.daily[di].byHarness[hid]:0; v=dv>0?h.byHarness[hid]*MD[k][di]/dv:0;} v*=devAll(); if(hi===NH-1)v+=(LIVE.tok[k]||0); return v;}
+function rangeSumKey(k,off){
+  off=off||0; let s=0;
+  if(S.range==='24h'){const a=NH-24*(off+1),b=NH-24*off; for(let hi=Math.max(0,a);hi<b;hi++)s+=hourV(k,hi); return s;}
+  const days={ '7d':7,'30d':30,'90d':90,'all':ND }[S.range]||30; const n=Math.min(ND,days); const a=ND-n*(off+1),b=ND-n*off;
+  if(a<0&&off)return null; for(let di=Math.max(0,a);di<b;di++)s+=dayV(k,di); return s;
+}
+let VCACHE=null,VKEY='';
+function view(){
+  const key=[S.harness,S.range,S.device,LIVE.ver].join('|');
+  if(VCACHE&&key===VKEY)return VCACHE;
+  const keys=keysNow(), V={keys,tot:{}};
+  keys.forEach(k=>V.tot[k]=rangeSumKey(k));
+  V.total=sum(keys.map(k=>V.tot[k]));
+  V.allTime=sum(keys.map(k=>{const base=isH(k)?HBY[k].allTime:MBY[k].allTime; const lb=isH(k)?LIVE_BASE[k]:LIVE_BASE[MBY[k].harness]*MBY[k].allTime/HBY[MBY[k].harness].allTime; return (base+lb)*devAll()+(LIVE.tok[k]||0);}));
+  V.split=keys.map(k=>({k,name:keyName(k),color:keyColor(k),v:V.tot[k]})).filter(s=>s.v>0).sort((a,b)=>b.v-a.v);
+  // models list for Models tab
+  const allMids=D.models.map(m=>m.id);
+  V.models=allMids.map(id=>({id, allTime:MBY[id].allTime||0, harness:MBY[id].harness})).sort((a,b)=>b.allTime-a.allTime);
+  VCACHE=V; VKEY=key; return V;
+}
+const T0=performance.now(); let NOWT=T0;
+const LIVES=D.sessions.filter(s=>s.status==='live').map((s,i)=>({s,tokens:s.tokens,lastAt:T0-s.lastActivitySecAgo*1000,act:null,actAt:0,hist:Array.from({length:22},(_,j)=>(0.2+Math.abs(Math.sin(j*0.7+i))*0.8)*1.1e5*(i===2?0.3:1)),acc:0}));
+LIVES.forEach((L,i)=>{const acts=[['Edit','src/queue/retry.ts'],['Bash','pytest tests/ws -x'],['Read','auth/passkeys.py']]; L.act={tool:acts[i][0],arg:acts[i][1]}; L.actAt=T0-5000;});
+let nextEvtAt=T0+600;
+const evRng=D.rng(99);
+const SYNC={next:T0+47000,syncingUntil:0,last:{macbook:T0,'win-desk':T0-60000,'win-laptop':T0-128*60000}};
+function step(t){
+  NOWT=t;
+  if(REDUCED)return;
+  while(t>=nextEvtAt){
+    const ev=D.nextEvent(); const L=LIVES.find(x=>x.s.id===ev.session);
+    if(L){
+      const add=ev.tokens; LIVE.tok[ev.harness]=(LIVE.tok[ev.harness]||0)+add; LIVE.tok[L.s.model]=(LIVE.tok[L.s.model]||0)+add;
+      L.tokens+=add; L.acc+=add; LIVE.rateAcc+=add; L.lastAt=t;
+      if(ev.kind==='tool'){const parts=ev.text.split(' '); L.act={tool:parts[0],arg:parts.slice(1).join(' ') };}
+      L.actAt=t;
+      LIVE.ver++;
+    }
+    nextEvtAt+=350+evRng()*900;
+  }
+  if(t>=SYNC.next){SYNC.syncingUntil=t+1800; SYNC.next=t+120000;}
+  if(SYNC.syncingUntil&&t>=SYNC.syncingUntil){SYNC.syncingUntil=0; SYNC.last.macbook=t; SYNC.last['win-desk']=t-4000;}
+}
+function blink(ms){return REDUCED?true:Math.floor((NOWT-T0)/(ms||500))%2===0;}
+const frameNo=()=>Math.floor((NOWT-T0)/(1000/FPS));
+const SPIN=['⠋','⠙','⠹','⠸','⠼','⠴','⠦','⠧','⠇','⠏'];
+
+// big font (for single huge number)
+const BIG={
+  '0':[' ###### ','########','###  ###','##    ##','##    ##','##    ##','##    ##','##    ##','##    ##','###  ###','########',' ###### '],
+  '1':['   ##   ','  ###   ',' ####   ','## ##   ','   ##   ','   ##   ','   ##   ','   ##   ','   ##   ','   ##   ',' ###### ',' ###### '],
+  '2':[' ###### ','########','##    ##','      ##','      ##',' ###### ','####### ','##      ','##      ','##      ','########','########'],
+  '3':[' ###### ','########','##    ##','      ##','      ##','  ##### ','  ##### ','      ##','      ##','##    ##','########',' ###### '],
+  '4':['##    ##','##    ##','##    ##','##    ##','##    ##','########',' #######','      ##','      ##','      ##','      ##','      ##'],
+  '5':['########','########','##      ','##      ','##      ','####### ','########','      ##','      ##','##    ##','########',' ###### '],
+  '6':[' ###### ','########','##    ##','##      ','##      ','####### ','########','##    ##','##    ##','##    ##','########',' ###### '],
+  '7':['########','########','      ##','      ##','     ## ','    ##  ','   ##   ','   ##   ','   ##   ','   ##   ','   ##   ','   ##   '],
+  '8':[' ###### ','########','##    ##','##    ##','##    ##',' ###### ',' ###### ','##    ##','##    ##','##    ##','########',' ###### '],
+  '9':[' ###### ','########','##    ##','##    ##','##    ##','########',' #######','      ##','      ##','##    ##','########',' ###### '],
+  'B':['####### ','########','##    ##','##    ##','##    ##','####### ','####### ','##    ##','##    ##','##    ##','########','####### '],
+  'M':['##    ##','###  ###','########','## ## ##','##    ##','##    ##','##    ##','##    ##','##    ##','##    ##','##    ##','##    ##'],
+  '.':['  ','  ','  ','  ','  ','  ','  ','  ','  ','  ','##','##'],
+};
+function drawBig(x,y,s,col){
+  let cx=x;
+  for(const ch of s){
+    const g=BIG[ch]||BIG['0']; const gw=g[0].length;
+    halfBlit(cx,y,gw,6,(i,py)=> (g[py] && g[py][i]==='#')?col:null);
+    cx+=gw+1;
+  }
+  return cx;
+}
+
+// ── rendering ──
+function liveFiltered(){return LIVES;}
+
+let roverX=0; // moving ascii bot along activity baseline
+
+function drawHeader(){
+  fillBg(0,0,COLS,3,C.bg);
+  // mntr logo chip ascii
+  put(1,0,' mntr ',C.bg,C.accent,true);
+  put(8,0,'monitoring',C.dim,C.bg);
+  // tabs
+  let tx=34;
+  TABS.forEach((t,i)=>{
+    const active=S.tab===i;
+    const label=' '+(i+1)+' '+t+' ';
+    if(active){put(tx,0,label,C.bg,C.text,true);} else put(tx,0,label,i===S.tab?C.bright:C.muted,C.bg,S.tab===i);
+    hit(tx,0,label.length,1,()=>{S.tab=i; S.cursor=null; draw();});
+    tx+=label.length+1;
+  });
+  // right side status
+  putR(COLS-2,0,'● live  ',C.good,C.bg);
+}
+
+// simple harness filter chips
+function drawFilters(){
+  const y=2;
+  fillBg(0,y,COLS,1,C.bg);
+  let x=1;
+  x=put(x,y,'harness:',C.label,C.bg);
+  x+=1;
+  FILTER_ORDER.forEach(h=>{
+    const active=S.harness===h;
+    const name=h==='all'?'all':HNAME[h]||h;
+    const col=active?C.bright:(h==='all'?C.muted:HBY[h]?HBY[h].color:C.muted);
+    const label=' '+name+' ';
+    if(active)put(x,y,label,C.bg,col,true); else put(x,y,label,col,C.chip);
+    hit(x,y,label.length,1,()=>{S.harness=h; S.focusSlice=null; draw(); syncURL();});
+    x+=label.length+1;
+  });
+  x+=2;
+  x=put(x,y,'range:',C.label,C.bg);
+  x+=1;
+  RANGES.forEach(r=>{
+    const active=S.range===r;
+    const label=' '+r+' ';
+    if(active)put(x,y,label,C.bg,C.text,true); else put(x,y,label,C.muted,C.chip);
+    hit(x,y,label.length,1,()=>{S.range=r; draw(); syncURL();});
+    x+=label.length+1;
+  });
+  x+=1;
+  put(x,y,'[d] '+(S.view==='daily'?'daily':'hourly'),C.muted,C.bg);
+  hit(x,y,12,1,()=>{S.view=S.view==='daily'?'hourly':'daily'; draw(); syncURL();});
+}
+
+function drawDashboard(){
+  const V=view();
+  clearAll();
+  drawHeader();
+  drawFilters();
+
+  // panel dimensions
+  // big breathing room: no heavy borders between panels, use faint dividers or gaps
+  // All-time 0,3 110x18
+  const ax=0, ay=3, aw=110, ah=18;
+  fillBg(ax,ay,aw,ah,C.panel);
+  // title with ascii divider
+  put(ax+2,ay,' ALL-TIME TOKENS ',C.bright,C.panel,true);
+  // single huge number: digits white, unit accent
+  const allStr=fmtT(V.allTime); // e.g. 48.7B
+  const m=allStr.match(/^([0-9\.]+)([A-Za-z]+)$/); const numPart=m?m[1]:allStr.replace(/[^0-9\.]/g,'').slice(0,4); const unitPart=m?m[2]:'B';
+  const bx=ax+4, by=ay+2;
+  // draw digits white
+  const endNum=drawBig(bx,by,numPart,C.bright);
+  // draw unit accent, slightly offset
+  drawBig(endNum+1,by,unitPart,C.accent);
+  // caption with 3-col gap after unit
+  put(endNum+1+ (unitPart.length*9)+3,by+2, 'tokens since Mar 11 2025', C.muted, C.panel);
+  // small ascii agent watching the number
+  put(bx+2,by+7,' o ',C.accent2,C.panel);
+  put(bx+2,by+8,'/|\\',C.text,C.panel);
+  put(bx+2,by+9,'/ \\',C.muted,C.panel);
+  // cumulative area as braille subtle bottom of panel
+  {
+    const cum=[]; for(let di=ND-60;di<ND;di++){let s=0; for(const k of keysNow())s+=dayV(k,di); cum.push(s);}
+    const max=Math.max(...cum)*1.1||1;
+    const x0=ax+22, x1=ax+aw-3, y0=ay+6, y1=ay+ah-2;
+    const w=x1-x0, h=(y1-y0)*4;
+    brailleBlit(x0,y0,w,y1-y0,(x,y)=>{
+      const idx=Math.floor(x/2); if(idx>=cum.length)return null;
+      const v=cum[idx]; const frac=v/max; const th=Math.round(frac*h); return (h-y)<=th?mix(C.panel,C.accent,0.35+frac*0.6):null;
+    });
+    put(x0,y1,'60d trend — more in detail [Enter]',C.dim,C.panel);
+  }
+
+  // donut right – round, fills height
+  const dx=aw+1, dy=3, dw=COLS-dx, dh=18;
+  fillBg(dx,dy,dw,dh,C.panel2);
+  put(dx+2,dy,' MIX ',C.bright,C.panel2,true);
+  // donut – round, fills most of box height
+  {
+    const total=sum(V.split.map(s=>s.v))||1;
+    const cols=V.split.map(s=>s.color);
+    const cx=dx+Math.floor(dw*0.42), cy=dy+9;
+    const Rcells=7; // radius in cells
+    const bw=Rcells*2+4, bh=Rcells*2+2;
+    const bx0=cx-Math.floor(bw/2), by0=cy-Math.floor(bh/2);
+    // dot grid  bw*2 x bh*4 – dots are square (4px each), so use equal scale
+    brailleBlit(bx0,by0,bw,bh,(x,y)=>{
+      const dotW=bw*2, dotH=bh*4;
+      const dx2=x - dotW/2;
+      const dy2=y - dotH/2;
+      const dist=Math.sqrt(dx2*dx2 + dy2*dy2);
+      if(dist<14 || dist>24) return null;
+      let ang=Math.atan2(dy2,dx2); const a0=-Math.PI/2; if(ang<a0) ang+=Math.PI*2;
+      let cur=a0;
+      for(let i=0;i<V.split.length;i++){cur+=V.split[i].v/total*Math.PI*2; if(ang<=cur) return cols[i];}
+      return null;
+    });
+    const biggest=V.split[0];
+    if(biggest){
+      const pct=Math.round(biggest.v/total*100);
+      put(cx-2,cy-1,pct+'%',C.bright,C.panel2,true);
+      put(cx-Math.floor(biggest.name.length/2),cy,biggest.name,C.muted,C.panel2);
+    }
+    let ly=dy+2;
+    // show all harnesses present this range, plus missing ones as legend
+    const shown=new Set();
+    V.split.forEach(s=>{ put(dx+dw-18,ly,'■ '+trunc(s.name,12),s.color,C.panel2); shown.add(s.k); ly++; });
+    HID.forEach(hid=>{
+      if(!shown.has(hid)){
+        if(ly<dy+dh-1){ put(dx+dw-18,ly,'■ '+trunc(HNAME[hid]||hid,12),HBY[hid].color,C.panel2); ly++; }
+      }
+    });
+  }
+
+  // Activity - full width, bigger
+  const bx2=0, by2=ay+ah+1, bw2=COLS, bh2=14;
+  fillBg(bx2,by2,bw2,bh2,C.panel);
+  put(bx2+2,by2,' ACTIVITY ',C.bright,C.panel,true);
+  put(bx2+16,by2,' '+S.range+' '+S.view+'  ',C.muted,C.panel);
+  // single avg number
+  const avg=V.total/(S.range==='24h'?24:({ '7d':7,'30d':30,'90d':90,'all':ND}[S.range]||30));
+  put(bx2+bw2-20,by2,' avg '+fmtT(avg),C.muted,C.panel);
+  // bars – span full width
+  {
+    const x0=bx2+2, x1=bx2+bw2-2, y0=by2+2, y1=by2+bh2-3;
+    const barW=x1-x0;
+    const vals=[];
+    const n=barW; // full width
+    if(S.view==='daily'){
+      for(let i=0;i<n;i++){const di=ND-n+i; let s=0; if(di>=0) for(const k of keysNow())s+=dayV(k,di); vals.push(s);}
+    } else {
+      for(let i=0;i<n;i++){const hi=NH-n+i; let s=0; if(hi>=0&&hi<NH) for(const k of keysNow())s+=hourV(k,hi); vals.push(s);}
+    }
+    const max=Math.max(...vals)*1.15||1;
+    for(let i=0;i<vals.length;i++){
+      const f=vals[i]/max; const e=Math.round(f*(y1-y0)*8);
+      let r=y1, left=e;
+      while(left>0&&r>=y0){
+        const cur=Math.min(8,left);
+        const ch=VB[cur]||' ';
+        const col=S.cursor===i?C.bright:mix(C.dim,C.accent,0.18+f*0.72);
+        setc(x0+i,r,ch,col);
+        left-=8; r--;
+      }
+    }
+    for(let i=x0;i<x1;i++) setc(i,y1+1,'─',C.grid,C.panel);
+    if(!REDUCED){
+      const fx=frameNo();
+      roverX=(fx*2)%(barW-4);
+      const rx=x0+roverX;
+      put(rx,y1,'o>',C.accent2,C.panel,true);
+      setc(rx-1,y1+1,'·',C.faint,C.panel);
+    } else {
+      put(x0+4,y1,'o>',C.accent2,C.panel,true);
+    }
+    put(x0,y1+2, S.view==='daily'?'last '+n+'d':'last '+n+'h', C.faint,C.panel);
+    if(V.split[0]) putR(x1,y1+2, V.split[0].name+' leads', C.muted, C.panel);
+    hit(x0,y0,barW,y1-y0+1,(px)=>{
+      const idx=px-x0; if(idx>=0&&idx<vals.length){S.cursor=idx; draw();}
+    });
+  }
+
+  // bottom row - Live, Quota, Sync
+  const bottomY=by2+bh2+1, bh=ROWS-bottomY-1;
+  const colsW=[Math.floor(COLS*0.33), Math.floor(COLS*0.33), COLS - Math.floor(COLS*0.33)*2];
+  let cx0=0;
+  // LIVE
+  {
+    const x=cx0, y=bottomY, w=colsW[0], h=bh;
+    fillBg(x,y,w,h,C.panel);
+    put(x+2,y,' LIVE ',C.bright,C.panel,true);
+    put(x+10,y,'● '+LIVES.length+' sessions',C.good,C.panel);
+    // ascii monitor + code
+    put(x+2,y+2,'  .--.  ',C.muted,C.panel);
+    put(x+2,y+3,' /_o_\\  agent working',C.text,C.panel);
+    put(x+2,y+4,' |___|  '+trunc(LIVES[0]?.s?.title||'',w-18),C.muted,C.panel);
+    // live rows - only 2 numbers max: show tokens per session as single big? simplified to dots
+    LIVES.slice(0,3).forEach((L,i)=>{
+      const yy=y+6+i*2;
+      const sp=SPIN[frameNo()%10];
+      put(x+2,yy,sp+' '+trunc(L.s.project,10)+' '+L.s.model.slice(0,12),L.s.harness==='claude'?C.accent:C.muted,C.panel);
+      hbar(x+2,yy+1,w-6, clamp(L.tokens/5e7,0,1), keyColor(L.s.harness), C.track);
+    });
+    // one number total live tokens
+    const liveTok=sum(LIVES.map(l=>l.tokens));
+    put(x+2,y+h-2,'now '+fmtT(liveTok),C.text,C.panel,true);
+    cx0+=w+1;
+  }
+  // QUOTA
+  {
+    const x=cx0, y=bottomY, w=colsW[1], h=bh;
+    fillBg(x,y,w,h,C.panel2);
+    put(x+2,y,' QUOTA ',C.bright,C.panel2,true);
+    // single critical number: max used %
+    const maxQ=Math.max(...D.quotas.map(q=>q.usedPct));
+    put(x+w-8,y,' '+maxQ+'% ', maxQ>80?C.bad:C.muted, C.panel2, maxQ>80);
+    // show 2 arcs as braille? simplified hbars
+    D.quotas.slice(0,3).forEach((q,i)=>{
+      const yy=y+2+i*3;
+      put(x+2,yy, trunc(q.account,10)+' '+q.window, C.muted,C.panel2);
+      const frac=q.usedPct/100;
+      hbar(x+2,yy+1,w-6,frac, frac>0.8?C.bad:frac>0.6?C.warn:C.good, C.track);
+    });
+    put(x+2,y+h-2,'resets soonest — see Accounts tab',C.faint,C.panel2);
+    cx0+=w+1;
+  }
+  // SYNC + ASCII devices – clearly visible
+  {
+    const x=cx0, y=bottomY, w=colsW[2], h=bh;
+    fillBg(x,y,w,h,C.panel);
+    put(x+2,y,' SYNC ',C.bright,C.panel,true);
+    put(x+Math.floor(w/2)-6,y+1,'  _(  )_  ',C.muted,C.panel);
+    put(x+Math.floor(w/2)-6,y+2,' (_____) ',C.muted,C.panel);
+    put(x+2,y+3,'  _==_  ',C.text,C.panel);
+    put(x+2,y+4,' /____\\ laptop',C.text,C.panel);
+    put(x+2,y+5,' \\____/ 31.4B',C.muted,C.panel);
+    put(x+20,y+3,' .---. ',C.text,C.panel);
+    put(x+20,y+4,' |___| desktop',C.text,C.panel);
+    put(x+20,y+5,' |___| 13.1B',C.muted,C.panel);
+    if(!REDUCED){
+      const fx=frameNo();
+      const isSync=!!SYNC.syncingUntil;
+      if(isSync){
+        const prog=(fx%20)/20;
+        const px=x+Math.floor(w/2)+Math.round((2 - Math.floor(w/2))*prog);
+        const py=y+2+Math.round(prog*2);
+        put(px,py,'*',C.accent,C.panel,true);
+      } else {
+        const ox=Math.floor(w/2)+Math.round(Math.sin(fx*0.3)*3);
+        put(x+ox,y+2,'o',C.muted,C.panel);
+      }
+    }
+    put(x+2,y+h-2,'OneDrive · every 2m',C.muted,C.panel);
+  }
+
+  // bottom help line
+  put(1,ROWS-1,'1-6 tabs  h harness  d hourly  ? help  q close  [Enter] detail',C.faint,C.bg);
+}
+
+function drawSessions(){
+  clearAll(); drawHeader(); drawFilters();
+  const V=view();
+  const list=D.sessions.filter(s=> S.harness==='all' || s.harness===S.harness).slice(0,18);
+  fillBg(0,3,COLS,8,C.panel);
+  put(2,3,' SESSIONS ',C.bright,C.panel,true);
+  const activeCount=list.filter(s=>s.status==='live').length;
+  let exS=drawBig(2,5, String(activeCount), C.good);
+  put(exS+2,6, activeCount+' live', C.good, C.panel, true);
+  put(exS+2,7, list.length+' in '+S.range, C.muted, C.panel);
+  put(exS+20,5,' o ',C.accent2,C.panel); put(exS+20,6,'/|\\',C.text,C.panel); put(exS+20,7,'/ \\',C.muted,C.panel);
+  // table full width
+  fillBg(0,11,COLS,33,C.panel2);
+  put(2,11,' project          title                          model            tokens  status',C.label,C.panel2);
+  list.forEach((s,i)=>{
+    const y=12+i;
+    const active=S.sel===i;
+    if(active) fillBg(0,y,COLS,1,C.sel);
+    const bg=active?C.sel:C.panel2;
+    put(2,y, trunc(s.project,12), C.text, bg);
+    put(17,y, trunc(s.title,28), active?C.bright:C.muted, bg);
+    put(50,y, trunc(s.model.slice(0,18),18), C.dim, bg);
+    putR(84,y, fmtT(s.tokens), C.text, bg);
+    putR(92,y, s.status==='live'?SPIN[frameNo()%10]+' live':s.status, s.status==='live'?C.good:C.dim, bg);
+    hit(0,y,COLS,1,()=>{S.sel=i%list.length; draw();});
+  });
+  // detail bottom
+  const s=list[Math.min(S.sel,list.length-1)];
+  if(s){
+    fillBg(0,44,COLS,7,C.panel);
+    put(2,44,' > '+s.title+' ',C.bright,C.panel,true);
+    put(2,45,'   '+fmtT(s.tokens)+'  $'+s.cost.toFixed(2)+'  '+s.device+'  '+s.account+'  '+s.project, C.muted,C.panel);
+    put(2,47,'   ascii: (o)->[code]->(o)  resume: bunx '+s.harness+' resume '+s.id, C.faint,C.panel);
+  }
+}
+
+function drawAccounts(){
+  clearAll(); drawHeader(); drawFilters();
+  const V=view();
+  fillBg(0,3,COLS,8,C.panel);
+  put(2,3,' ACCOUNTS ',C.bright,C.panel,true);
+  const totAccounts=D.accounts.filter(a=> S.harness==='all'||a.harness===S.harness).length;
+  let exA=drawBig(2,5,String(totAccounts),C.bright);
+  put(exA+2,6, totAccounts+' accounts', C.text,C.panel,true);
+  put(exA+2,7, 'across '+ (S.harness==='all'?'all harnesses':HNAME[S.harness]), C.muted,C.panel);
+  // cards 6, full width grid 3x2
+  const accts=D.accounts.filter(a=> S.harness==='all'||a.harness===S.harness);
+  const cardW=Math.floor((COLS-6)/3), cardH=14;
+  accts.slice(0,6).forEach((a,i)=>{
+    const cx=2 + (i%3)*(cardW+2), cy=12 + Math.floor(i/3)*(cardH+1);
+    fillBg(cx,cy,cardW,cardH,C.panel2);
+    put(cx+2,cy,' '+a.label+' ',C.bright,C.panel2,true);
+    put(cx+2,cy+2, fmtT(a.allTime), C.text,C.panel2,true);
+    put(cx+2,cy+3, a.plan, C.muted,C.panel2);
+    // usage bar
+    const usedPct=Math.round(20+ (i*13)%70);
+    hbar(cx+2,cy+5,cardW-6,usedPct/100, usedPct>80?C.bad:C.good, C.track);
+    put(cx+2,cy+6, usedPct+'% quota', C.muted,C.panel2);
+    // braille sparkline
+    const vals=[]; for(let d=0;d<30;d++) vals.push(0.2+Math.random()*0.8);
+    const mx=Math.max(...vals);
+    for(let j=0;j<vals.length;j++) setc(cx+2+j,cy+8, VB[Math.round(vals[j]/mx*8)]||' ', a.harness?HBY[a.harness].color:C.muted);
+  });
+}
+
+function drawDevices(){
+  clearAll(); drawHeader(); drawFilters();
+  fillBg(0,3,COLS,8,C.panel);
+  put(2,3,' DEVICES ',C.bright,C.panel,true);
+  const total=fmtT(DEVTOT + sum(Object.values(LIVE.tok)));
+  const mt=total.match(/^([0-9\.]+)([A-Z]+)$/); const numD=mt?mt[1]:total.replace(/[^0-9\.]/g,'').slice(0,4); const unitD=mt?mt[2]:'B';
+  let exD=drawBig(2,5,numD,C.bright); exD=drawBig(exD+1,5,unitD,C.accent); put(exD+3,7,'across 3 devices',C.muted,C.panel);
+  // OneDrive sync topology ascii, full width
+  fillBg(0,12,COLS,28,C.panel2);
+  put(4,12,'Sync topology – OneDrive every 2m',C.muted,C.panel2);
+  // cloud center
+  put(80,14,'  _(  )_  ',C.muted,C.panel2); put(80,15,' (_____) ',C.muted,C.panel2);
+  put(80,16,'   /_\\   ',C.dim,C.panel2);
+  // devices
+  const devs=D.devices;
+  devs.forEach((d,i)=>{
+    const x=10+i*55, y=18;
+    fillBg(x,y,50,16,C.panel);
+    put(x+2,y,' '+d.id+' ',C.bright,C.panel,true);
+    put(x+2,y+2,'  .--.  ',C.text,C.panel); put(x+2,y+3,' /____\\ ',C.muted,C.panel); put(x+2,y+4,' |____| '+d.os.slice(0,8),C.muted,C.panel);
+    put(x+2,y+6, fmtT(d.allTime), C.text,C.panel,true);
+    put(x+2,y+7, d.status, C.faint,C.panel);
+    // bar
+    const frac=d.allTime/DEVTOT;
+    hbar(x+2,y+9,40,frac,DEVCOL[d.id]||C.good,C.track);
+  });
+  // moving packets
+  if(!REDUCED && SYNC.syncingUntil){
+    const fx=frameNo(); const p=(fx%30)/30;
+    put(70+Math.round(p*15),16+Math.round(p*2),'*',C.accent,C.panel2,true);
+  }
+  put(4,38,'last sync: macbook now, win-desk 1m ago, win-laptop 2h ago',C.faint,C.panel2);
+}
+
+function drawModels(){
+  clearAll(); drawHeader(); drawFilters();
+  const V=view();
+  fillBg(0,3,COLS,8,C.panel);
+  put(2,3,' MODELS ',C.bright,C.panel,true);
+  const top=V.models?.[0]||D.models[0];
+  const bigTokens=fmtT(top.allTime||V.total||0);
+  const mM=bigTokens.match(/^([0-9\.]+)([A-Z]+)$/); const numM=mM?mM[1]:bigTokens.replace(/[^0-9\.]/g,'').slice(0,4); const unitM=mM?mM[2]:'B';
+  let ex=drawBig(2,5,numM,C.bright); ex=drawBig(ex+1,5,unitM,C.accent);
+  put(ex+3,6, 'top '+(top.id||'model'), C.muted,C.panel);
+  // ranked table full width
+  fillBg(0,12,COLS,36,C.panel2);
+  put(2,12,' model                 tokens    share  harness',C.label,C.panel2);
+  const mods=(S.harness==='all'?D.models.filter(()=>true):D.models.filter(m=>m.harness===S.harness)).slice(0,10).sort((a,b)=>b.allTime-a.allTime);
+  const maxT=Math.max(...mods.map(m=>m.allTime));
+  mods.forEach((m,i)=>{
+    const y=14+i*2;
+    const frac=m.allTime/maxT;
+    put(2,y, trunc(m.id,20), HBY[m.harness]?.color||C.text, C.panel2);
+    put(24,y, fmtT(m.allTime), C.text, C.panel2);
+    hbar(36,y,20,frac,HBY[m.harness]?.color||C.good,C.track);
+    put(60,y, HBY[m.harness]?.name||m.harness, C.muted,C.panel2);
+  });
+  // braille line top 3 trends bottom right
+  put(90,14,'trend 30d (top 3)',C.muted,C.panel2);
+  const trends=mods.slice(0,3).map((m,i)=>({color:HBY[m.harness]?.color||C.text, vals: Array.from({length:30},(_,j)=> 0.3+ Math.sin(j*0.2+i)*0.3+0.5)}));
+  trends.forEach((t,ri)=>{
+    const y0=16+ri*4;
+    brailleBlit(90,y0,60,3,(x,y)=>{
+      const idx=Math.floor(x/2); if(idx>=t.vals.length) return null;
+      const v=t.vals[idx]; const th=Math.round(v*12); return (12-y)<=th? t.color : null;
+    });
+  });
+}
+
+function drawProjects(){
+  clearAll(); drawHeader(); drawFilters();
+  fillBg(0,3,COLS,8,C.panel);
+  put(2,3,' PROJECTS ',C.bright,C.panel,true);
+  const biggest=D.projects.slice().sort((a,b)=>b.allTime-a.allTime)[0];
+  const bt=fmtT(biggest.allTime); const mbt=bt.match(/^([0-9\.]+)([A-Z]+)$/); const numB=mbt?mbt[1]:bt.replace(/[^0-9\.]/g,'').slice(0,4); const unitB=mbt?mbt[2]:'B';
+  let exB=drawBig(2,5,numB,C.bright); exB=drawBig(exB+1,5,unitB,C.accent); put(exB+3,6, biggest.id+' leads', C.muted,C.panel);
+  // list with treemap-like bars, full width
+  fillBg(0,12,COLS,36,C.panel2);
+  const projs=D.projects.slice().sort((a,b)=>b.allTime-a.allTime);
+  const maxT=Math.max(...projs.map(p=>p.allTime));
+  projs.forEach((p,i)=>{
+    const y=13+i*3;
+    if(y>45) return;
+    put(2,y, trunc(p.id,14), C.text, C.panel2);
+    const frac=p.allTime/maxT;
+    hbar(18,y, COLS-60, frac, mix(C.dim,C.accent,0.3+frac*0.7), C.track);
+    put(COLS-38,y, fmtT(p.allTime), C.text,C.panel2);
+    // sparkline 14d
+    const spark=Array.from({length:14},()=>0.2+Math.random()*0.8);
+    const mx=Math.max(...spark);
+    for(let j=0;j<spark.length;j++) setc(COLS-20+j, y, VB[Math.round(spark[j]/mx*7)]||' ', C.muted);
+  });
+}
+
+function drawSimpleTab(name){
+  const n=name.toLowerCase();
+  if(n==='accounts') return drawAccounts();
+  if(n==='devices') return drawDevices();
+  if(n==='models') return drawModels();
+  if(n==='projects') return drawProjects();
+  // fallback
+  clearAll(); drawHeader(); drawFilters();
+  fillBg(0,3,COLS,48,C.panel);
+  put(2,4,' '+name.toUpperCase()+' ',C.bright,C.panel,true);
+}
+function drawHelp(){
+  const w=70,h=28, x=Math.floor((COLS-w)/2), y=Math.floor((ROWS-h)/2);
+  box(x,y,w,h,' help — monitoring / mntr ','?',{bg:C.panel,border:C.dim,double:true});
+  const lines=[
+    ' mntr — monitoring for AI agents',
+    '',
+    '  _ __ ___ _ __ | |_ _ __',
+    ' | \'_ ` _ \\| \'_ \\| __| \'_ \\',
+    ' | | | | | | | | | |_| | | |',
+    ' |_| |_| |_|_| |_|\\__|_| |_|',
+    '',
+    ' 1-6  tabs   h/H harness  d daily/hourly',
+    ' ?    help   q/Esc close  Enter detail',
+    '',
+    ' ASCII art: / \\ | _ ( ) o O * # moving bot o>',
+    ' moving: bot walks the activity baseline',
+    ' gaps: none — blocks drawn as rects',
+  ];
+  lines.forEach((l,i)=> put(x+2,y+2+i,l, i<6?C.accent:C.muted, C.panel));
+}
+
+function draw(){
+    if(S.tab===0) drawDashboard();
+    else if(S.tab===1) drawSessions();
+    else drawSimpleTab(TABS[S.tab]);
+    if(S.help) drawHelp();
+    present();
+}
+function syncURL(){
+  const qs=new URLSearchParams(); qs.set('tab',TABS[S.tab].toLowerCase()); if(S.harness!=='all') qs.set('harness',S.harness); if(S.range!=='30d') qs.set('range',S.range); if(S.view!=='daily') qs.set('view',S.view);
+  history.replaceState(null,'','?'+qs.toString());
+}
+function loadURL(){
+  const p=new URLSearchParams(location.search); const th=p.get('tab')||p.get('harness')||''; // also hash
+  const hash=new URLSearchParams((location.hash||'').replace(/^#/,''));
+  const tabStr=(p.get('tab')||hash.get('tab')||'dashboard').toLowerCase();
+  const idx=TABS.findIndex(t=>t.toLowerCase()===tabStr); if(idx>=0) S.tab=idx;
+  const hh=p.get('harness')||hash.get('harness'); if(hh&& (hh==='all'||HBY[hh])) S.harness=hh;
+  const rr2=p.get('range')||hash.get('range'); if(rr2&&RANGES.includes(rr2)) S.range=rr2;
+  const vv=p.get('view')||hash.get('view'); if(vv) S.view=vv;
+  const help=p.get('help')||hash.get('help'); if(help) S.help=true;
+}
+
+cv.addEventListener('click',e=>{
+  const rect=cv.getBoundingClientRect(); const dpr=window.devicePixelRatio||1;
+  const px=(e.clientX-rect.left)*dpr, py=(e.clientY-rect.top)*dpr;
+  let cx=0,cy=0; for(let i=0;i<COLS;i++){if(px>=colX[i]&&px<colX[i+1]){cx=i;break;}} for(let j=0;j<ROWS;j++){if(py>=rowY[j]&&py<rowY[j+1]){cy=j;break;}}
+  for(let k=HITS.length-1;k>=0;k--){const [x,y,w,h,fn]=HITS[k]; if(cx>=x&&cx<x+w&&cy>=y&&cy<y+h){fn(cx,cy,e); return;}}
+});
+window.addEventListener('keydown',e=>{
+  if(e.key==='?'){S.help=!S.help; draw(); return;}
+  if(e.key==='q'||e.key==='Escape'){if(S.help){S.help=false; draw();} return;}
+  if(e.key>='1'&&e.key<='6'){S.tab=parseInt(e.key)-1; S.cursor=null; draw(); syncURL(); return;}
+  if(e.key.toLowerCase()==='h'){const i=FILTER_ORDER.indexOf(S.harness); S.harness=FILTER_ORDER[(i+1)%FILTER_ORDER.length]; S.focusSlice=null; draw(); syncURL(); return;}
+  if(e.key==='H'){const i=FILTER_ORDER.indexOf(S.harness); S.harness=FILTER_ORDER[(i-1+FILTER_ORDER.length)%FILTER_ORDER.length]; S.focusSlice=null; draw(); syncURL(); return;}
+  if(e.key.toLowerCase()==='d'){S.view=S.view==='daily'?'hourly':'daily'; draw(); syncURL(); return;}
+  if(e.key==='Enter'){S.detail=!S.detail; draw(); return;}
+  if(e.key==='ArrowDown'||e.key==='j'){if(S.tab===1){S.sel=Math.min(19,S.sel+1); draw();} return;}
+  if(e.key==='ArrowUp'||e.key==='k'){if(S.tab===1){S.sel=Math.max(0,S.sel-1); draw();} return;}
+});
+
+window.addEventListener('resize',()=>{layout(); draw();});
+layout(); loadURL(); draw();
+(function loop(t){step(t||T0); draw(); if(!REDUCED) requestAnimationFrame(loop); else setTimeout(()=>loop(performance.now()),1000/FPS);})(T0);
+setInterval(()=>{if(!REDUCED){draw();}},1000/FPS);
+})();
+</script>
+</body>
+</html>
