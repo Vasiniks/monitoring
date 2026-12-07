@@ -1,0 +1,1977 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,">
+<title>monitoring · mntr · aquarium</title>
+<style>
+  html,body{margin:0;height:100%;background:#04060A;overflow:hidden}
+  canvas{position:absolute;display:block;outline:none}
+</style>
+</head>
+<body>
+<canvas id="term" tabindex="0" aria-label="mntr (monitoring) terminal dashboard mockup, aquarium edition. Press ? for keys."></canvas>
+<script src="../shared/data.js"></script>
+<script>
+(function () {
+'use strict';
+/* mntr (monitoring) · aquarium (s-aquarium), built on direction A decluttered by about 70% (a70-opus).
+   A fake terminal: a fixed 180x52 character grid drawn on a canvas. Every cell has one character,
+   one foreground, one background and an optional bold flag. Block elements, box drawing and braille
+   are drawn as rectangles from the cell box (like Ghostty does), so nothing leaves gaps.
+   Behind the data lives an aquarium: water colour per cell, light shafts, caustics on the sand,
+   seaweed, bubbles, and one fish per live session. It only ever draws into cells the data left empty. */
+
+const D = window.AGENTMON_DEMO;
+const COLS = 180, ROWS = 52, N = COLS * ROWS;
+const FONT = "'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace";
+const REDUCED = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+const FPS = 12;
+
+const C = {
+  bg: '#0B0F17', panel: '#0F1420', text: '#D7DCE6', muted: '#8A94A8', dim: '#34405C', bright: '#F4F6FA',
+  accent: '#FF7A59', accent2: '#FF9C7F', good: '#3DDC84', warn: '#F5C26B', bad: '#FF6B6B',
+  bar: '#111827', chip: '#1C2538', label: '#5F6B86', faint: '#232D42', grid: '#1A2233', shadow: '#232C40',
+  sel: '#172036', track: '#161D2C',
+};
+const DEVCOL = { macbook: '#C9D3E6', 'win-desk': '#7F9CC9', 'win-laptop': '#56658A' };
+
+// ───────────────────────────── colour helpers ─────────────────────────────
+const _rgb = new Map();
+function rgb(h) { let v = _rgb.get(h); if (!v) { v = [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)]; if (_rgb.size > 60000) _rgb.clear(); _rgb.set(h, v); } return v; }
+const H2 = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
+const b8 = v => v <= 0 ? 0 : v >= 255 ? 255 : (v + 0.5) | 0;
+function hex3(r, g, b) { return '#' + H2[b8(r)] + H2[b8(g)] + H2[b8(b)]; }
+const _mix = new Map();
+function mix(a, b, t) {
+  t = Math.round(Math.max(0, Math.min(1, t)) * 100) / 100;
+  if (t === 0) return a; if (t === 1) return b;
+  const key = a + b + t; let v = _mix.get(key); if (v) return v;
+  const A = rgb(a), B = rgb(b);
+  v = '#' + [0, 1, 2].map(i => Math.round(A[i] + (B[i] - A[i]) * t).toString(16).padStart(2, '0')).join('');
+  if (_mix.size > 30000) _mix.clear(); _mix.set(key, v); return v;
+}
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const ease = p => 1 - Math.pow(1 - p, 3);
+const easeIO = p => p < 0.5 ? 4 * p * p * p : 1 - Math.pow(-2 * p + 2, 3) / 2;
+const sum = a => a.reduce((s, v) => s + v, 0);
+
+// ───────────────────────────── the cell grid ─────────────────────────────
+const GC = new Array(N).fill(' '), GF = new Array(N).fill(C.text), GB = new Array(N).fill(C.bg), GW = new Uint8Array(N);
+// GO marks cells the data has claimed (text, charts, panels, panes). The aquarium never draws there.
+const GO = new Uint8Array(N), HIDE = new Uint8Array(N);
+let MARK = 1;
+const HITS = [];
+function clearAll() { GC.fill(' '); GF.fill(C.text); waterFrame(); GW.fill(0); GO.fill(0); HITS.length = 0; }
+function setc(x, y, ch, fg, bg, bold) {
+  if (x < 0 || y < 0 || x >= COLS || y >= ROWS) return;
+  const i = y * COLS + x; GC[i] = ch; if (fg) GF[i] = fg; if (bg) GB[i] = bg; GW[i] = bold ? 1 : 0; if (MARK) GO[i] = 1;
+}
+function pane(x, y, w, h) { for (let j = Math.max(0, y); j < Math.min(ROWS, y + h); j++) for (let i = Math.max(0, x); i < Math.min(COLS, x + w); i++) GO[j * COLS + i] = 1; }
+function getbg(x, y) { return (x < 0 || y < 0 || x >= COLS || y >= ROWS) ? C.bg : GB[y * COLS + x]; }
+function getch(x, y) { return GC[y * COLS + x]; }
+function put(x, y, s, fg, bg, bold) { s = String(s); for (let k = 0; k < s.length; k++) setc(x + k, y, s[k], fg, bg, bold); return x + s.length; }
+function putR(xr, y, s, fg, bg, bold) { s = String(s); put(xr - s.length + 1, y, s, fg, bg, bold); return xr - s.length + 1; }
+function putC(xc, y, s, fg, bg, bold) { s = String(s); return put(xc - Math.floor(s.length / 2), y, s, fg, bg, bold); }
+function segs(x, y, list, bg) { for (const [s, fg, b] of list) x = put(x, y, s, fg, bg, b); return x; }
+function segLen(list) { return list.reduce((n, s) => n + String(s[0]).length, 0); }
+function fillBg(x, y, w, h, bg) { for (let j = y; j < y + h; j++) for (let i = x; i < x + w; i++) setc(i, j, ' ', null, bg, 0); }
+function trunc(s, n) { s = String(s); return s.length <= n ? s : s.slice(0, Math.max(0, n - 1)) + '…'; }
+function pad(s, n) { s = String(s); return s.length >= n ? s.slice(0, n) : s + ' '.repeat(n - s.length); }
+function hit(x, y, w, h, fn) { HITS.push([x, y, w, h, fn]); }
+
+function box(x, y, w, h, title, meta, opt) {
+  opt = opt || {};
+  const bc = opt.border || C.dim, bg = opt.bg || C.panel;
+  fillBg(x, y, w, h, bg);
+  const hz = opt.double ? '═' : '─', vt = opt.double ? '║' : '│';
+  for (let i = x + 1; i < x + w - 1; i++) { setc(i, y, hz, bc, bg); setc(i, y + h - 1, hz, bc, bg); }
+  for (let j = y + 1; j < y + h - 1; j++) { setc(x, j, vt, bc, bg); setc(x + w - 1, j, vt, bc, bg); }
+  if (opt.double) { setc(x, y, '╔', bc, bg); setc(x + w - 1, y, '╗', bc, bg); setc(x, y + h - 1, '╚', bc, bg); setc(x + w - 1, y + h - 1, '╝', bc, bg); }
+  else { setc(x, y, '╭', bc, bg); setc(x + w - 1, y, '╮', bc, bg); setc(x, y + h - 1, '╰', bc, bg); setc(x + w - 1, y + h - 1, '╯', bc, bg); }
+  let tx = x + 2;
+  if (title) {
+    tx = put(tx, y, ' ', C.bright, bg);
+    if (opt.mark) { tx = put(tx, y, opt.mark, opt.markColor || C.accent, bg, true); tx = put(tx, y, ' ', C.bright, bg); }
+    if (Array.isArray(title)) tx = segs(tx, y, title, bg);
+    else tx = put(tx, y, title, opt.titleColor || C.bright, bg, true);
+    tx = put(tx, y, ' ', C.bright, bg);
+  }
+  if (meta) {
+    if (Array.isArray(meta)) { const L = segLen(meta) + 2; let mx = x + w - 2 - L; mx = put(mx, y, ' ', C.muted, bg); mx = segs(mx, y, meta, bg); put(mx, y, ' ', C.muted, bg); }
+    else putR(x + w - 3, y, ' ' + meta + ' ', C.muted, bg);
+  }
+}
+
+// ── sub-cell rasters ──
+function halfBlit(x0, y0, w, h, fn) {
+  for (let cy = 0; cy < h; cy++) for (let cx = 0; cx < w; cx++) {
+    const t = fn(cx, cy * 2), b = fn(cx, cy * 2 + 1), X = x0 + cx, Y = y0 + cy;
+    if (!t && !b) continue;
+    if (t && b) { if (t === b) setc(X, Y, '█', t); else setc(X, Y, '▀', t, b); }
+    else if (t) setc(X, Y, '▀', t); else setc(X, Y, '▄', b);
+  }
+}
+const QUAD = [' ', '▘', '▝', '▀', '▖', '▌', '▞', '▛', '▗', '▚', '▐', '▜', '▄', '▙', '▟', '█'];
+function quadBlit(x0, y0, w, h, fn) {
+  for (let cy = 0; cy < h; cy++) for (let cx = 0; cx < w; cx++) {
+    const X = x0 + cx, Y = y0 + cy;
+    const p = [fn(2 * cx, 2 * cy), fn(2 * cx + 1, 2 * cy), fn(2 * cx, 2 * cy + 1), fn(2 * cx + 1, 2 * cy + 1)];
+    if (!p[0] && !p[1] && !p[2] && !p[3]) continue;
+    const base = getbg(X, Y), cnt = new Map();
+    for (const c of p) { const k = c || base; cnt.set(k, (cnt.get(k) || 0) + 1); }
+    const arr = [...cnt.entries()].sort((a, b) => b[1] - a[1] || (a[0] === base ? 1 : -1));
+    if (arr.length === 1) { setc(X, Y, '█', arr[0][0]); continue; }
+    let fg, bg;
+    const t0 = arr[0][0], t1 = arr[1][0];
+    if (t0 === base) { bg = base; fg = t1; } else if (t1 === base) { bg = base; fg = t0; } else { fg = t0; bg = t1; }
+    let bits = 0;
+    p.forEach((c, i) => { const k = c || base; if (k === fg || (k !== bg && k !== base)) bits |= (1 << i); });
+    if (bits === 15) setc(X, Y, '█', fg); else setc(X, Y, QUAD[bits], fg, bg);
+  }
+}
+const BR_BITS = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
+function brailleBlit(x0, y0, w, h, fn, pick) {
+  for (let cy = 0; cy < h; cy++) for (let cx = 0; cx < w; cx++) {
+    let bits = 0; const cnt = new Map();
+    for (let r = 0; r < 4; r++) for (let c = 0; c < 2; c++) {
+      const col = fn(cx * 2 + c, cy * 4 + r);
+      if (col) { bits |= BR_BITS[r][c]; cnt.set(col, (cnt.get(col) || 0) + 1); }
+    }
+    if (!bits) continue;
+    let fg;
+    if (pick) fg = pick([...cnt.keys()], cnt);
+    else { let best = 0; for (const [k, v] of cnt) if (v > best) { best = v; fg = k; } }
+    setc(x0 + cx, y0 + cy, String.fromCharCode(0x2800 + bits), fg);
+  }
+}
+const VB = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+const HB = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'];
+function hbar(x, y, w, frac, fg, track) {
+  const tot = clamp(Math.round(frac * w * 8), 0, w * 8);
+  for (let i = 0; i < w; i++) {
+    const v = clamp(tot - i * 8, 0, 8);
+    if (v === 8) setc(x + i, y, '█', fg);
+    else if (v > 0) setc(x + i, y, HB[v], fg, track || null);
+    else setc(x + i, y, ' ', null, track || null);
+  }
+}
+function lbar(x, y, w, frac, fg, track) { // thin list bar: heavy line with half-cell tip, light track
+  const tot = clamp(Math.round(frac * w * 2), 0, w * 2);
+  for (let i = 0; i < w; i++) {
+    const v = clamp(tot - i * 2, 0, 2);
+    if (v === 2) setc(x + i, y, '━', fg); else if (v === 1) setc(x + i, y, '╸', fg); else if (track) setc(x + i, y, '─', track);
+  }
+}
+function stackH(x, y, w, parts, track) { // parts: [{v: fraction, color}]
+  const total = w * 8; const edges = []; let acc = 0;
+  for (const p of parts) { const a = Math.round(acc * total); acc += p.v; const b = Math.round(acc * total); if (b > a) edges.push([a, b, p.color]); }
+  for (let i = 0; i < w; i++) {
+    const c0 = i * 8, c1 = c0 + 8, ps = [];
+    for (const [a, b, col] of edges) { const o = Math.min(b, c1) - Math.max(a, c0); if (o > 0) ps.push([o, col]); }
+    if (!ps.length) { setc(x + i, y, ' ', null, track || null); continue; }
+    if (ps.length === 1) { if (ps[0][0] >= 8) setc(x + i, y, '█', ps[0][1]); else setc(x + i, y, HB[ps[0][0]], ps[0][1], track || null); continue; }
+    const rest = ps.slice(1).sort((a, b) => b[0] - a[0])[0];
+    setc(x + i, y, HB[ps[0][0]], ps[0][1], rest[1]);
+  }
+}
+function stackV(x, yb, hRows, parts) { // parts bottom→top: [{e: eighths, color}]
+  const edges = []; let acc = 0;
+  for (const p of parts) { if (p.e > 0) { edges.push([acc, acc + p.e, p.color]); acc += p.e; } }
+  for (let r = 0; r < hRows; r++) {
+    const c0 = r * 8, c1 = c0 + 8, ps = [];
+    for (const [a, b, col] of edges) { const o = Math.min(b, c1) - Math.max(a, c0); if (o > 0) ps.push([o, col]); }
+    if (!ps.length) break;
+    const f = ps.reduce((s, p) => s + p[0], 0);
+    if (f < 8) { let best = ps[0]; for (const p of ps) if (p[0] > best[0]) best = p; setc(x, yb - r, VB[f], best[1]); }
+    else if (ps.length === 1) setc(x, yb - r, '█', ps[0][1]);
+    else { const rest = ps.slice(1).sort((a, b) => b[0] - a[0])[0]; setc(x, yb - r, VB[ps[0][0]], ps[0][1], rest[1]); }
+  }
+}
+function sparkline(x, y, vals, max, colorFn, cap) {
+  cap = cap || 8;
+  for (let i = 0; i < vals.length; i++) {
+    const f = max > 0 ? vals[i] / max : 0; const e = clamp(Math.round(f * cap), vals[i] > 0 ? 1 : 0, cap);
+    setc(x + i, y, e ? VB[e] : '▁', e ? colorFn(f, i) : C.faint);
+  }
+}
+
+// ───────────────────────────── canvas renderer ─────────────────────────────
+const cv = document.getElementById('term');
+const ctx = cv.getContext('2d', { alpha: false });
+const mctx = document.createElement('canvas').getContext('2d');
+const colX = new Int32Array(COLS + 1), rowY = new Int32Array(ROWS + 1);
+let cellW = 8, cellH = 16, fontPx = 13, baseOff = 12, LT = 1, HT = 2;
+let PC = null, PF = null, PB = null, PW = null;
+const glyphW = new Map();
+function layout() {
+  const dpr = window.devicePixelRatio || 1, W = window.innerWidth, H = window.innerHeight, margin = 8, RATIO = 2.0;
+  const cw = Math.max(2, Math.min((W - 2 * margin) / COLS, (H - 2 * margin) / (ROWS * RATIO)));
+  const devW = Math.floor(cw * COLS * dpr), devH = Math.floor(cw * RATIO * ROWS * dpr);
+  cv.width = devW; cv.height = devH;
+  cv.style.width = (devW / dpr) + 'px'; cv.style.height = (devH / dpr) + 'px';
+  cv.style.left = Math.round((W - devW / dpr) / 2) + 'px'; cv.style.top = Math.round((H - devH / dpr) / 2) + 'px';
+  for (let i = 0; i <= COLS; i++) colX[i] = Math.round(i * devW / COLS);
+  for (let j = 0; j <= ROWS; j++) rowY[j] = Math.round(j * devH / ROWS);
+  cellW = devW / COLS; cellH = devH / ROWS;
+  mctx.font = '100px ' + FONT; const adv = mctx.measureText('M').width / 100;
+  fontPx = Math.max(5, Math.min(cellW / adv * 0.99, cellH * 0.74));
+  mctx.font = fontPx + 'px ' + FONT;
+  const mm = mctx.measureText('Mg');
+  const a = mm.fontBoundingBoxAscent || fontPx * 0.8, d = mm.fontBoundingBoxDescent || fontPx * 0.22;
+  baseOff = (cellH - (a + d)) / 2 + a;
+  LT = Math.max(1, Math.round(cellW / 8)); HT = Math.max(2, Math.round(cellW / 4));
+  glyphW.clear(); PC = null;
+}
+function gw(ch, bold) {
+  const k = bold ? ch + '\u0001' : ch; let v = glyphW.get(k);
+  if (v === undefined) { mctx.font = (bold ? '700 ' : '') + fontPx + 'px ' + FONT; v = mctx.measureText(ch).width; glyphW.set(k, v); }
+  return v;
+}
+function R(x, y, w, h) { if (w > 0 && h > 0) ctx.fillRect(x, y, w, h); }
+function drawBlock(cp, fg, bg, x0, y0, x1, y1) {
+  const w = x1 - x0, h = y1 - y0, xm = x0 + Math.round(w / 2), ym = y0 + Math.round(h / 2);
+  ctx.fillStyle = fg;
+  switch (cp) {
+    case 0x2580: R(x0, y0, w, ym - y0); return;
+    case 0x2588: R(x0, y0, w, h); return;
+    case 0x2590: R(xm, y0, x1 - xm, h); return;
+    case 0x2591: case 0x2592: case 0x2593: ctx.fillStyle = mix(bg, fg, [0.25, 0.5, 0.75][cp - 0x2591]); R(x0, y0, w, h); return;
+    case 0x2594: R(x0, y0, w, Math.max(1, Math.round(h / 8))); return;
+    case 0x2595: { const t = Math.max(1, Math.round(w / 8)); R(x1 - t, y0, t, h); return; }
+  }
+  if (cp >= 0x2581 && cp <= 0x2587) { const k = cp - 0x2580; const yy = y0 + Math.round(h * (8 - k) / 8); R(x0, yy, w, y1 - yy); return; }
+  if (cp >= 0x2589 && cp <= 0x258F) { const k = 8 - (cp - 0x2588); R(x0, y0, Math.round(w * k / 8), h); return; }
+  const q = { 0x2596: 4, 0x2597: 8, 0x2598: 1, 0x2599: 13, 0x259A: 9, 0x259B: 7, 0x259C: 11, 0x259D: 2, 0x259E: 6, 0x259F: 14 }[cp];
+  if (q) {
+    if (q & 1) R(x0, y0, xm - x0, ym - y0); if (q & 2) R(xm, y0, x1 - xm, ym - y0);
+    if (q & 4) R(x0, ym, xm - x0, y1 - ym); if (q & 8) R(xm, ym, x1 - xm, y1 - ym);
+  }
+}
+const BOXT = {};
+(function () {
+  const t = ('0101 0202 1010 2020 - - - - - - - - 0110 0210 0120 0220 0011 0012 0021 0022 1100 1200 2100 2200 1001 1002 2001 2002 ' +
+    '1110 1210 2110 1120 2120 2210 1220 2220 1011 1012 2011 1021 2021 2012 1022 2022 0111 0112 0211 0212 0121 0122 0221 0222 ' +
+    '1101 1102 1201 1202 2101 2102 2201 2202 1111 1112 1211 1212 2111 1121 2121 2112 2211 1122 1221 2212 1222 2122 2221 2222').split(' ');
+  t.forEach((s, i) => { if (s !== '-') BOXT[0x2500 + i] = s.split('').map(Number); });
+  '0303 3030 0310 0130 0330 0013 0031 0033 1300 3100 3300 1003 3001 3003 1310 3130 3330 1013 3031 3033 0313 0131 0333 1303 3101 3303 1313 3131 3333'
+    .split(' ').forEach((s, i) => BOXT[0x2550 + i] = s.split('').map(Number));
+  '0001 1000 0100 0010 0002 2000 0200 0020 0201 1020 0102 2010'.split(' ').forEach((s, i) => BOXT[0x2574 + i] = s.split('').map(Number));
+})();
+const DASH = { 0x2504: [3, 0, 1], 0x2505: [3, 0, 2], 0x2506: [3, 1, 1], 0x2507: [3, 1, 2], 0x2508: [4, 0, 1], 0x2509: [4, 0, 2], 0x250A: [4, 1, 1], 0x250B: [4, 1, 2], 0x254C: [2, 0, 1], 0x254D: [2, 0, 2], 0x254E: [2, 1, 1], 0x254F: [2, 1, 2] };
+function drawBoxCh(cp, fg, x0, y0, x1, y1) {
+  const w = x1 - x0, h = y1 - y0, cx = x0 + Math.floor(w / 2), cy = y0 + Math.floor(h / 2);
+  ctx.fillStyle = fg;
+  const dd = DASH[cp];
+  if (dd) {
+    const [n, vert, wt] = dd, t = wt === 2 ? HT : LT;
+    if (!vert) { const s = w / n; for (let k = 0; k < n; k++) { const a = x0 + Math.round(k * s), b = x0 + Math.round(k * s + s * 0.62); R(a, cy - Math.floor(t / 2), Math.max(1, b - a), t); } }
+    else { const s = h / n; for (let k = 0; k < n; k++) { const a = y0 + Math.round(k * s), b = y0 + Math.round(k * s + s * 0.62); R(cx - Math.floor(t / 2), a, t, Math.max(1, b - a)); } }
+    return true;
+  }
+  if (cp >= 0x256D && cp <= 0x2570) {
+    const t = LT, lx = cx - Math.floor(t / 2) + t / 2, ly = cy - Math.floor(t / 2) + t / 2, rad = Math.min(w, h) * 0.5;
+    ctx.strokeStyle = fg; ctx.lineWidth = t; ctx.lineCap = 'butt'; ctx.beginPath();
+    if (cp === 0x256D) { ctx.moveTo(x1, ly); ctx.arcTo(lx, ly, lx, y1, rad); ctx.lineTo(lx, y1); }
+    else if (cp === 0x256E) { ctx.moveTo(x0, ly); ctx.arcTo(lx, ly, lx, y1, rad); ctx.lineTo(lx, y1); }
+    else if (cp === 0x256F) { ctx.moveTo(x0, ly); ctx.arcTo(lx, ly, lx, y0, rad); ctx.lineTo(lx, y0); }
+    else { ctx.moveTo(x1, ly); ctx.arcTo(lx, ly, lx, y0, rad); ctx.lineTo(lx, y0); }
+    ctx.stroke(); return true;
+  }
+  const a = BOXT[cp]; if (!a) return false;
+  const [u, r, d, l] = a;
+  if (u === 3 || r === 3 || d === 3 || l === 3) {
+    const t = LT, g = Math.max(1, Math.round(cellW / 5));
+    const Hl = (xa, xb, yy) => R(Math.min(xa, xb), yy - Math.floor(t / 2), Math.abs(xb - xa) + t, t);
+    const Vl = (ya, yb, xx) => R(xx - Math.floor(t / 2), Math.min(ya, yb), t, Math.abs(yb - ya) + t);
+    const hz = l || r, vt = u || d;
+    if (hz && !vt) { R(x0, cy - g - Math.floor(t / 2), w, t); R(x0, cy + g - Math.floor(t / 2), w, t); return true; }
+    if (vt && !hz) { R(cx - g - Math.floor(t / 2), y0, t, h); R(cx + g - Math.floor(t / 2), y0, t, h); return true; }
+    const sx = r ? 1 : -1, sy = d ? 1 : -1, xe = r ? x1 : x0 - 1, ye = d ? y1 : y0 - 1;
+    Hl(cx - sx * g, xe, cy - sy * g); Vl(cy - sy * g, ye, cx - sx * g);
+    Hl(cx + sx * g, xe, cy + sy * g); Vl(cy + sy * g, ye, cx + sx * g);
+    return true;
+  }
+  const th = k => k === 2 ? HT : LT;
+  if (u) R(cx - Math.floor(th(u) / 2), y0, th(u), cy - y0);
+  if (d) R(cx - Math.floor(th(d) / 2), cy, th(d), y1 - cy);
+  if (l) R(x0, cy - Math.floor(th(l) / 2), cx - x0, th(l));
+  if (r) R(cx, cy - Math.floor(th(r) / 2), x1 - cx, th(r));
+  const T = Math.max(u ? th(u) : 0, d ? th(d) : 0, l ? th(l) : 0, r ? th(r) : 0);
+  R(cx - Math.floor(T / 2), cy - Math.floor(T / 2), T, T);
+  return true;
+}
+function drawBraille(bits, fg, x0, y0, x1, y1) {
+  const w = x1 - x0, h = y1 - y0; ctx.fillStyle = fg;
+  const s = Math.max(1, Math.round(Math.min(w / 2, h / 4) * 0.66));
+  for (let r = 0; r < 4; r++) for (let c = 0; c < 2; c++) if (bits & BR_BITS[r][c])
+    R(x0 + Math.round(w * (c * 2 + 1) / 4 - s / 2), y0 + Math.round(h * (r * 2 + 1) / 8 - s / 2), s, s);
+}
+function poly(pts) { ctx.beginPath(); ctx.moveTo(pts[0], pts[1]); for (let i = 2; i < pts.length; i += 2) ctx.lineTo(pts[i], pts[i + 1]); ctx.closePath(); ctx.fill(); }
+function drawShape(ch, fg, x0, y0, x1, y1) {
+  const w = x1 - x0, h = y1 - y0, cx = x0 + w / 2, cy = y0 + h / 2, s = Math.min(w, h);
+  ctx.fillStyle = fg;
+  switch (ch) {
+    case '●': ctx.beginPath(); ctx.arc(cx, cy, s * 0.34, 0, 7); ctx.fill(); return true;
+    case '•': ctx.beginPath(); ctx.arc(cx, cy, s * 0.2, 0, 7); ctx.fill(); return true;
+    case '○': ctx.strokeStyle = fg; ctx.lineWidth = Math.max(1, s / 8); ctx.beginPath(); ctx.arc(cx, cy, s * 0.3, 0, 7); ctx.stroke(); return true;
+    case '◆': poly([cx, cy - s * 0.42, cx + s * 0.42, cy, cx, cy + s * 0.42, cx - s * 0.42, cy]); return true;
+    case '◇': ctx.strokeStyle = fg; ctx.lineWidth = Math.max(1, s / 9); ctx.beginPath(); ctx.moveTo(cx, cy - s * 0.38); ctx.lineTo(cx + s * 0.38, cy); ctx.lineTo(cx, cy + s * 0.38); ctx.lineTo(cx - s * 0.38, cy); ctx.closePath(); ctx.stroke(); return true;
+    case '▲': poly([cx, cy - s * 0.38, cx + s * 0.42, cy + s * 0.3, cx - s * 0.42, cy + s * 0.3]); return true;
+    case '▼': poly([cx, cy + s * 0.38, cx + s * 0.42, cy - s * 0.3, cx - s * 0.42, cy - s * 0.3]); return true;
+    case '▶': poly([cx + s * 0.4, cy, cx - s * 0.3, cy - s * 0.42, cx - s * 0.3, cy + s * 0.42]); return true;
+    case '◀': poly([cx - s * 0.4, cy, cx + s * 0.3, cy - s * 0.42, cx + s * 0.3, cy + s * 0.42]); return true;
+    case '▾': poly([cx, cy + s * 0.24, cx + s * 0.3, cy - s * 0.16, cx - s * 0.3, cy - s * 0.16]); return true;
+    case '▸': poly([cx + s * 0.24, cy, cx - s * 0.16, cy - s * 0.3, cx - s * 0.16, cy + s * 0.3]); return true;
+    case '■': R(Math.round(cx - s * 0.34), Math.round(cy - s * 0.34), Math.round(s * 0.68), Math.round(s * 0.68)); return true;
+    case '▪': R(Math.round(cx - s * 0.2), Math.round(cy - s * 0.2), Math.round(s * 0.4), Math.round(s * 0.4)); return true;
+  }
+  return false;
+}
+function present() {
+  const full = !PC;
+  if (full) { PC = new Array(N); PF = new Array(N); PB = new Array(N); PW = new Uint8Array(N); }
+  let curFont = '';
+  ctx.textBaseline = 'alphabetic';
+  for (let i = 0; i < N; i++) {
+    const ch = GC[i], fg = GF[i], bg = GB[i], bw = GW[i];
+    if (!full && PC[i] === ch && PB[i] === bg && PW[i] === bw && (PF[i] === fg || ch === ' ')) continue;
+    PC[i] = ch; PF[i] = fg; PB[i] = bg; PW[i] = bw;
+    const x = i % COLS, y = (i / COLS) | 0, x0 = colX[x], x1 = colX[x + 1], y0 = rowY[y], y1 = rowY[y + 1];
+    ctx.fillStyle = bg; ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+    if (ch === ' ') continue;
+    const cp = ch.charCodeAt(0);
+    if (cp >= 0x2580 && cp <= 0x259F) { drawBlock(cp, fg, bg, x0, y0, x1, y1); continue; }
+    if (cp >= 0x2500 && cp <= 0x257F && drawBoxCh(cp, fg, x0, y0, x1, y1)) continue;
+    if (cp >= 0x2800 && cp <= 0x28FF) { drawBraille(cp - 0x2800, fg, x0, y0, x1, y1); continue; }
+    if (drawShape(ch, fg, x0, y0, x1, y1)) continue;
+    if (ch === '_') { ctx.fillStyle = fg; R(x0, y0 + Math.round((y1 - y0) * 0.86), x1 - x0, LT); continue; }
+    const font = (bw ? '700 ' : '') + fontPx + 'px ' + FONT;
+    const gwid = gw(ch, bw), cwid = x1 - x0;
+    ctx.save(); ctx.beginPath(); ctx.rect(x0, y0, cwid, y1 - y0); ctx.clip();
+    ctx.font = font; curFont = font; ctx.fillStyle = fg;
+    if (gwid > cwid * 1.04) { ctx.translate(x0, 0); ctx.scale(cwid / gwid, 1); ctx.fillText(ch, 0, y0 + baseOff); }
+    else ctx.fillText(ch, x0 + (cwid - gwid) / 2, y0 + baseOff);
+    ctx.restore();
+  }
+  void curFont;
+}
+
+// ───────────────────────────── derived demo data ─────────────────────────────
+const HID = D.harnesses.map(h => h.id), HBY = {}; D.harnesses.forEach(h => HBY[h.id] = h);
+const MBY = {}; D.models.forEach(m => MBY[m.id] = m);
+const isH = k => !!HBY[k];
+const ND = D.daily.length, NH = D.hourly.length;
+const rr = D.rng(20261204);
+const DAY_IDX = new Map(D.daily.map((d, i) => [d.date, i]));
+const HOUR_DAY = D.hourly.map(h => DAY_IDX.get(h.ts.slice(0, 10)));
+const FILTER_ORDER = ['all', 'claude', 'opencode', 'codex', 'muse', 'gemini'];
+const HNAME = { claude: 'Claude', opencode: 'OpenCode', codex: 'Codex', muse: 'Muse', gemini: 'Gemini' };
+const TABS = ['Dashboard', 'Sessions', 'Accounts', 'Devices', 'Models', 'Projects'];
+const RANGES = ['24h', '7d', '30d', '90d', 'all'];
+const RANGE_DAYS = { '24h': 1, '7d': 7, '30d': 30, '90d': 90, 'all': ND };
+const RANGE_TITLE = { '24h': 'LAST 24 HOURS', '7d': 'LAST 7 DAYS', '30d': 'LAST 30 DAYS', '90d': 'LAST 90 DAYS', 'all': 'ALL TIME' };
+const DEV = D.devices, DEVID = DEV.map(d => d.id), DEVTOT = sum(DEV.map(d => d.allTime));
+const SESS_TOK = D.summary.allTimeTokens / D.summary.sessionsAllTime;
+const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const MONL = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+const WD = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+function dOf(s) { const [y, m, d] = s.slice(0, 10).split('-').map(Number); return new Date(y, m - 1, d); }
+function fmtDay(s) { const d = dOf(s); return WD[d.getDay()] + ' ' + MON[d.getMonth()] + ' ' + String(d.getDate()).padStart(2, '0'); }
+function fmtShort(s) { const d = dOf(s); return MON[d.getMonth()] + ' ' + String(d.getDate()).padStart(2, '0'); }
+function fmtSince(s) { const d = dOf(s); return d.getDate() + ' ' + MON[d.getMonth()] + ' ' + d.getFullYear(); }
+const fmtT = D.fmtTokens;
+function fmtC(n) { if (n >= 10000) return '$' + (n / 1000).toFixed(1) + 'K'; if (n >= 1000) return '$' + Math.round(n).toLocaleString('en-US'); if (n >= 100) return '$' + Math.round(n); return '$' + n.toFixed(2); }
+function fmtInt(n) { return Math.round(n).toLocaleString('en-US'); }
+function fmtDur(min) { min = Math.round(min); if (min < 60) return min + 'm'; const h = Math.floor(min / 60), m = min % 60; return h + 'h' + (m ? ' ' + String(m).padStart(2, '0') + 'm' : ''); }
+function fmtAgo(min) { if (min < 1) return 'now'; if (min < 60) return Math.round(min) + 'm ago'; if (min < 1440) return Math.round(min / 60) + 'h ago'; return Math.round(min / 1440) + 'd ago'; }
+function shortModel(id) { return id.replace(/^claude-/, ''); }
+function hashStr(s) { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return h >>> 0; }
+
+// model split of each harness per day (iterative fit so totals match the model all-time numbers)
+const MD = {};
+HID.forEach(hid => {
+  const ms = D.models.filter(m => m.harness === hid), hd = D.daily.map(d => d.byHarness[hid]);
+  if (ms.length === 1) { MD[ms[0].id] = Float64Array.from(hd); return; }
+  const k = ms.map(() => (rr() * 2 - 1) * 1.4);
+  const sh = ms.map((m, i) => Float64Array.from(hd, (v, di) => m.allTime * Math.exp(k[i] * (di / ND - 0.5)) * (0.7 + rr() * 0.6)));
+  for (let it = 0; it < 8; it++) {
+    for (let di = 0; di < ND; di++) { let s = 0; for (let i = 0; i < ms.length; i++) s += sh[i][di]; if (s > 0) for (let i = 0; i < ms.length; i++) sh[i][di] /= s; }
+    if (it === 7) break;
+    ms.forEach((m, i) => { let tot = 0; for (let di = 0; di < ND; di++) tot += hd[di] * sh[i][di]; const f = tot > 0 ? m.allTime / tot : 1; for (let di = 0; di < ND; di++) sh[i][di] *= f; });
+  }
+  ms.forEach((m, i) => MD[m.id] = Float64Array.from(hd, (v, di) => v * sh[i][di]));
+});
+const DEVW = D.daily.map(() => { const w = DEV.map(d => d.allTime / DEVTOT * (0.7 + rr() * 0.6)); const s = sum(w); return w.map(v => v / s); });
+// projects
+const PJ = D.projects;
+const pjDrift = PJ.map(() => (rr() * 2 - 1) * 0.9);
+const PJW = D.daily.map((d, di) => { const w = PJ.map((p, pi) => p.allTime * Math.exp(pjDrift[pi] * (di / ND - 0.5)) * (0.5 + rr())); const s = sum(w); return w.map(v => v / s); });
+const PJH = PJ.map(() => { const o = {}; HID.forEach(h => o[h] = 0.35 + rr() * 1.3); return o; });
+const NORMH = {}; HID.forEach(h => { NORMH[h] = PJW.map(w => w.reduce((s, v, pi) => s + v * PJH[pi][h], 0)); });
+// accounts: split each harness by account
+const ACC = D.accounts;
+const ACCW = {}; HID.forEach(h => { const as = ACC.filter(a => a.harness === h); const t = sum(as.map(a => a.allTime)); as.forEach(a => ACCW[a.id] = a.allTime / t); });
+const ACCN = ACC.map(() => D.daily.map(() => 0.75 + rr() * 0.5));
+// token mix (cache read / cache write / input / output) by harness
+const MIXB = { claude: [0.905, 0.04, 0.012, 0.043], opencode: [0.78, 0.05, 0.09, 0.08], muse: [0.84, 0.05, 0.05, 0.06], codex: [0.70, 0.04, 0.16, 0.10], gemini: [0.55, 0.03, 0.30, 0.12] };
+const MIXN = ['cache read', 'cache write', 'input', 'output'];
+const MIXC = ['#3D4B6B', '#6B7DA6', '#A9B8D6', C.accent2];
+
+// live accumulation (simulated)
+const LIVE = { tok: {}, dev: {}, ver: 0, costToday: 0, rateHist: Array.from({ length: 24 }, () => 2.1e5 * (0.55 + rr() * 0.9)), rateAcc: 0 };
+const LIVE_BASE = { claude: 9.81e6, opencode: 1.93e6, muse: 0.47e6, codex: 0.15e6, gemini: 0.034e6 };
+const S = { tab: 0, harness: 'all', range: '30d', view: 'daily', device: 'all', help: false, drill: false, cursor: null, sel: 0, detail: false, focusSlice: null, focusUntil: 0 };
+
+function keysNow() { return S.harness === 'all' ? HID : D.models.filter(m => m.harness === S.harness).map(m => m.id); }
+function shade(hex, i) { return [hex, mix(hex, '#FFFFFF', 0.45), mix(hex, C.bg, 0.4), mix(hex, '#FFFFFF', 0.75)][i % 4]; }
+function keyColor(k) { if (isH(k)) return HBY[k].color; const m = MBY[k]; const ms = D.models.filter(x => x.harness === m.harness); return shade(HBY[m.harness].color, ms.indexOf(m)); }
+function keyName(k) { return isH(k) ? k : shortModel(k); }
+function hOf(k) { return isH(k) ? k : MBY[k].harness; }
+function devIdx() { return DEVID.indexOf(S.device); }
+function devF(di) { return S.device === 'all' ? 1 : DEVW[di][devIdx()]; }
+function devFH(hi) { if (S.device === 'all') return 1; if (S.device === 'win-laptop' && hi >= NH - 2) return 0; return DEVW[HOUR_DAY[hi]][devIdx()]; }
+function devAll() { return S.device === 'all' ? 1 : DEV[devIdx()].allTime / DEVTOT; }
+function liveK(k) { if (S.device === 'all') return LIVE.tok[k] || 0; const o = LIVE.dev[S.device]; return o ? (o[k] || 0) : 0; }
+function dayV(k, di) { let v = isH(k) ? D.daily[di].byHarness[k] : MD[k][di]; v *= devF(di); if (di === ND - 1) v += liveK(k); return v; }
+function hourV(k, hi) {
+  const h = D.hourly[hi]; let v;
+  if (isH(k)) v = h.byHarness[k];
+  else { const di = HOUR_DAY[hi], hid = MBY[k].harness, dv = D.daily[di].byHarness[hid]; v = dv > 0 ? h.byHarness[hid] * MD[k][di] / dv : 0; }
+  v *= devFH(hi); if (hi === NH - 1) v += liveK(k); return v;
+}
+function rangeSumKey(k, off) {
+  off = off || 0; let s = 0;
+  if (S.range === '24h') { const a = NH - 24 * (off + 1), b = NH - 24 * off; for (let hi = Math.max(0, a); hi < b; hi++) s += hourV(k, hi); return s; }
+  const n = Math.min(ND, RANGE_DAYS[S.range]), a = ND - n * (off + 1), b = ND - n * off;
+  if (a < 0 && off) return null;
+  for (let di = Math.max(0, a); di < b; di++) s += dayV(k, di);
+  return s;
+}
+function forRangeUnits(cb) { // cb(value-fn(k), di)
+  if (S.range === '24h') { for (let hi = NH - 24; hi < NH; hi++) cb(k => hourV(k, hi), HOUR_DAY[hi]); }
+  else { const n = Math.min(ND, RANGE_DAYS[S.range]); for (let di = ND - n; di < ND; di++) cb(k => dayV(k, di), di); }
+}
+function allTimeK(k) {
+  const base = isH(k) ? HBY[k].allTime : MBY[k].allTime;
+  const lb = isH(k) ? LIVE_BASE[k] : LIVE_BASE[MBY[k].harness] * MBY[k].allTime / HBY[MBY[k].harness].allTime;
+  return (base + lb) * devAll() + liveK(k);
+}
+const HPERM = {}; HID.forEach(h => { const ms = D.models.filter(m => m.harness === h); HPERM[h] = sum(ms.map(m => m.cost)) / sum(ms.map(m => m.allTime)) * 1e6; });
+function perM(k) { return isH(k) ? HPERM[k] : MBY[k].perM; }
+let COSTK = 1;
+(function () { let c = 0; for (const m of D.models) for (let di = ND - 31; di < ND - 1; di++) c += MD[m.id][di] / 1e6 * m.perM; COSTK = (D.summary.costToday / 1.8 * 30) / c; })();
+function costOf(k, t) { return t / 1e6 * perM(k) * COSTK; }
+// cost-today profile (15 min buckets 00:00..now) derived from today's hourly tokens
+const TODAY_H0 = NH - 15;
+const QW = []; for (let i = 0; i < 60; i++) QW.push(0.6 + rr() * 0.8);
+function todayCostShare(k) { let s = 0; for (let hi = TODAY_H0; hi < NH; hi++) s += hourV(k, hi) * perM(k); return s; }
+let ALL_TODAY_W = 0; HID.forEach(h => { for (let hi = TODAY_H0; hi < NH; hi++) ALL_TODAY_W += D.hourly[hi].byHarness[h] * HPERM[h]; });
+
+let VCACHE = null, VKEY = '';
+function view() {
+  const key = [S.harness, S.range, S.device, LIVE.ver].join('|');
+  if (VCACHE && key === VKEY) return VCACHE;
+  const keys = keysNow(), V = { keys, tot: {}, prev: {} };
+  keys.forEach(k => { V.tot[k] = rangeSumKey(k); V.prev[k] = rangeSumKey(k, 1); });
+  V.total = sum(keys.map(k => V.tot[k]));
+  V.prevTotal = S.range === 'all' ? null : sum(keys.map(k => V.prev[k] || 0));
+  V.cost = sum(keys.map(k => costOf(k, V.tot[k])));
+  V.prevCost = V.prevTotal == null ? null : sum(keys.map(k => costOf(k, V.prev[k] || 0)));
+  V.sessions = Math.round(V.total / SESS_TOK); V.prevSessions = V.prevTotal == null ? null : Math.round(V.prevTotal / SESS_TOK);
+  V.perDay = V.total / (S.range === '24h' ? 1 : Math.min(ND, RANGE_DAYS[S.range]));
+  V.allTime = sum(keys.map(allTimeK));
+  V.allCost = sum(keys.map(k => costOf(k, allTimeK(k))));
+  V.sessAll = Math.round(D.summary.sessionsAllTime * V.allTime / (D.summary.allTimeTokens + 12.39e6));
+  V.since = S.harness === 'all' ? D.summary.since : HBY[S.harness].since;
+  V.allSplit = keys.map(k => ({ k, name: isH(k) ? HNAME[k] : shortModel(k), color: keyColor(k), v: allTimeK(k) })).filter(s => s.v > 0).sort((a, b) => b.v - a.v);
+  V.split = keys.map(k => ({ k, name: keyName(k), color: keyColor(k), v: V.tot[k], cost: costOf(k, V.tot[k]) })).filter(s => s.v > 0).sort((a, b) => b.v - a.v);
+  // models
+  const mids = S.harness === 'all' ? D.models.map(m => m.id) : keys;
+  V.models = mids.map(id => { const v = rangeSumKey(id); return { id, v, cost: costOf(id, v), color: S.harness === 'all' ? HBY[MBY[id].harness].color : keyColor(id) }; }).sort((a, b) => b.v - a.v);
+  // projects
+  const pj = PJ.map((p, pi) => ({ id: p.id, pi, v: 0, byH: {}, trend: [] }));
+  forRangeUnits((vf, di) => { for (const k of keys) { const v = vf(k), h = hOf(k); if (!v) continue; for (const p of pj) { const t = v * PJW[di][p.pi] * PJH[p.pi][h] / NORMH[h][di]; p.v += t; p.byH[k] = (p.byH[k] || 0) + t; } } });
+  for (const p of pj) for (let di = ND - 14; di < ND; di++) { let s = 0; for (const k of keys) { const h = hOf(k); s += dayV(k, di) * PJW[di][p.pi] * PJH[p.pi][h] / NORMH[h][di]; } p.trend.push(s); }
+  V.projects = pj.sort((a, b) => b.v - a.v);
+  // token mix
+  const mx = [0, 0, 0, 0]; keys.forEach(k => { const b = MIXB[hOf(k)]; b.forEach((f, i) => mx[i] += f * V.tot[k]); });
+  const mt = sum(mx) || 1; V.mix = mx.map(v => v / mt);
+  // cost today
+  const share = sum(keys.map(k => todayCostShare(k))) / ALL_TODAY_W;
+  V.costToday = D.summary.costToday * share + liveCostK(keys);
+  V.costByKey = keys.map(k => ({ k, color: keyColor(k), name: keyName(k), v: D.summary.costToday * todayCostShare(k) / ALL_TODAY_W + liveCostK([k]) })).sort((a, b) => b.v - a.v);
+  const qb = []; for (let hi = TODAY_H0; hi < NH; hi++) { const t = sum(keys.map(k => hourV(k, hi) * perM(k))); for (let q = 0; q < 4; q++) qb.push(t * QW[qb.length]); }
+  const lastQ = Math.floor(D.NOW.getMinutes() / 15); const qn = (NH - 1 - TODAY_H0) * 4 + lastQ + 1; qb.length = qn;
+  const qs = sum(qb) || 1; V.costQ = qb.map(v => v / qs * D.summary.costToday * share); V.costQ[V.costQ.length - 1] += liveCostK(keys);
+  V.avgDayCost = V.cost / (S.range === '24h' ? 1 : Math.min(ND, RANGE_DAYS[S.range]));
+  { let c30 = 0; for (const k of keys) for (let di = ND - 31; di < ND - 1; di++) c30 += costOf(k, dayV(k, di)); V.avg30Cost = c30 / 30; }
+  VCACHE = V; VKEY = key; return V;
+}
+function liveCostK(keys) { let s = 0; for (const k of keys) s += (LIVE.cost && LIVE.cost[k] || 0) * (S.device === 'all' ? 1 : 0.6); return s; }
+
+// ───────────────────────────── live simulation ─────────────────────────────
+const SPIN = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+const T0 = performance.now();
+let NOWT = T0;
+const LIVES = D.sessions.filter(s => s.status === 'live').map((s, i) => ({
+  s, tokens: s.tokens, cost: s.cost, lastAt: T0 - s.lastActivitySecAgo * 1000, act: null, actAt: 0,
+  hist: Array.from({ length: 22 }, (_, j) => (0.2 + Math.abs(Math.sin(j * 0.7 + i)) * 0.8) * 1.1e5 * (i === 2 ? 0.3 : 1)), acc: 0, ctxTok: 60e3 + i * 45e3,
+  log: [],
+}));
+const firstActs = [['Edit', 'src/queue/retry.ts'], ['Bash', 'pytest tests/ws -x'], ['Read', 'auth/passkeys.py']];
+LIVES.forEach((L, i) => { L.act = { tool: firstActs[i][0], arg: firstActs[i][1], tok: 0 }; L.actAt = T0 - 5000; L.log = [{ tool: 'Read', arg: 'README.md', t: -60 }, { tool: firstActs[i][0], arg: firstActs[i][1], t: -s2(L) }]; });
+function s2(L) { return L.s.lastActivitySecAgo; }
+LIVE.cost = {};
+let nextEvtAt = T0 + 600, nextSecAt = T0 + 1000;
+const evRng = D.rng(99);
+const SYNC = { next: T0 + 5500, syncingUntil: 0, last: { macbook: T0, 'win-desk': T0 - 60000, 'win-laptop': T0 - 128 * 60000 } };
+// A new session starts a few seconds in, so the demo shows a fish entering the tank.
+const NEWS = {
+  at: T0 + 4200, done: false,
+  s: { id: 's9001', harness: 'opencode', model: 'kimi-k3', account: 'opencode zen', device: 'win-desk', project: 'web-app', title: 'Add pagination to /orders',
+    startedMinAgo: 0, durationMin: 0, tokens: 380e3, cost: 0.05, toolCalls: 1, status: 'live', lastActivitySecAgo: 0 },
+};
+const newActs = [['Read', 'api/orders/list.ts'], ['Grep', 'cursor pagination'], ['Edit', 'api/orders/list.ts'], ['Bash', 'npm test orders']];
+function startNewSession(t) {
+  NEWS.done = true;
+  const s = NEWS.s; D.sessions.unshift(s);
+  const L = { s, tokens: s.tokens, cost: s.cost, lastAt: t, act: { tool: 'Read', arg: 'api/orders/list.ts', tok: 0 }, actAt: t,
+    hist: Array.from({ length: 22 }, () => 0), acc: 0, ctxTok: 30e3, log: [{ tool: 'Read', arg: 'api/orders/list.ts', t: 0, at: t }], bornAt: t };
+  LIVES.unshift(L); LIVE.ver++; VCACHE = null;
+  fishEnter(L);
+}
+function step(t) {
+  NOWT = t;
+  if (REDUCED) return;
+  if (!NEWS.done && t >= NEWS.at) startNewSession(t);
+  while (t >= nextEvtAt) {
+    const ev = D.nextEvent();
+    if (NEWS.done && evRng() < 0.3) { const a = newActs[Math.floor(evRng() * newActs.length)]; ev.session = NEWS.s.id; ev.kind = evRng() < 0.7 ? 'tool' : 'tokens'; ev.text = a[0] + ' ' + a[1]; ev.tokens = Math.round(2000 + evRng() * 30000); }
+    const L = LIVES.find(x => x.s.id === ev.session);
+    if (L) {
+      const add = Math.round((ev.tokens + L.ctxTok) * 0.25); L.ctxTok = Math.min(240e3, L.ctxTok + ev.tokens * 0.25);
+      const m = L.s.model, h = L.s.harness, dv = L.s.device;
+      const c = add / 1e6 * MBY[m].perM * COSTK * 0.35;
+      LIVE.tok[h] = (LIVE.tok[h] || 0) + add; LIVE.tok[m] = (LIVE.tok[m] || 0) + add;
+      LIVE.cost[h] = (LIVE.cost[h] || 0) + c; LIVE.cost[m] = (LIVE.cost[m] || 0) + c;
+      LIVE.dev[dv] = LIVE.dev[dv] || {}; LIVE.dev[dv][h] = (LIVE.dev[dv][h] || 0) + add; LIVE.dev[dv][m] = (LIVE.dev[dv][m] || 0) + add;
+      L.tokens += add; L.cost += c; L.acc += add; LIVE.rateAcc += add; L.lastAt = t;
+      if (ev.kind === 'tool') { const parts = ev.text.split(' '); L.act = { tool: parts[0], arg: parts.slice(1).join(' '), tok: add }; }
+      else L.act = { tool: '←', arg: 'response +' + fmtT(ev.tokens) + ' tokens', tok: add };
+      L.actAt = t; L.log.push({ tool: L.act.tool, arg: L.act.arg, t: 0, at: t }); if (L.log.length > 8) L.log.shift();
+      LIVE.ver++;
+      fishBubble(L, add);
+    }
+    nextEvtAt += 350 + evRng() * 900;
+  }
+  while (t >= nextSecAt) {
+    LIVES.forEach(L => { L.hist.push(L.acc); L.hist.shift(); L.acc = 0; });
+    LIVE.rateHist.push(LIVE.rateAcc); LIVE.rateHist.shift(); LIVE.rateAcc = 0;
+    nextSecAt += 1000;
+  }
+  if (t >= SYNC.next) { SYNC.syncingUntil = t + 4000; SYNC.next = t + 120000; }
+  if (SYNC.syncingUntil && t >= SYNC.syncingUntil) { SYNC.syncingUntil = 0; SYNC.last.macbook = t; SYNC.last['win-desk'] = t - 4000; }
+}
+function liveRatePerMin() { if (!liveFiltered().length) return 0; return sum(LIVE.rateHist.slice(-10)) / 10 * 60 * liveFiltered().length / LIVES.length; }
+function demoNow() { return new Date(D.NOW.getTime() + (NOWT - T0)); }
+function blink(ms) { return REDUCED ? true : Math.floor((NOWT - T0) / (ms || 500)) % 2 === 0; }
+const frameNo = () => Math.floor((NOWT - T0) / (1000 / FPS));
+
+// animation clocks
+const AN = {};
+function kick(n) { AN[n] = NOWT; }
+// value tween: things that appear count up from zero (staggered); value changes glide from what was on screen
+let FRAMEN = 0; const TW = {};
+function tw(key, target, dur, delay) {
+  let s = TW[key];
+  if (!s || s.seen < FRAMEN - 1) s = TW[key] = { from: 0, to: target, t0: NOWT + (delay || 0), cur: 0, dur };
+  else if (Math.abs(target - s.to) > 0.6 && (NOWT - s.t0) >= s.dur) { s.from = s.cur; s.to = target; s.t0 = NOWT; s.dur = dur * 0.8; }
+  else if ((NOWT - s.t0) >= s.dur) { s.from = s.to = target; }
+  else s.to = target;
+  s.seen = FRAMEN;
+  if (REDUCED) return (s.cur = target);
+  return (s.cur = s.from + (s.to - s.from) * ease(clamp((NOWT - s.t0) / s.dur, 0, 1)));
+}
+function prog(n, dur, delay) { if (REDUCED) return 1; const s = AN[n]; if (s == null) return 1; return clamp((NOWT - s - (delay || 0)) / dur, 0, 1); }
+// entrance progress since page load (eased), and a slow breathing pulse for live indicators
+function enter(delay, dur) { if (REDUCED) return 1; return ease(clamp((NOWT - T0 - delay) / dur, 0, 1)); }
+function breathe(period, phase) { if (REDUCED) return 1; const t = (NOWT - T0) / period + (phase || 0); return 0.5 - 0.5 * Math.cos(t * Math.PI * 2); }
+// fade the foreground of a rectangle in from its background (p = 0 invisible, 1 normal)
+function zoneFade(x, y, w, h, p) {
+  if (p >= 1) return;
+  for (let j = Math.max(0, y); j < Math.min(ROWS, y + h); j++) for (let i = Math.max(0, x); i < Math.min(COLS, x + w); i++) {
+    const k = j * COLS + i, ch = GC[k]; if (ch === ' ') continue;
+    const cp = ch.charCodeAt(0); if (cp >= 0x2580 && cp <= 0x259F) continue;   // pixel cells keep their colours
+    GF[k] = mix(GB[k], GF[k], p);
+  }
+}
+
+// ───────────────────────────── fonts for big numbers ─────────────────────────────
+const BIG = {
+  '0': [' ###### ', '########', '###  ###', '##    ##', '##    ##', '##    ##', '##    ##', '##    ##', '##    ##', '###  ###', '########', ' ###### '],
+  '1': ['   ##   ', '  ###   ', ' ####   ', '## ##   ', '   ##   ', '   ##   ', '   ##   ', '   ##   ', '   ##   ', '   ##   ', ' ###### ', ' ###### '],
+  '2': [' ###### ', '########', '##    ##', '      ##', '      ##', ' ###### ', '####### ', '##      ', '##      ', '##      ', '########', '########'],
+  '3': [' ###### ', '########', '##    ##', '      ##', '      ##', '  ##### ', '  ##### ', '      ##', '      ##', '##    ##', '########', ' ###### '],
+  '4': ['##    ##', '##    ##', '##    ##', '##    ##', '##    ##', '########', ' #######', '      ##', '      ##', '      ##', '      ##', '      ##'],
+  '5': ['########', '########', '##      ', '##      ', '##      ', '####### ', '########', '      ##', '      ##', '##    ##', '########', ' ###### '],
+  '6': [' ###### ', '########', '##    ##', '##      ', '##      ', '####### ', '########', '##    ##', '##    ##', '##    ##', '########', ' ###### '],
+  '7': ['########', '########', '      ##', '      ##', '     ## ', '    ##  ', '   ##   ', '   ##   ', '   ##   ', '   ##   ', '   ##   ', '   ##   '],
+  '8': [' ###### ', '########', '##    ##', '##    ##', '##    ##', ' ###### ', ' ###### ', '##    ##', '##    ##', '##    ##', '########', ' ###### '],
+  '9': [' ###### ', '########', '##    ##', '##    ##', '##    ##', '########', ' #######', '      ##', '      ##', '##    ##', '########', ' ###### '],
+  'B': ['####### ', '########', '##    ##', '##    ##', '##    ##', '####### ', '####### ', '##    ##', '##    ##', '##    ##', '########', '####### '],
+  'M': ['##    ##', '###  ###', '########', '## ## ##', '##    ##', '##    ##', '##    ##', '##    ##', '##    ##', '##    ##', '##    ##', '##    ##'],
+  'K': ['##    ##', '##   ## ', '##  ##  ', '## ##   ', '####    ', '###     ', '####    ', '## ##   ', '##  ##  ', '##   ## ', '##    ##', '##    ##'],
+  '.': ['  ', '  ', '  ', '  ', '  ', '  ', '  ', '  ', '  ', '  ', '##', '##'],
+};
+// HUGE: the 8x12 font above scaled to 12x18 px. Each source column/row gets 1 or 2 output pixels,
+// chosen so every stroke ends up exactly 3 px thick (half-block pixels are square, so 12 cols x 9 rows).
+const HCW = [1, 2, 1, 2, 1, 2, 2, 1], HRW = [1, 2, 1, 1, 2, 1, 2, 2, 1, 2, 2, 1];
+const HUGE = {};
+for (const g in BIG) {
+  const src = BIG[g], sw = src[0].length, cw = sw === 8 ? HCW : [1, 2], out = [];
+  src.forEach((row, r) => { let line = ''; for (let c = 0; c < sw; c++) line += row[c].repeat(cw[c]); for (let k = 0; k < HRW[r]; k++) out.push(line); });
+  HUGE[g] = out;
+}
+const HH = 18, HSTEP = 21;
+// (A's muddy 3x5 MINI font is gone: every remaining medium number uses MID)
+// MID: a classic 5x7 dot-matrix font, 5 cols x 4 rows. Used for the one or two numbers a panel keeps.
+const MID = {
+  '0': [' ### ', '#   #', '#   #', '#   #', '#   #', '#   #', ' ### '], '1': ['  #  ', ' ##  ', '  #  ', '  #  ', '  #  ', '  #  ', ' ### '],
+  '2': [' ### ', '#   #', '    #', '   # ', '  #  ', ' #   ', '#####'], '3': ['#####', '   # ', '  #  ', '   # ', '    #', '#   #', ' ### '],
+  '4': ['   # ', '  ## ', ' # # ', '#  # ', '#####', '   # ', '   # '], '5': ['#####', '#    ', '#### ', '    #', '    #', '#   #', ' ### '],
+  '6': ['  ## ', ' #   ', '#    ', '#### ', '#   #', '#   #', ' ### '], '7': ['#####', '    #', '   # ', '  #  ', ' #   ', ' #   ', ' #   '],
+  '8': [' ### ', '#   #', '#   #', ' ### ', '#   #', '#   #', ' ### '], '9': [' ### ', '#   #', '#   #', ' ####', '    #', '   # ', ' ##  '],
+  '%': ['##   ', '##  #', '   # ', '  #  ', ' #   ', '#  ##', '   ##'], '.': ['  ', '  ', '  ', '  ', '  ', '##', '##'],
+  '$': ['  #  ', ' ####', '# #  ', ' ### ', '  # #', '#### ', '  #  '], 'K': ['#   #', '#  # ', '# #  ', '##   ', '# #  ', '#  # ', '#   #'],
+  'M': ['#   #', '## ##', '# # #', '# # #', '#   #', '#   #', '#   #'], 'B': ['#### ', '#   #', '#   #', '#### ', '#   #', '#   #', '#### '], ' ': ['  ', '  ', '  ', '  ', '  ', '  ', '  '],
+};
+function midWidth(s) { let w = 0; for (const ch of s) w += (MID[ch] || MID[' '])[0].length + 1; return w - 1; }
+function drawMid(x, y, s, col, col2) {
+  let cx = x;
+  for (const ch of s) {
+    const g = MID[ch] || MID[' '], gwd = g[0].length;
+    halfBlit(cx, y, gwd, 4, (i, py) => (py < 7 && g[py][i] === '#') ? (col2 ? mix(col, col2, py / 6) : col) : null);
+    cx += gwd + 1;
+  }
+  return cx - 1;
+}
+
+// odometer (rolls from zero on load, then the last digit rolls about once a minute from live tokens)
+const odo = { v: 0, from: 0, to: null, t0: 0, dur: 1, fmt: null };
+function odoFormat(t) {
+  if (t >= 10e9) return { div: 1e9, unit: 'B', dec: 2, n: 4 };
+  if (t >= 1e9) return { div: 1e9, unit: 'B', dec: 2, n: 3 };
+  if (t >= 100e6) return { div: 1e6, unit: 'M', dec: 0, n: 3 };
+  if (t >= 10e6) return { div: 1e6, unit: 'M', dec: 1, n: 3 };
+  return { div: 1e6, unit: 'M', dec: 2, n: 3 };
+}
+function odoUpdate(target) {
+  const nf = odoFormat(target), place = nf.div / Math.pow(10, nf.dec);
+  target = Math.floor(target / place) * place;
+  if (odo.to === null) { odo.from = 0; odo.to = target; odo.t0 = NOWT; odo.dur = 1900; odo.fmt = nf; }
+  else if (target !== odo.to) {
+    const big = Math.abs(target - odo.to) > target * 0.002;
+    odo.from = odo.v; odo.to = target; odo.t0 = NOWT; odo.dur = big ? 1100 : 700;
+    if (big) odo.fmt = nf;
+  }
+  const p = REDUCED ? 1 : clamp((NOWT - odo.t0) / odo.dur, 0, 1);
+  odo.v = odo.from + (odo.to - odo.from) * (odo.dur > 1500 ? 1 - Math.pow(1 - p, 4) : ease(p));
+  if (p >= 1) odo.v = odo.to;
+}
+function hugePx(d, off, i, py) {
+  const s = py + Math.round(off * HSTEP);
+  if (s < HH) return HUGE[d][s][i] === '#';
+  if (s < HSTEP) return false;
+  return HUGE[String((+d + 1) % 10)][s - HSTEP][i] === '#';
+}
+// A light glint: a soft diagonal band that sweeps left to right across the shaded pixels.
+// It runs once after the count-up and then every 8 s. Pixel coordinates are absolute (cols, half-rows).
+const GLINT = { first: 2150, every: 8000, dur: 1150, from: -14, to: 132 };
+function glintPos() {
+  if (REDUCED) return null;
+  const e = NOWT - T0 - GLINT.first; if (e < 0) return null;
+  const p = (e % GLINT.every) / GLINT.dur; if (p > 1) return null;
+  return GLINT.from + (GLINT.to - GLINT.from) * easeIO(p);
+}
+function glintAt(gp, X, HY) {
+  if (gp == null) return 0;
+  const k = X + (40 - HY) * 0.55 - gp;
+  return Math.exp(-k * k / 7) * 0.62 + Math.exp(-(k + 5) * (k + 5) / 1.2) * 0.22;
+}
+function drawHugeGlyph(x, y, gl, off, cTop, cBot, shadow, gp, flash) {
+  const isDigit = gl >= '0' && gl <= '9', wd = HUGE[gl][0].length;
+  const on = (i, py) => i >= 0 && py >= 0 && i < wd && py < HH && (isDigit ? hugePx(gl, off, i, py) : HUGE[gl][py][i] === '#');
+  const hi = mix(cTop, '#FFFFFF', 0.85);
+  halfBlit(x, y, wd + 1, 10, (i, py) => {
+    if (on(i, py)) { const c = mix(cTop, cBot, py / (HH - 1)); const g = Math.max(glintAt(gp, x + i, y * 2 + py), flash || 0); return g > 0.01 ? mix(c, hi, g) : c; }
+    if (shadow && on(i - 1, py - 1)) return C.shadow;
+    return null;
+  });
+}
+// Whole digits on every frame: the count-up steps through real numbers, never half-rolled glyphs.
+// After the count-up, a digit that changes (live tokens) lights up and fades back over half a second.
+const DIGF = [];
+function drawOdometer(x, y, v, fmt, bright) {
+  const place = fmt.div / Math.pow(10, fmt.dec), q = Math.max(0, v / place), n = fmt.n;
+  const fl = Math.floor(q + 1e-6), digs = [];
+  for (let j = 0; j < n; j++) digs.push({ d: Math.floor(fl / Math.pow(10, j)) % 10, off: 0 });
+  const settled = !REDUCED && odo.dur < 1500 && NOWT - T0 > 2500;
+  let cx = x, leading = true;
+  const gp = glintPos();
+  for (let j = n - 1; j >= 0; j--) {
+    const { d, off } = digs[j];
+    const st = DIGF[j] || (DIGF[j] = { d, at: -1e9 });
+    if (st.d !== d) { st.d = d; st.at = settled ? NOWT : -1e9; }
+    const flash = 0.55 * Math.pow(clamp(1 - (NOWT - st.at) / 520, 0, 1), 1.6);
+    if (d !== 0 || j <= fmt.dec) leading = false;
+    drawHugeGlyph(cx, y, String(d), off, leading ? '#263046' : bright[0], leading ? '#1E2638' : bright[1], !leading, leading ? null : gp, leading ? 0 : flash);
+    cx += 14;
+    if (j === fmt.dec && fmt.dec > 0) { drawHugeGlyph(cx, y, '.', 0, bright[0], bright[1], true, gp); cx += 5; }
+  }
+  drawHugeGlyph(cx, y, fmt.unit, 0, C.accent, '#E4583A', true, gp);
+  return cx + 12;
+}
+
+// ───────────────────────────── ASCII art ─────────────────────────────
+// figlet "standard" wordmark (the real figlet output for "mntr")
+const FIG = [
+  '                 _',
+  ' _ __ ___  _ __ | |_ _ __',
+  "| '_ ` _ \\| '_ \\| __| '__|",
+  '| | | | | | | | | |_| |',
+  '|_| |_| |_|_| |_|\\__|_|',
+];
+const FIGW = 26;
+// OneDrive cloud, small (sidebar) and large (Devices tab)
+const CLOUD_S = [
+  '   .-~~(      )~~-.',
+  '  (    OneDrive    )',
+  "   '~-..______..-~'",
+];
+const CLOUD_L = [
+  '              .~~~~~~.',
+  '       .-~~~~(        )~~~~-.',
+  '   .-~(                      )~-.',
+  '  (          OneDrive/mntr         )',
+  "   '~-..____________________..-~'",
+];
+function laptopArt(sw, sh) { // inner screen sw x sh; width sw + 4
+  const L = [' .' + '-'.repeat(sw) + '. '];
+  for (let i = 0; i < sh; i++) L.push(' |' + ' '.repeat(sw) + '| ');
+  L.push(" '" + '-'.repeat(sw) + "' ");
+  L.push('/' + '_'.repeat(sw + 2) + '\\');
+  return L;
+}
+function desktopArt(sw, sh) { // inner screen sw x sh (sw odd); width sw + 2
+  const L = ['.' + '-'.repeat(sw) + '.'];
+  for (let i = 0; i < sh; i++) L.push('|' + ' '.repeat(sw) + '|');
+  const h = (sw - 1) / 2;
+  L.push("'" + '-'.repeat(h) + '.' + '-'.repeat(h) + "'");
+  const st = '__|__', p = (sw + 2 - st.length) / 2;
+  L.push(' '.repeat(p) + st + ' '.repeat(p));
+  return L;
+}
+// draw a multi-line ASCII block; spaces are transparent. colFn(ch, col, row) -> colour
+function art(x, y, lines, colFn, bg) {
+  lines.forEach((ln, r) => { for (let c = 0; c < ln.length; c++) { const ch = ln[c]; if (ch !== ' ') setc(x + c, y + r, ch, colFn(ch, c, r), bg || null); } });
+}
+// a device drawing with a little screen; returns screen origin
+function drawDevice(kind, cx, yb, sw, sh, frame, opts) {
+  const lines = kind === 'desktop' ? desktopArt(sw, sh) : laptopArt(sw, sh);
+  const w = lines[0].length, x = cx - Math.floor(w / 2), y = yb - lines.length + 1;
+  const sx = x + (kind === 'desktop' ? 1 : 2), sy = y + 1;
+  fillBg(sx, sy, sw, sh, '#090C13');
+  art(x, y, lines, () => frame);
+  return { x, y, w, sx, sy };
+}
+
+// ───────────────────────────── the aquarium ─────────────────────────────
+// Ambient only. It draws into cells the data left empty (HIDE = 0) at roughly 15-35% brightness.
+// Water colour is a per-row gradient times a vignette, plus slow light shafts from the surface and
+// caustics on the sand. Fish, bubbles and seaweed are plain characters with a foreground colour.
+const FLOOR = 48;                                   // dune row; sand fills rows 49-50
+const W_TOP = [19, 43, 55], W_MID = [11, 25, 37], W_DEEP = [5, 10, 17];
+const SAND = [[46, 39, 29], [34, 29, 22]];
+const DUNE_C = [62, 52, 38];
+const BR = new Float32Array(N), BGr = new Float32Array(N), BBl = new Float32Array(N);   // static water: gradient x vignette
+const FR = new Float32Array(N), FG2 = new Float32Array(N), FB = new Float32Array(N);    // this frame's water
+const SHADE = new Float32Array(N).fill(1);          // panel drop shadows (multiplier), set per tab
+const lerp = (a, b, t) => a + (b - a) * t;
+const smoothstep = (a, b, v) => { const t = clamp((v - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+(function buildWater() {
+  for (let y = 0; y < ROWS; y++) {
+    let c;
+    if (y > FLOOR) c = SAND[Math.min(1, y - FLOOR - 1)];
+    else { const d = clamp((y - 1) / (FLOOR - 1), 0, 1); c = d < 0.36 ? W_TOP.map((v, k) => lerp(v, W_MID[k], smoothstep(0, 0.36, d))) : W_MID.map((v, k) => lerp(v, W_DEEP[k], (d - 0.36) / 0.64)); }
+    for (let x = 0; x < COLS; x++) {
+      const nx = (x + 0.5 - COLS / 2) / (COLS / 2), ny = (y + 0.5 - ROWS / 2) / (ROWS / 2);
+      const v = 1 - 0.46 * smoothstep(0.52, 1.32, Math.sqrt(nx * nx * 0.78 + ny * ny));
+      const i = y * COLS + x; BR[i] = c[0] * v; BGr[i] = c[1] * v; BBl[i] = c[2] * v;
+    }
+  }
+})();
+// light shafts: soft slanted bands that sway slowly; strongest at the surface, gone by the floor
+const SHAFTS = [
+  { x: 30, a: 7, f: 0.041, p: 0.0, s: 5.0, k: 0.25 },
+  { x: 84, a: 9, f: 0.029, p: 2.1, s: 8.5, k: 0.19 },
+  { x: 142, a: 6, f: 0.050, p: 4.0, s: 4.2, k: 0.23 },
+  { x: 196, a: 8, f: 0.035, p: 1.3, s: 7.0, k: 0.19 },
+];
+const SHAFT_C = [104, 158, 176];
+let WON = 1;                                         // "lights on" at load: water and life fade up
+const STILL_T = 7.4;                                 // the moment the reduced-motion still frame shows
+function waterFrame() {
+  const t = REDUCED ? STILL_T : (NOWT - T0) / 1000;
+  WON = REDUCED ? 1 : 0.36 + 0.64 * ease(clamp((NOWT - T0) / 950, 0, 1));
+  const sc = SHAFTS.map(s => s.x + Math.sin(t * s.f * 6.283 + s.p) * s.a);
+  for (let y = 0; y < ROWS; y++) {
+    const fall = y >= 1 && y < FLOOR ? Math.pow(clamp(1 - (y - 1) / 46, 0, 1), 1.25) : 0;
+    const caus = (y >= FLOOR - 5 && y < ROWS - 1) || (y >= 1 && y <= 4);
+    const ck = y > FLOOR ? 2.6 : y === FLOOR ? 1.4 : y <= 4 ? 0.55 * (5 - y) / 4 : 0.5 * (y - FLOOR + 6) / 6;
+    for (let x = 0; x < COLS; x++) {
+      const i = y * COLS + x;
+      let r = BR[i], g = BGr[i], b = BBl[i];
+      if (fall > 0.01) {
+        const u = x + y * 0.62; let s = 0;
+        for (let k = 0; k < 4; k++) { const d = (u - sc[k]) / SHAFTS[k].s; if (d > -2.6 && d < 2.6) s += (Math.exp(-d * d) * 0.75 + Math.exp(-d * d * 6) * 0.45) * SHAFTS[k].k; }
+        if (s > 0.002) {
+          s *= fall * (0.86 + 0.14 * Math.sin(t * 1.25 + x * 0.19 + y * 0.37));
+          r += (SHAFT_C[0] - r) * s; g += (SHAFT_C[1] - g) * s; b += (SHAFT_C[2] - b) * s;
+        }
+      }
+      if (caus) {
+        const c = Math.sin(x * 0.61 + t * 0.85 + 2.1 * Math.sin(y * 0.8 + t * 0.33)) + Math.sin(x * 0.27 - t * 0.55 + y * 1.37 + 1.7 * Math.sin(x * 0.083 + t * 0.26));
+        let k = c - 1.0; if (k > 0) { k = k * k * ck; if (y <= 4) { r += k * 3.0; g += k * 4.4; b += k * 5.2; } else { r += k * 4.6; g += k * 4.1; b += k * 3.0; } }
+      }
+      const sh = SHADE[i]; if (sh !== 1) { r *= sh; g *= sh; b *= sh; }
+      r *= WON; g *= WON; b *= WON;
+      FR[i] = r; FG2[i] = g; FB[i] = b; GB[i] = hex3(r, g, b);
+    }
+  }
+}
+function waterHex(x, y) { const i = y * COLS + x; return hex3(FR[i], FG2[i], FB[i]); }
+function mixW(i, c, t) { return hex3(FR[i] + (c[0] - FR[i]) * t, FG2[i] + (c[1] - FG2[i]) * t, FB[i] + (c[2] - FB[i]) * t); }
+function shadowRect(x, y, w, h, k) { for (let j = Math.max(0, y); j < Math.min(ROWS, y + h); j++) for (let i = Math.max(0, x); i < Math.min(COLS, x + w); i++) SHADE[j * COLS + i] = Math.min(SHADE[j * COLS + i], k); }
+// a glass card: faint vertical gradient, lit top rim, rounded corners; casts a soft shadow (see setShadows)
+const CARD_TOP = '#151D2C', CARD_BOT = '#0F1520';
+function cardBg(j, h) { const c = mix(CARD_TOP, CARD_BOT, j / Math.max(1, h - 1)); return WON < 0.995 ? mix('#04060A', c, WON) : c; }
+function card(x, y, w, h) {
+  for (let j = 0; j < h; j++) { const bg = cardBg(j, h); for (let i = 0; i < w; i++) setc(x + i, y + j, ' ', null, bg); }
+  for (let i = 1; i < w - 1; i++) setc(x + i, y, '▔', '#25314A', cardBg(0, h));
+  setc(x, y, '▟', cardBg(0, h), waterHex(x, y)); setc(x + w - 1, y, '▙', cardBg(0, h), waterHex(x + w - 1, y));
+  setc(x, y + h - 1, '▜', cardBg(h - 1, h), waterHex(x, y + h - 1)); setc(x + w - 1, y + h - 1, '▛', cardBg(h - 1, h), waterHex(x + w - 1, y + h - 1));
+}
+function cardShadow(x, y, w, h) { shadowRect(x + w, y + 1, 1, h, 0.7); shadowRect(x + 1, y + h, w, 1, 0.66); shadowRect(x + w, y + h, 1, 1, 0.8); }
+
+// occlusion: cells the data owns, widened by two columns next to any text so life never touches letters
+function buildHide() {
+  HIDE.set(GO);
+  for (let i = 0; i < N; i++) {
+    if (!GO[i]) continue; const ch = GC[i]; if (ch === ' ') continue;
+    const cp = ch.charCodeAt(0); if (cp >= 0x2500 && cp <= 0x28FF) continue;
+    const x = i % COLS; for (let d = 1; d <= 2; d++) { if (x - d >= 0) HIDE[i - d] = 1; if (x + d < COLS) HIDE[i + d] = 1; }
+  }
+}
+function aset(x, y, ch, fg, bold) { if (x < 0 || y < 0 || x >= COLS || y >= ROWS) return -1; const i = y * COLS + x; if (HIDE[i]) return -1; GC[i] = ch; GF[i] = fg; GW[i] = bold ? 1 : 0; return i; }
+const free = (x, y) => x >= 0 && y >= 0 && x < COLS && y < ROWS && !HIDE[y * COLS + x];
+
+// sand: dune line in eighth blocks, grains and pebbles (fixed per cell)
+const DUNE = Array.from({ length: COLS }, (_, x) => clamp(Math.round(4.3 + 1.6 * Math.sin(x * 0.058 + 0.7) + 1.0 * Math.sin(x * 0.17 + 2.1) + 0.5 * Math.sin(x * 0.43 + 0.3)), 1, 8));
+const GRAIN = (function () {
+  const r = D.rng(31337), out = [];
+  for (let k = 0; k < COLS * 2; k++) {
+    const v = r(); let g = null;
+    if (v < 0.09) g = ['.', [66, 58, 45], 0.55]; else if (v < 0.13) g = [',', [62, 55, 43], 0.5]; else if (v < 0.15) g = ['·', [74, 66, 52], 0.55];
+    else if (v < 0.168) g = ['•', [64, 74, 90], 0.55]; else if (v < 0.176) g = ['●', [58, 66, 80], 0.5]; else if (v < 0.181) g = ['o', [70, 78, 92], 0.5];
+    out.push(g);
+  }
+  return out;
+})();
+function drawSand() {
+  for (let x = 0; x < COLS; x++) {
+    const below = (FLOOR + 1) * COLS + x;
+    if (free(x, FLOOR)) { const lift = 1.1; aset(x, FLOOR, VB[DUNE[x]], hex3(lerp(FR[below] * lift, DUNE_C[0] * WON, 0.35), lerp(FG2[below] * lift, DUNE_C[1] * WON, 0.35), lerp(FB[below] * lift, DUNE_C[2] * WON, 0.35))); }
+    for (let r = 0; r < 2; r++) { const g = GRAIN[r * COLS + x]; if (!g) continue; const y = FLOOR + 1 + r, i = y * COLS + x; if (free(x, y)) aset(x, y, g[0], mixW(i, g[1], g[2] * WON)); }
+  }
+}
+// seaweed: stalks of ( and ) that sway; the sway ripples up from the root
+const KELP = [72, 178, 122], SEA = [58, 160, 150], OLIVE = [120, 168, 84];
+const WEEDS = [   // clumps of two or three stalks; heights stay under the chart's date labels
+  { x: 2, h: 5, per: 1.3, ph: 0.0, c: KELP }, { x: 4, h: 4, per: 1.1, ph: 0.5, c: SEA }, { x: 6, h: 2, per: 1.6, ph: 0.2, c: OLIVE },
+  { x: 13, h: 3, per: 1.25, ph: 0.6, c: SEA }, { x: 15, h: 4, per: 1.45, ph: 0.1, c: KELP },
+  { x: 25, h: 3, per: 1.5, ph: 0.2, c: OLIVE }, { x: 27, h: 5, per: 1.2, ph: 0.9, c: KELP },
+  { x: 41, h: 5, per: 1.2, ph: 0.7, c: KELP }, { x: 43, h: 4, per: 1.4, ph: 0.1, c: SEA }, { x: 46, h: 3, per: 1.0, ph: 0.4, c: OLIVE },
+  { x: 55, h: 4, per: 1.3, ph: 0.35, c: SEA }, { x: 57, h: 2, per: 1.15, ph: 0.8, c: OLIVE },
+  { x: 70, h: 3, per: 1.35, ph: 0.9, c: SEA }, { x: 72, h: 5, per: 1.15, ph: 0.3, c: KELP }, { x: 74, h: 2, per: 1.5, ph: 0.6, c: OLIVE },
+  { x: 84, h: 3, per: 1.2, ph: 0.45, c: OLIVE }, { x: 86, h: 4, per: 1.4, ph: 0.05, c: SEA },
+  { x: 95, h: 5, per: 1.25, ph: 0.3, c: SEA }, { x: 97, h: 4, per: 1.05, ph: 0.8, c: KELP },
+  { x: 105, h: 3, per: 1.3, ph: 0.2, c: KELP }, { x: 107, h: 2, per: 1.1, ph: 0.7, c: SEA },
+  { x: 114, h: 2, per: 1.45, ph: 0.6, c: OLIVE }, { x: 123, h: 5, per: 1.2, ph: 0.15, c: KELP }, { x: 125, h: 4, per: 1.3, ph: 0.55, c: SEA }, { x: 127, h: 2, per: 1.1, ph: 0.35, c: OLIVE },
+  { x: 177, h: 5, per: 1.25, ph: 0.4, c: KELP },
+];
+function drawWeed(p, t) {
+  const bend = Math.sin(t * 6.283 / (p.per * 3.4) + p.ph * 5);
+  for (let k = 0; k < p.h; k++) {
+    const f = k / Math.max(1, p.h - 1);
+    const s = Math.floor((t - k * 0.16) / p.per + p.ph) & 1, odd = (k + s) & 1;
+    const X = p.x + odd + Math.round(bend * 1.2 * f * f), Y = FLOOR - 1 - k;
+    if (!free(X, Y)) continue;
+    const i = Y * COLS + X; aset(X, Y, odd ? ')' : '(', mixW(i, p.c, (0.34 + 0.2 * f) * WON));
+  }
+}
+// fish: one per live session, coloured by harness; size follows the session's tokens
+const FISH_ART = {
+  small: [['><>'], ['<><']],
+  mid: [['><(((°>'], ['<°)))><']],
+  big: [['\\  ,---. ', ' >(   o >', "/  `---' "], [' .---,  /', '< o   )< ', " '---`  \\"]],
+};
+function fishSize(tok) { return tok >= 20e6 ? 'big' : tok >= 8e6 ? 'mid' : 'small'; }
+// lanes: the top row, direction and starting column of each session's fish (also the still frame)
+const LANES = [
+  { y: 25, dir: 1, x: 18 },     // the busiest, biggest fish cruises above the bars
+  { y: 18, dir: -1, x: 64 },    // between the number and the chart
+  { y: 44, dir: 1, x: 84 },     // low, over the seaweed
+  { y: 30, dir: 1, x: -5 },     // a session that starts later enters from the left
+  { y: 46, dir: -1, x: 120 },
+];
+const FISH = [];
+const fRng = D.rng(2718);
+function fishFor(L) { return FISH.find(f => f.L === L); }
+function makeFish(L, lane) { const f = { L, lane, dir: lane.dir, x: lane.x, v: 1.4, busy: 0, a: 1, size: fishSize(L.tokens), ph: FISH.length * 1.9 }; FISH.push(f); return f; }
+LIVES.forEach((L, i) => makeFish(L, LANES[i]));
+function fishEnter(L) { const f = makeFish(L, LANES[FISH.length] || LANES[3]); f.x = -4; f.a = 0; f.busy = 1; f.v = 5; }
+function fishArt(f) { return FISH_ART[f.size][f.dir > 0 ? 0 : 1]; }
+function fishY(f, t) { return f.lane.y + Math.round(Math.sin(t * 0.083 + f.ph) * 0.62); }
+// bubbles: from fish on every response, from vents in the sand, and a burst when a fish arrives
+const BUB = [];
+function bubble(x, y, big, delay) { BUB.push({ x0: x, y, y0: y, big: !!big, born: NOWT + (delay || 0), vy: 2.4 + fRng() * 1.4, ph: fRng() * 6.28 }); }
+function fishBubble(L, add) {
+  const f = fishFor(L); if (!f || f.a < 0.3 || BUB.length > 60) return;
+  const art = fishArt(f), w = art[0].length, t = (NOWT - T0) / 1000;
+  bubble(f.dir > 0 ? Math.round(f.x) + w : Math.round(f.x) - 1, fishY(f, t) + (art.length > 1 ? 1 : 0), add > 30000);
+}
+const VENTS = [{ x: 10, next: 1500 }, { x: 43, next: 0 }, { x: 59, next: 2300 }, { x: 97, next: 900 }, { x: 118, next: 3100 }, { x: 124, next: 2600 }, { x: 131, next: 400 }, { x: 178, next: 1200 }];
+let ambLast = null;
+function ambStep() {
+  const now = NOWT; let dt = ambLast == null ? 0 : (now - ambLast) / 1000; ambLast = now; dt = Math.min(dt, 0.25);
+  if (REDUCED) dt = 0;
+  const vis = new Set(liveFiltered());
+  for (const f of FISH) {
+    const busy = (now - f.L.lastAt) < 3500 ? 1 : 0, want = vis.has(f.L) ? 1 : 0;
+    if (REDUCED) { f.a = want; continue; }
+    f.busy += (busy - f.busy) * (1 - Math.exp(-dt / 0.7));
+    f.a += (want - f.a) * (1 - Math.exp(-dt / 0.4));
+    const big = f.size === 'big', target = (big ? 1.1 : 1.4) + f.busy * (big ? 4.4 : 5.2);
+    f.v += (target - f.v) * (1 - Math.exp(-dt / 0.9));
+    f.x += f.v * f.dir * dt;
+    const w = fishArt(f)[0].length;
+    if (f.dir > 0 && f.x > COLS + 1) f.x = -w - 3;
+    if (f.dir < 0 && f.x < -w - 2) f.x = COLS + 2;
+    const ns = fishSize(f.L.tokens); if (ns !== f.size) f.size = ns;
+  }
+  if (!REDUCED) for (const v of VENTS) {
+    if (now - T0 < v.next) continue;
+    const n = 1 + Math.floor(fRng() * 2.6); for (let k = 0; k < n; k++) bubble(v.x + (fRng() < 0.5 ? 0 : 1), FLOOR - 1, fRng() < 0.35, k * 280);
+    v.next = now - T0 + 1300 + fRng() * 2300;
+  }
+  for (let k = BUB.length - 1; k >= 0; k--) { const b = BUB[k]; if (now < b.born) continue; b.y -= b.vy * dt; if (b.y < 1.6) BUB.splice(k, 1); }
+}
+// a still life for reduced motion (and the first frame): a few bubbles caught mid-rise
+[[43, 45, 0], [44, 41, 1], [43, 36, 0], [97, 44, 1], [98, 39, 0], [124, 37, 1], [125, 30, 0], [41, 26, 0], [131, 40, 0], [131, 33, 1], [132, 24, 0], [178, 38, 0], [179, 27, 1], [10, 19, 0], [59, 18, 1]].forEach(([x, y, big]) => { BUB.push({ x0: x, y, y0: FLOOR - 1, big: !!big, born: T0 - 4000, vy: 3, ph: x }); });
+function drawBubbles() {
+  for (const b of BUB) {
+    if (NOWT < b.born) continue;
+    const age = (NOWT - b.born) / 1000, X = b.x0 + Math.round(Math.sin(age * 2.3 + b.ph) * 0.55), Y = Math.round(b.y), risen = b.y0 - b.y;
+    if (!free(X, Y)) continue;
+    const ch = b.big ? (risen < 2 ? '.' : 'o') : (risen < 3 ? '.' : '°');
+    const i = Y * COLS + X; aset(X, Y, ch, mixW(i, [176, 214, 238], (0.3 + 0.18 * clamp(risen / 24, 0, 1)) * WON));
+  }
+}
+// a school of tiny fish that drifts through the low water now and then
+const SCHOOL = { off: [[0, 0], [2, 1], [3, -1], [5, 0], [6, 1], [8, -1], [9, 0], [11, 1], [12, -1]], y: 44, speed: 3.0, period: 300, start: 152 };
+function drawSchool(t) {
+  const sx = COLS + 2 - ((t * SCHOOL.speed + SCHOOL.start) % SCHOOL.period);
+  SCHOOL.off.forEach(([dx, dy], k) => {
+    const X = Math.round(sx + dx + Math.sin(t * 0.8 + k * 1.3) * 0.55), Y = SCHOOL.y + dy + Math.round(Math.sin(t * 0.37 + 1.2) * 0.6);
+    for (let c = 0; c < 2; c++) { if (!free(X + c, Y)) continue; const i = Y * COLS + X + c; aset(X + c, Y, c ? '·' : '<', mixW(i, [150, 186, 216], (c ? 0.15 : 0.2) * WON)); }
+  });
+}
+function drawFish(f, t) {
+  const a = f.a * WON; if (a < 0.03) return;
+  const art = fishArt(f), hc = rgb(HBY[f.L.s.harness].color); let lvl = (0.42 + 0.13 * f.busy) * a;
+  const x0 = Math.round(f.x), y0 = fishY(f, t), H = art.length;
+  // a column of a tall fish shows only when the whole column is in open water: fish slip behind the
+  // side of a panel, but a panel's top or bottom edge never leaves a strip of fish in a gap
+  const colOk = c => { for (let r = 0; r < H; r++) if (!free(x0 + c, y0 + r)) return false; return true; };
+  // and a fish that is mostly hidden fades with it, so a narrow gap never shows a stray fragment
+  let tot = 0, vis = 0;
+  for (let c = 0; c < art[0].length; c++) { let any = false; for (let r = 0; r < H; r++) if (art[r][c] !== ' ') any = true; if (!any) continue; tot++; if (colOk(c)) vis++; }
+  const seen = smoothstep(0.5, 0.9, vis / Math.max(1, tot)); if (seen < 0.02) return;
+  lvl *= seen;
+  art.forEach((row, r) => {
+    const first = row.search(/\S/); let last = row.length - 1; while (last > 0 && row[last] === ' ') last--;
+    for (let c = Math.max(0, first); c <= last; c++) {
+      const ch = row[c], X = x0 + c, Y = y0 + r; if (!free(X, Y) || !colOk(c)) continue;
+      const i = Y * COLS + X;
+      if (ch === ' ') { GC[i] = ' '; continue; }             // the body hides whatever swims behind it
+      const eye = ch === '°' || ch === 'o';
+      aset(X, Y, ch, eye ? mixW(i, [236, 242, 248], Math.min(0.8, lvl * 1.5)) : mixW(i, hc, lvl), true);
+    }
+  });
+}
+// jellyfish: ambient, not data; they pulse up a row and sink back, tentacles trailing
+const JELLY = [{ x: 46, y: 18, dx: 9, ph: 0.0, c: [206, 166, 232] }, { x: 104, y: 26, dx: 4, ph: 2.3, c: [150, 196, 236] }];
+const JELLY_ART = [[' .-. ', '(   )', ' )|( '], [' .-. ', '(   )', ' (|) ']];
+function drawJelly(j, t) {
+  const cyc = ((t + j.ph * 1.7) % 2.6) / 2.6, lift = cyc < 0.16 ? ease(cyc / 0.16) : 1 - easeIO((cyc - 0.16) / 0.84);
+  const x0 = Math.round(j.x + Math.sin(t * 0.06 + j.ph) * j.dx), y0 = j.y - Math.round(lift);
+  const art = JELLY_ART[Math.floor(t * 2.2 + j.ph) & 1];
+  art.forEach((row, r) => {
+    for (let c = 0; c < row.length; c++) {
+      const ch = row[c], X = x0 + c, Y = y0 + r; if (!free(X, Y)) continue;
+      if (ch === ' ') { if (r === 1 && c > 0 && c < 4) GC[Y * COLS + X] = ' '; continue; }
+      const i = Y * COLS + X; aset(X, Y, ch, mixW(i, j.c, (r === 2 ? 0.26 : 0.4) * WON));
+    }
+  });
+}
+function drawAquarium() {
+  const t = REDUCED ? STILL_T : (NOWT - T0) / 1000;
+  buildHide();
+  drawSand();
+  for (const w of WEEDS) drawWeed(w, t);
+  drawBubbles();
+  for (const j of JELLY) drawJelly(j, t);
+  drawSchool(t);
+  for (const f of FISH) drawFish(f, t);
+}
+
+// ───────────────────────────── chrome: top bar, filters, hints ─────────────────────────────
+const WDL = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+function topBar() {
+  fillBg(0, 0, COLS, 1, C.bar);
+  setc(1, 0, '▐', C.accent, C.bar); put(2, 0, ' mntr ', C.bg, C.accent, true); setc(8, 0, '▌', C.accent, C.bar);
+  let x = 11;
+  TABS.forEach((t, i) => {
+    const on = S.tab === i, x0 = x, bg = on ? C.chip : C.bar;
+    x = put(x, 0, ' ', null, bg); x = put(x, 0, String(i + 1), on ? C.accent : C.label, bg, on); x = put(x, 0, ' ' + t + ' ', on ? C.bright : C.muted, bg, on);
+    hit(x0, 0, x - x0, 1, () => setTab(i));
+    x += 1;
+  });
+  const nLive = liveFiltered(true).length;
+  const t = demoNow(), clock = String(t.getHours()).padStart(2, '0') + ':' + String(t.getMinutes()).padStart(2, '0');
+  const list = [['●', nLive ? mix(C.good, C.bar, 0.55 * (1 - breathe(2600))) : C.dim], [' ' + nLive + ' live', nLive ? C.text : C.label], ['    ', C.dim], [clock, C.bright, true]];
+  segs(COLS - 2 - segLen(list), 0, list, C.bar);
+}
+function filterBar() {
+  const y = 1; pane(0, y, COLS, 1);   // the filter row floats on the water surface
+  let x = 2;
+  FILTER_ORDER.forEach(h => {
+    const on = S.harness === h, x0 = x;
+    if (h === 'all') x = put(x, y, ' All ', on ? C.bright : C.muted, on ? C.chip : null, on);
+    else {
+      const b = on ? mix(HBY[h].color, C.bg, 0.72) : null;
+      x = put(x, y, ' ', null, b); x = put(x, y, '●', HBY[h].color, b); x = put(x, y, ' ' + HNAME[h] + ' ', on ? C.bright : C.muted, b, on);
+    }
+    hit(x0, y, x - x0, 1, () => setHarness(h));
+    x += 1;
+  });
+  // right side, built right-to-left: [device ×] [range] [daily | hourly]
+  let rx = COLS - 2;
+  if (S.tab === 0) {
+    const hOn = S.view === 'hourly';
+    const a = ' hourly ', b = ' daily ';
+    rx = putR(rx, y, a, hOn ? C.bright : C.muted, hOn ? C.chip : null, hOn); hit(rx, y, a.length, 1, () => setView('hourly'));
+    rx = putR(rx - 1, y, b, !hOn ? C.bright : C.muted, !hOn ? C.chip : null, !hOn); hit(rx, y, b.length, 1, () => setView('daily'));
+    rx -= 4;
+  }
+  const rs = ' ' + S.range + ' ';
+  rx = putR(rx, y, rs, C.accent2, mix(C.accent, C.bg, 0.78), true); hit(rx, y, rs.length, 1, () => cycleRange(1));
+  rx = putR(rx - 1, y, 'range', C.label);
+  if (S.device !== 'all') { const ds = ' ' + S.device + ' × '; rx = putR(rx - 4, y, ds, C.bright, C.chip, true); hit(rx, y, ds.length, 1, () => setDevice('all')); }
+}
+function keyHints() {
+  const y = ROWS - 1; fillBg(0, y, COLS, 1, C.bar);
+  let items = [['1-6', 'tabs'], ['h', 'harness'], ['t', 'range']];
+  if (S.tab === 0) items.push(['d', 'daily/hourly'], ['←→', 'inspect a bar'], ['enter', 'details & cost']);
+  if (S.tab === 1) items.push(['↑↓', 'select'], ['enter', 'details'], ['y', 'copy resume']);
+  if (S.tab === 3) items.push(['v', 'device']);
+  items.push(['?', 'help'], ['q', 'quit']);
+  let x = 1;
+  for (const [k, l] of items) { x = put(x, y, ' ' + k + ' ', C.bright, C.chip, true); x = put(x, y, ' ' + l + '   ', C.muted, C.bar); }
+  const tail = 'mntr · demo data' + (REDUCED ? ' · reduced motion' : '');
+  if (x + tail.length + 2 < COLS) putR(COLS - 2, y, tail, C.label, C.bar);
+}
+
+// ───────────────────────────── dashboard ─────────────────────────────
+// Left: how much (the big all-time number and the pie) and when (one chart). Right: what is happening
+// now, on a glass card (live sessions, quota headroom, device sync). The aquarium fills everything else.
+const LX = 4, LW = 126, CARD = { x: 133, y: 3, w: 45, h: 45 }, RCX = 136, RCW = 39;
+
+function drawHero(x, y, V) {
+  put(x, y, 'ALL-TIME TOKENS', C.muted, null, true);
+  const sub = [];
+  if (S.harness !== 'all') sub.push(HBY[S.harness].name);
+  if (S.device !== 'all') sub.push('on ' + S.device);
+  if (sub.length) put(x + 17, y, '·  ' + sub.join(' · '), C.label);
+  odoUpdate(V.allTime);
+  drawOdometer(x, y + 2, odo.v, odo.fmt, [C.bright, '#BAC4D6']);
+  put(x, y + 13, 'since ' + fmtSince(V.since), C.label);
+  zoneFade(x, y, 60, 1, enter(0, 500));
+  zoneFade(x, y + 13, 40, 1, enter(1450, 700));
+  pane(x - 1, y + 1, 77, 12);               // fish pass behind the number, never through its counters
+}
+
+// ── the pie ──
+// A true circle computed in pixel space (one column = one pixel, half a row = one pixel, so pixels are
+// square). Each half-block pixel is sampled 5x5 for how much of it each slice, the unrevealed track and
+// the drop shadow cover; the frame then blends those colours with the water under it by coverage and
+// draws ▀ with the top pixel as fg and the bottom as bg. Edges fade over one pixel instead of stepping.
+// Slices are shaded top to bottom like the number, sit on a soft drop shadow, and are split by thin
+// grooves that show the water. The focused slice (the largest unless you click another) moves out along
+// its mid-angle by under a pixel, the whole arc at once.
+const PIE = { cx: 98.5, cy: 22, R1: 16.5, R0: 12, sep: 0.8, ex: 1.1 };
+const TAU = Math.PI * 2;
+const PIEF = { focus: 0, prev: null, at: -1e9 };
+let PIEC = { key: '', px: null };
+// SMALL: the HUGE font's little sibling, 6x8 px with 2 px strokes, for the pie's centre label
+const SMALL = {
+  '0': [' #### ', '######', '##  ##', '##  ##', '##  ##', '##  ##', '######', ' #### '],
+  '1': ['  ##  ', ' ###  ', '####  ', '  ##  ', '  ##  ', '  ##  ', '######', '######'],
+  '2': [' #### ', '######', '##  ##', '   ###', '  ### ', ' ###  ', '######', '######'],
+  '3': ['##### ', '######', '    ##', ' #### ', ' #### ', '    ##', '######', '##### '],
+  '4': ['##  ##', '##  ##', '##  ##', '######', ' #####', '    ##', '    ##', '    ##'],
+  '5': ['######', '######', '##    ', '##### ', '######', '    ##', '######', '##### '],
+  '6': [' #### ', '######', '##    ', '##### ', '######', '##  ##', '######', ' #### '],
+  '7': ['######', '######', '    ##', '   ###', '  ### ', '  ##  ', '  ##  ', '  ##  '],
+  '8': [' #### ', '######', '##  ##', ' #### ', ' #### ', '##  ##', '######', ' #### '],
+  '9': [' #### ', '######', '##  ##', '######', ' #####', '    ##', '######', ' #### '],
+};
+function smallWidth(s) { return s.length * 8 - 2; }
+function drawSmall(x, y, s, cTop, cBot, cSh) {
+  const W = smallWidth(s);
+  const on = (i, py) => { if (i < 0 || py < 0 || py > 7) return false; const g = Math.floor(i / 8), c = i % 8; if (g >= s.length || c > 5) return false; return SMALL[s[g]][py][c] === '#'; };
+  halfBlit(x, y, W + 1, 5, (i, py) => on(i, py) ? mix(cTop, cBot, py / 7) : on(i - 1, py - 1) ? (cSh || C.shadow) : null);
+}
+function drawPie(V) {
+  const items = V.allSplit, n = items.length, tot = sum(items.map(s => s.v)) || 1;
+  let focus = 0;
+  if (n && S.focusSlice != null && NOWT < S.focusUntil) focus = Math.min(S.focusSlice, n - 1);
+  if (focus !== PIEF.focus) { PIEF.prev = PIEF.focus; PIEF.focus = focus; PIEF.at = NOWT; }
+  // drawn shares: every slice gets at least a 3.4 px arc so 1% harnesses stay visible (the label keeps the true share)
+  const minF = 3.4 / (TAU * (PIE.R0 + PIE.R1) / 2), raw = items.map(s => s.v / tot);
+  const small = raw.reduce((a, f) => a + (f < minF ? minF : 0), 0), big = raw.reduce((a, f) => a + (f >= minF ? f : 0), 0);
+  const fr = raw.map(f => f < minF ? minF : f * (1 - small) / (big || 1));
+  const st = [], en = []; let a0 = 0; for (const f of fr) { st.push(a0); a0 += f * TAU; en.push(a0); }
+  const el = AN.donut == null ? 1e9 : NOWT - AN.donut;
+  // entrance: the track fades up, then the slices sweep in one after another, then the focus pulls out
+  // slice by slice: each slice eases in on its own (bigger slices take a little longer), one after another
+  let sweep = TAU;
+  if (!REDUCED) {
+    let t0 = 300; sweep = 0;
+    for (let k = 0; k < n; k++) {
+      const d = 150 + 560 * Math.sqrt(fr[k]), p = clamp((el - t0) / d, 0, 1);
+      if (p <= 0) break;
+      sweep = st[k] + (en[k] - st[k]) * (k === n - 1 && p >= 1 ? 1 : ease(p));
+      if (p < 1) break;
+      t0 += d + 60;
+    }
+    if (sweep >= en[n - 1] - 1e-9) sweep = TAU;
+  }
+  const trackA = REDUCED ? 1 : ease(clamp((el - 40) / 500, 0, 1));
+  const exIn = REDUCED ? 1 : ease(clamp((el - 1550) / 520, 0, 1)), exSw = REDUCED ? 1 : ease(clamp((NOWT - PIEF.at) / 420, 0, 1));
+  const off = items.map(() => null);
+  // a slice under half the ring moves out along its mid-angle; one over half would push the ring off-centre,
+  // so it stays put and is set apart by wider grooves at its two ends instead
+  const wide = new Float32Array(n);
+  const pull = (k, m) => {
+    if (k == null || k >= n || m <= 0.002) return;
+    if (fr[k] > 0.5) { wide[k] = 1.1 * m; return; }
+    const mid = (st[k] + en[k]) / 2, e = PIE.ex * m; off[k] = [Math.sin(mid) * e, -Math.cos(mid) * e];
+  };
+  if (n > 1) { pull(focus, exIn * exSw); if (PIEF.prev !== focus) pull(PIEF.prev, exIn * (1 - exSw)); }
+  const gp = glintPos();
+  const { cx, cy, R1, R0 } = PIE;
+  const X0 = Math.floor(cx - R1 - 2), X1 = Math.ceil(cx + R1 + 3.5), Y0 = Math.max(2, Math.floor((cy - R1 - 1.5) / 2)), Y1 = Math.min(ROWS - 2, Math.floor((cy + R1 + 4) / 2));
+  const key = [items.map(s => s.color + Math.round(s.v / tot * 4000)).join(), sweep.toFixed(3), trackA.toFixed(2), off.map(o => o ? o[0].toFixed(2) + ',' + o[1].toFixed(2) : '').join(), Array.from(wide, w => w.toFixed(2)).join(), focus, Y0, Y1].join('|');
+  const PW = X1 - X0 + 1, PH = (Y1 - Y0 + 1) * 2;
+  if (PIEC.key !== key) {
+    // per half-block pixel: how much of it each thing covers (5x5 samples), stored as
+    // [slice r, g, b (premultiplied), slice cover, track cover, shadow cover]; the rest is water
+    const cols = items.map((s, k) => [rgb(mix(s.color, '#FFFFFF', k === focus ? 0.22 : 0.08)), rgb(mix(s.color, '#05070B', k === focus ? 0.14 : 0.28))]);
+    const R1s = R1 * R1, R0s = R0 * R0;
+    const exK = []; off.forEach((o, k) => { if (o) exK.push(k); });
+    const sliceAt = ang => { for (let k = 0; k < n; k++) if (ang < en[k]) return k; return n - 1; };
+    const groove = (ang, k, d2) => n > 1 && Math.min(ang - st[k], en[k] - ang) * Math.sqrt(d2) < PIE.sep / 2 + wide[k];
+    // what is at (dx, dy) from the centre: a slice index, -2 for the unrevealed track, -3 for a groove, -1 for nothing
+    const hitTest = (dx, dy) => {
+      for (const k of exK) {
+        const qx = dx - off[k][0], qy = dy - off[k][1], d2 = qx * qx + qy * qy;
+        if (d2 < R0s || d2 > R1s) continue;
+        let ang = Math.atan2(qx, -qy); if (ang < 0) ang += TAU;
+        if (ang < st[k] || ang >= en[k]) continue;
+        if (ang > sweep) return -2;
+        return groove(ang, k, d2) ? -3 : k;
+      }
+      const d2 = dx * dx + dy * dy; if (d2 < R0s || d2 > R1s) return -1;
+      let ang = Math.atan2(dx, -dy); if (ang < 0) ang += TAU;
+      if (ang > sweep) return -2;
+      const k = sliceAt(ang); if (off[k]) return -1;   // that slice has been pulled out of this spot
+      return groove(ang, k, d2) ? -3 : k;
+    };
+    const SS = 5, inv = 1 / (SS * SS), px = new Float32Array(PW * PH * 6);
+    for (let py = 0; py < PH; py++) for (let qx = 0; qx < PW; qx++) {
+      const X = X0 + qx, HY = Y0 * 2 + py, dc = Math.hypot(X + 0.5 - cx, HY + 0.5 - cy);
+      if (dc > R1 + 4 || dc < R0 - 1.5) continue;
+      let r = 0, g = 0, b = 0, na = 0, nt = 0, ns = 0;
+      for (let sj = 0; sj < SS; sj++) for (let si = 0; si < SS; si++) {
+        const dx = X + (si + 0.5) / SS - cx, dy = HY + (sj + 0.5) / SS - cy;
+        const k = hitTest(dx, dy);
+        if (k >= 0) {
+          const t = clamp((dy + R1) / (2 * R1), 0, 1), c0 = cols[k][0], c1 = cols[k][1];
+          r += c0[0] + (c1[0] - c0[0]) * t; g += c0[1] + (c1[1] - c0[1]) * t; b += c0[2] + (c1[2] - c0[2]) * t; na++;
+        } else if (k === -2) nt++;
+        else if (k === -1) {   // a soft drop shadow down and to the right: full under the first pixel, half beyond
+          if (hitTest(dx - 0.8, dy - 1.1) >= 0) ns += 1; else if (hitTest(dx - 1.5, dy - 2.1) >= 0) ns += 0.45;
+        }
+      }
+      const o = (py * PW + qx) * 6;
+      px[o] = r * inv; px[o + 1] = g * inv; px[o + 2] = b * inv; px[o + 3] = na * inv; px[o + 4] = nt * inv; px[o + 5] = ns * inv;
+    }
+    PIEC = { key, px };
+  }
+  // fish pass behind the whole disc
+  for (let Y = Y0; Y <= Y1; Y++) for (let X = X0; X <= X1; X++) { const dx = X + 0.5 - cx, dy = Y * 2 + 1 - cy; if (dx * dx + dy * dy <= (R1 + 1.7) * (R1 + 1.7)) GO[Y * COLS + X] = 1; }
+  // compose over this frame's water: each cell is ▀ with the top pixel as fg and the bottom pixel as bg,
+  // so every edge pixel is a blend of slice and water by its coverage (anti-aliased, two colours per cell)
+  const trackC = rgb(C.faint), shC = rgb(C.shadow), P = PIEC.px, out = [0, 0, 0];
+  const pixel = (qx, py, i) => {
+    const o = (py * PW + qx) * 6, na = P[o + 3], nt = P[o + 4], ns = P[o + 5], nw = 1 - na - nt - ns;
+    const wr = FR[i], wg = FG2[i], wb = FB[i];
+    let r = P[o] * WON + nw * wr + nt * (wr + (trackC[0] * WON - wr) * trackA) + ns * (wr + (shC[0] * WON - wr) * 0.9);
+    let g = P[o + 1] * WON + nw * wg + nt * (wg + (trackC[1] * WON - wg) * trackA) + ns * (wg + (shC[1] * WON - wg) * 0.9);
+    let b = P[o + 2] * WON + nw * wb + nt * (wb + (trackC[2] * WON - wb) * trackA) + ns * (wb + (shC[2] * WON - wb) * 0.9);
+    if (gp != null && na > 0.01) {
+      const gl = glintAt(gp, X0 + qx + 0.5, Y0 * 2 + py + 0.5) * 0.5 * na;
+      if (gl > 0.004) { r += (255 - r) * gl; g += (255 - g) * gl; b += (255 - b) * gl; }
+    }
+    out[0] = r; out[1] = g; out[2] = b; return nw < 0.995;
+  };
+  for (let Y = Y0; Y <= Y1; Y++) for (let qx = 0; qx < PW; qx++) {
+    const X = X0 + qx, i = Y * COLS + X, py = (Y - Y0) * 2;
+    const a = pixel(qx, py, i), top = hex3(out[0], out[1], out[2]);
+    const c = pixel(qx, py + 1, i), bot = hex3(out[0], out[1], out[2]);
+    if (!a && !c) continue;
+    setc(X, Y, '▀', top, bot);
+  }
+  // centre label: the focused share in the small chunky font (shaded, with the same shadow), and its name
+  if (n) {
+    const f = items[focus], pct = f.v / tot * 100, ccol = Math.floor(cx);
+    const la = REDUCED ? 1 : ease(clamp((el - 1250) / 550, 0, 1)), wbg = waterHex(ccol, 11), fc = c => mix(wbg, c, la);
+    if (n === 1) { putC(ccol, 10, trunc(f.name, 16), fc(C.bright), null, true); putC(ccol, 12, 'every token', fc(C.label)); }
+    else {
+      const ps = String(clamp(Math.round(pct), 1, 99)), sw = smallWidth(ps), lx = ccol - Math.floor((sw + 2) / 2) + 1;
+      if (la > 0.02) drawSmall(lx, 8, ps, fc(mix(f.color, '#FFFFFF', 0.55)), fc(mix(f.color, '#FFFFFF', 0.1)), fc(C.shadow));
+      put(lx + sw + 1, 8, '%', fc(mix(f.color, '#FFFFFF', 0.3)), null, true);
+      putC(ccol, 13, trunc(f.name, 16), fc(C.muted));
+    }
+  }
+  // legend: one column, each name arriving with its slice
+  const lx = 120, m = Math.min(n, 6), ly0 = 11 - m + 1;
+  items.slice(0, 6).forEach((s, i) => {
+    const ly = ly0 + i * 2, on = i === focus, ap = REDUCED || sweep >= TAU - 1e-6 ? 1 : clamp((sweep - st[i]) / 0.45, 0, 1), wb = waterHex(lx, ly);
+    put(lx, ly, '■', mix(wb, s.color, ap));
+    put(lx + 2, ly, trunc(s.name, 10), mix(wb, on ? C.bright : C.muted, ap), null, on);
+    hit(lx, ly, 15, 1, () => { S.focusSlice = i; S.focusUntil = NOWT + 12000; });
+  });
+}
+
+let BCACHE = null, BKEY = '';
+function getBars() {
+  const key = [S.harness, S.range, S.device, S.view, LIVE.ver].join('|');
+  if (BCACHE && key === BKEY) return BCACHE;
+  const keys = keysNow(), bars = []; let mode, bw, gap;
+  const mk = (vals, o) => Object.assign({ segs: keys.map((k, i) => ({ k, v: vals[i], color: keyColor(k) })), total: sum(vals) }, o);
+  if (S.view === 'hourly') {
+    mode = 'hourly'; bw = 1; gap = 1; const n = 63;
+    for (let hi = NH - n; hi < NH; hi++) {
+      const ts = D.hourly[hi].ts, hr = +ts.slice(11, 13);
+      bars.push(mk(keys.map(k => hourV(k, hi)), { hi: true, long: fmtDay(ts) + ' ' + ts.slice(11, 16), tick: hr === 0 ? WD[dOf(ts).getDay()] : (hi === NH - 1 ? 'now' : null), today: hi === NH - 1, ts }));
+    }
+  } else if (S.range === 'all') {
+    mode = 'monthly'; bw = 4; gap = 1; const groups = new Map();
+    for (let di = 0; di < ND; di++) { const m = D.daily[di].date.slice(0, 7); if (!groups.has(m)) groups.set(m, []); groups.get(m).push(di); }
+    for (const [m, dis] of groups) { const mo = +m.slice(5) - 1; bars.push(mk(keys.map(k => sum(dis.map(di => dayV(k, di)))), { hi: true, long: MONL[mo] + ' ' + m.slice(0, 4) + (dis.includes(ND - 1) ? ' (so far)' : ''), tick: mo === 0 ? m.slice(0, 4) : (mo % 3 === 0 ? MON[mo] : null), today: dis.includes(ND - 1) })); }
+  } else {
+    const n = S.range === '90d' ? 120 : 30; mode = n === 30 ? 'daily' : 'daily120'; bw = n === 30 ? 3 : 1; gap = n === 30 ? 1 : 0;
+    const hiN = RANGE_DAYS[S.range];
+    for (let di = ND - n; di < ND; di++) {
+      const ds = D.daily[di].date, k = ND - 1 - di;
+      const tick = n === 30 ? (k % 14 === 0 ? (k === 0 ? 'today' : fmtShort(ds)) : null) : (ds.slice(8) === '01' ? MON[+ds.slice(5, 7) - 1] : (k === 0 ? 'today' : null));
+      bars.push(mk(keys.map(kk => dayV(kk, di)), { hi: di >= ND - hiN, long: fmtDay(ds) + (k === 0 ? ' (today)' : ''), tick, today: k === 0 }));
+    }
+  }
+  BCACHE = { bars, mode, bw, gap }; BKEY = key; return BCACHE;
+}
+// stacked column with depth shading: lit from above, a little darker toward the baseline
+function stackVS(x, yb, hRows, parts) {
+  const edges = []; let acc = 0;
+  for (const p of parts) { if (p.e > 0) { edges.push([acc, acc + p.e, p.color]); acc += p.e; } }
+  for (let r = 0; r < hRows; r++) {
+    const c0 = r * 8, c1 = c0 + 8, ps = [];
+    for (const [a, b, col] of edges) { const o = Math.min(b, c1) - Math.max(a, c0); if (o > 0) ps.push([o, col]); }
+    if (!ps.length) break;
+    const k = 0.24 * (1 - r / (hRows - 1)), sc = c => k > 0.005 ? mix(c, '#06090E', k) : c;
+    const f = ps.reduce((s, p) => s + p[0], 0);
+    if (f < 8) { let best = ps[0]; for (const p of ps) if (p[0] > best[0]) best = p; setc(x, yb - r, VB[f], sc(best[1])); }
+    else if (ps.length === 1) setc(x, yb - r, '█', sc(ps[0][1]));
+    else { const rest = ps.slice(1).sort((a, b) => b[0] - a[0])[0]; setc(x, yb - r, VB[ps[0][0]], sc(ps[0][1]), sc(rest[1])); }
+  }
+}
+const CHART = { plotY: 0, axisY: 0, ox: 0, slot: 0 };
+// bar heights ease: they grow from the baseline left to right on entrance (or when the bar set changes),
+// and slide from their old height to the new one when a filter changes
+const BT = { n: -1, grow: undefined, from: null, to: null, cur: null, t0: 0, stag: 0, dur: 1, mode: 'grow', fkey: '' };
+function drawChart(x, y, w, V) {
+  const B = getBars(), n = B.bars.length;
+  let title;
+  if (B.mode === 'hourly') title = 'HOURLY · SINCE ' + WDL[dOf(B.bars[0].ts).getDay()].toUpperCase();
+  else if (B.mode === 'monthly') title = 'ALL TIME · BY MONTH';
+  else title = RANGE_TITLE[S.range];
+  let tx = put(x, y, title, C.muted, null, true);
+  if (B.mode !== 'monthly') {
+    const hiTot = sum(B.bars.filter(b => b.hi).map(b => b.total));
+    tx = put(tx + 3, y, fmtT(hiTot), C.bright, null, true); put(tx + 1, y, 'tokens', C.label);
+  }
+  const plotY = y + 2, plotH = 18, axisY = plotY + plotH;
+  const slot = B.bw + B.gap, ox = x;
+  Object.assign(CHART, { plotY, axisY, ox, slot });
+  const cur = S.cursor != null && S.cursor < n ? S.cursor : null;
+  if (cur != null) {
+    const cb = B.bars[cur];
+    const r = [[cb.long, C.bright, true], ['   ', C.dim], [fmtT(cb.total), C.accent2, true], [' tokens', C.label]];
+    segs(x + w - segLen(r), y, r);
+  }
+  const maxV = Math.max(...B.bars.map(b => b.total), 1), scale = plotH * 8 / (maxV * 1.04);
+  const tgt = B.bars.map(b => b.total * scale), fkey = [S.harness, S.range, S.device, S.view].join('|');
+  if (BT.n !== n || BT.grow !== AN.bars) {
+    const fresh = BT.grow !== AN.bars;   // a new entrance (load, tab switch) waits a beat; a new bar set (d, range) starts now
+    Object.assign(BT, { n, grow: AN.bars, from: tgt.map(() => 0), to: tgt.slice(), cur: tgt.map(() => 0), t0: !fresh ? NOWT : AN.bars == null ? -1e12 : AN.bars + 380, stag: (fresh ? 760 : 560) / n, dur: 560, mode: 'grow', fkey });
+  } else if (tgt.some((v, i) => Math.abs(v - BT.to[i]) > 0.02)) {
+    const filt = fkey !== BT.fkey;
+    Object.assign(BT, { from: BT.cur.slice(), to: tgt.slice(), t0: NOWT, stag: filt ? 300 / n : 0, dur: filt ? 540 : 320, mode: 'tween', fkey });
+  }
+  const tops = new Int32Array(n);
+  B.bars.forEach((b, i) => {
+    const p = REDUCED ? 1 : clamp((NOWT - BT.t0 - i * BT.stag) / BT.dur, 0, 1);
+    BT.cur[i] = BT.from[i] + (BT.to[i] - BT.from[i]) * (BT.mode === 'grow' ? ease(p) : easeIO(p));
+    const g = tgt[i] > 0 ? BT.cur[i] / tgt[i] : 0;
+    const bx = ox + i * slot; let acc = 0, prevE = 0; const parts = [];
+    for (const s of b.segs) { acc += s.v * scale * g; const e = Math.round(acc); let c = s.color; if (!b.hi) c = mix(c, C.bg, 0.66); if (i === cur) c = mix(c, '#FFFFFF', 0.22); parts.push({ e: e - prevE, color: c }); prevE = e; }
+    for (let c = 0; c < B.bw; c++) {
+      const sh = B.bw >= 3 ? (c === 0 ? 0.1 : c === B.bw - 1 ? -0.16 : 0) : 0;
+      const pp = sh === 0 ? parts : parts.map(p2 => ({ e: p2.e, color: sh > 0 ? mix(p2.color, '#FFFFFF', sh) : mix(p2.color, C.bg, -sh) }));
+      stackVS(bx + c, axisY - 1, plotH, pp);
+    }
+    tops[i] = axisY - Math.ceil(prevE / 8);
+    hit(bx, plotY, slot, plotH + 2, () => { S.cursor = i; });
+  });
+  // the bars form a skyline that fish swim behind (gaps included, so no slivers between bars)
+  for (let i = 0; i < n; i++) {
+    const bx = ox + i * slot; pane(bx, tops[i], B.bw, axisY - tops[i]);
+    if (B.gap) { const gt = i + 1 < n ? Math.max(tops[i], tops[i + 1]) : axisY; pane(bx + B.bw, gt, B.gap, axisY - gt); }
+  }
+  for (let i = x; i < x + w; i++) setc(i, axisY, '─', C.faint);
+  const occ = new Uint8Array(COLS);
+  const order = B.bars.map((b, i) => i).sort((a, b) => (B.bars[b].today ? 1 : 0) - (B.bars[a].today ? 1 : 0));
+  order.forEach(i => {
+    const b = B.bars[i];
+    if (!b.tick) return;
+    const cx = ox + i * slot + Math.floor((B.bw - 1) / 2);
+    let lx = b.today ? cx + Math.ceil(B.bw / 2) - b.tick.length : (B.mode === 'daily' ? cx - Math.floor(b.tick.length / 2) : ox + i * slot);
+    if (lx < x || lx + b.tick.length > x + w) return;
+    for (let k = lx - 1; k <= lx + b.tick.length; k++) if (occ[k]) return;
+    for (let k = lx - 1; k <= lx + b.tick.length; k++) occ[k] = 1;
+    put(lx, axisY + 1, b.tick, b.today ? C.accent2 : C.label);
+  });
+  // today's bar: a dot that breathes while tokens keep arriving
+  const tb = B.bars.findIndex(b => b.today);
+  if (tb >= 0 && B.mode !== 'monthly') {
+    const cx = ox + tb * slot + Math.floor((B.bw - 1) / 2);
+    let top = plotY; for (let r = axisY - 1; r >= plotY; r--) if (getch(cx, r) === ' ') { top = r; break; }
+    setc(cx, top, '•', mix(waterHex(cx, top), C.good, 0.3 + 0.7 * breathe(2200)));
+  }
+  if (cur != null) setc(ox + cur * slot + Math.floor((B.bw - 1) / 2), axisY, '▲', C.accent);
+  zoneFade(x, y, w, 1, enter(300, 550));
+  zoneFade(x, axisY + 1, w, 1, enter(1100, 600));
+}
+
+// ── right column: now, on a glass card ──
+function liveFiltered(ignoreDevice) {
+  return LIVES.filter(L => (S.harness === 'all' || L.s.harness === S.harness) && (ignoreDevice || S.device === 'all' || L.s.device === S.device));
+}
+function drawLive(x, y, w) {
+  const LS = liveFiltered();
+  segs(x, y, [['●', LS.length ? mix(C.good, cardBg(1, CARD.h), 0.6 * (1 - breathe(2600))) : C.dim], [' LIVE NOW', C.muted, true]]);
+  if (LS.length > 3) putR(x + w - 1, y, '+' + (LS.length - 3) + ' more', C.label);
+  if (!LS.length) {
+    put(x, y + 2, 'Nothing running' + (S.harness !== 'all' ? ' in ' + HBY[S.harness].name : '') + '.', C.muted);
+    const last = D.sessions.find(s => s.status !== 'live' && (S.harness === 'all' || s.harness === S.harness));
+    if (last) put(x, y + 3, 'Last: ' + trunc(last.title, w - 6), C.label);
+    put(x, y + 5, 'The tank is quiet: no fish for ' + (S.harness !== 'all' ? HBY[S.harness].name : 'this filter') + '.', C.label);
+    return;
+  }
+  LS.slice(0, 3).forEach((L, i) => {
+    const s = L.s, ry = y + 2 + i * 4, hc = HBY[s.harness].color;
+    if (L.bornAt && !REDUCED) {        // a session that just started glows in, then settles
+      const p = clamp((NOWT - L.bornAt) / 2600, 0, 1);
+      if (p < 1) for (let j = 0; j < 3; j++) fillBg(x - 2, ry + j, w + 3, 1, mix(cardBg(ry + j - CARD.y, CARD.h), hc, 0.18 * (1 - ease(p))));
+    }
+    const since = (NOWT - L.lastAt) / 1000, active = since < 4 && !REDUCED;
+    setc(x, ry, active ? SPIN[(frameNo() + i * 3) % 10] : '•', hc, null, true);
+    put(x + 2, ry, trunc(s.project, 20), C.bright, null, true);
+    putR(x + w - 1, ry, HNAME[s.harness], mix(hc, C.panel, 0.15));
+    put(x + 2, ry + 1, trunc(s.title, w - 2), C.muted);
+    const a = L.act, full = (a.tool === '←' ? '' : a.tool + ' ') + a.arg;
+    const typed = REDUCED ? full.length : Math.min(full.length, Math.floor((NOWT - L.actAt) / 1000 * 55));
+    const maxw = w - 4, shown = full.slice(0, typed);
+    setc(x + 2, ry + 2, '└', C.dim);
+    let ax = x + 4;
+    if (a.tool === '←') ax = put(ax, ry + 2, trunc(shown, maxw), C.label);
+    else { const tl = Math.min(shown.length, a.tool.length); ax = put(ax, ry + 2, shown.slice(0, tl), C.accent2, null, true); ax = put(ax, ry + 2, trunc(shown.slice(tl), maxw - tl), C.label); }
+    if (typed < full.length) setc(Math.min(ax, x + w - 1), ry + 2, '▌', C.accent);
+  });
+}
+function quotaColor(p) { return p >= 85 ? C.bad : p >= 70 ? C.warn : C.good; }
+function quotaUsed(q) { return q.usedPct + (q.account === 'work@acme' && q.window === '5h' ? Math.min(6, (LIVE.tok.claude || 0) / 4e8) : 0); }
+const WINNAME = { '5h': '5-hour', week: 'weekly', day: 'daily' };
+function resetWords(q) { const r = q.resetsIn; if (/^Mon/.test(r)) return 'resets Monday'; const m = r.match(/^(\d+)h/); return 'resets in ' + (m ? m[1] + 'h' : r); }
+function drawQuotas(x, y, w) {
+  put(x, y, 'QUOTAS', C.muted, null, true);
+  const qs = D.quotas.filter(q => S.harness === 'all' || q.harness === S.harness);
+  if (!qs.length) {
+    put(x, y + 2, 'No quota windows.', C.muted);
+    put(x, y + 3, HBY[S.harness].name + ' is billed per token.', C.label);
+    return;
+  }
+  const hot = qs.slice().sort((a, b) => quotaUsed(b) - quotaUsed(a))[0], hp = quotaUsed(hot), hc = quotaColor(hp);
+  const ps = String(Math.round(tw('qhead', hp, 1300, 500))), sw = smallWidth(ps);
+  drawSmall(x, y + 2, ps, mix(hc, '#FFFFFF', 0.3), mix(hc, '#05070B', 0.08));
+  put(x + sw + 1, y + 2, '%', mix(hc, '#FFFFFF', 0.2), null, true);
+  const tx = x + sw + 5;
+  put(tx, y + 3, hot.account + ' · ' + WINNAME[hot.window], C.bright, null, true);
+  put(tx, y + 4, resetWords(hot), C.label);
+  // every window as a half-height bar; colour says how close to the limit, no numbers
+  const accts = []; qs.forEach(q => { let a = accts.find(t => t.acc === q.account); if (!a) { a = { acc: q.account, qs: [] }; accts.push(a); } a.qs.push(q); });
+  accts.sort((a, b) => Math.max(...b.qs.map(quotaUsed)) - Math.max(...a.qs.map(quotaUsed)));
+  let ry = y + 7; const bx = x + 16, bw = w - 16;
+  accts.forEach((a, ai) => {
+    a.qs.forEach((q, k) => {
+      const u = quotaUsed(q), col = quotaColor(u), shown = tw('q:' + q.account + q.window, u, 900, 500 + ai * 110 + k * 60);
+      if (k === 0) put(x, ry, trunc(a.acc, 11), C.text);
+      put(x + 12, ry, q.window === 'week' ? 'wk' : q.window, C.label);
+      halfBar(bx, ry, bw, shown / 100, col, C.track);
+      ry++;
+    });
+    ry++;
+  });
+}
+function halfBar(x, y, w, frac, fg, track) { // lower-half bar with a half-cell tip; track drawn the same way
+  const tot = clamp(Math.round(frac * w * 2), 0, w * 2);
+  for (let i = 0; i < w; i++) {
+    const v = clamp(tot - i * 2, 0, 2);
+    setc(x + i, y, v === 1 ? '▖' : '▄', v ? fg : track);
+  }
+}
+function liveOnDevice(id) { return LIVES.some(L => L.s.device === id); }
+function drawSyncArt(x, y, w) {
+  const syncing = SYNC.syncingUntil > 0;
+  put(x, y, 'SYNC', C.muted, null, true);
+  if (syncing) putR(x + w - 1, y, 'syncing ' + SPIN[frameNo() % 10], C.accent2); else putR(x + w - 1, y, 'in sync', C.good);
+  const cx = x + 20, cy = y + 2;
+  const cloudCol = syncing ? C.accent2 : C.muted;
+  art(x + 10, cy, CLOUD_S, ch => /[A-Za-z]/.test(ch) ? (syncing ? C.bright : C.text) : cloudCol);
+  // connectors: a little tree from the cloud down to each device
+  const devX = [x + 6, x + 20, x + 34], ty = cy + 2; // ty = the cloud's bottom line
+  for (let i = devX[0]; i <= devX[2]; i++) {
+    const asleep = i > cx;
+    const ch = i === devX[0] || i === devX[2] ? '.' : i === cx ? '+' : (asleep && (i - cx) % 2 === 0 ? ' ' : '-');
+    setc(i, ty + 1, ch, asleep ? mix(C.dim, C.panel, 0.3) : C.dim);
+  }
+  const yb = ty + 5;   // devices (one-row screens) hang from the bus line
+  DEV.forEach((d, k) => {
+    const kind = d.id === 'win-desk' ? 'desktop' : 'laptop', frame = d.online ? (d.id === 'macbook' ? C.text : mix(DEVCOL[d.id], C.text, 0.35)) : mix(C.label, C.panel, 0.25);
+    const o = drawDevice(kind, devX[k], yb, kind === 'desktop' ? 9 : 7, 1, frame);
+    if (d.online) {
+      put(o.sx + 1, o.sy, '>', C.accent2, '#090C13', true);
+      if (liveOnDevice(d.id)) setc(o.sx + 3, o.sy, REDUCED ? '●' : SPIN[(frameNo() + k * 4) % 10], C.good, '#090C13');
+      else setc(o.sx + 3, o.sy, '_', mix('#090C13', C.accent2, 0.25 + 0.75 * breathe(1100)), '#090C13');
+    } else {
+      const zt = REDUCED ? 3 : Math.floor((NOWT - T0) / 700) % 4;
+      if (zt >= 1) setc(o.sx + 3, o.sy, 'z', C.warn, '#090C13');
+      if (zt >= 2) setc(o.sx + 5, o.sy, 'Z', C.warn, '#090C13');
+    }
+    putC(devX[k], yb + 1, d.id, d.online ? C.bright : C.muted, null, d.online);
+    const st = d.id === 'macbook' ? ['this device', C.accent2] : d.online ? ['synced', C.good] : ['asleep', C.warn];
+    putC(devX[k], yb + 2, st[0], st[1]);
+    hit(o.x, o.y, o.w, yb + 3 - o.y, () => setDevice(S.device === d.id ? 'all' : d.id));
+  });
+  // packets ride the tree up to the cloud while a sync runs
+  if (syncing && !REDUCED) {
+    const f = frameNo();
+    DEV.forEach((d, k) => {
+      if (!d.online) return;
+      const path = [[devX[k], ty + 1]];
+      if (devX[k] < cx) for (let i = devX[k] + 1; i <= cx; i++) path.push([i, ty + 1]);
+      else if (devX[k] > cx) for (let i = devX[k] - 1; i >= cx; i--) path.push([i, ty + 1]);
+      path.push([cx, ty]);
+      const L = path.length + 4;
+      for (const off of [0, Math.floor(L / 2)]) { const s = (f + off + k * 3) % L; if (s < path.length) setc(path[s][0], path[s][1], 'o', C.accent2, null, true); }
+    });
+  }
+}
+function drawNow() {
+  card(CARD.x, CARD.y, CARD.w, CARD.h);
+  drawLive(RCX, 4, RCW);
+  drawQuotas(RCX, 18, RCW);
+  drawSyncArt(RCX, 35, RCW);
+  zoneFade(CARD.x + 1, CARD.y + 1, CARD.w - 2, 13, enter(250, 550));
+  zoneFade(CARD.x + 1, 17, CARD.w - 2, 17, enter(420, 550));
+  zoneFade(CARD.x + 1, 34, CARD.w - 2, 13, enter(590, 550));
+}
+
+function drawDashboard() {
+  const V = view();
+  drawHero(LX, 3, V);
+  drawPie(V);
+  drawChart(LX, 21, LW, V);
+  drawNow();
+}
+
+// drill-in on Enter: the secondary numbers that left the dashboard
+function drillOverlay() {
+  const V = view();
+  dimAll();
+  const w = 70, h = 19, x = Math.floor((COLS - w) / 2) - 20, y = 12;
+  box(x, y, w, h, [[RANGE_TITLE[S.range], C.bright, true], [' · details', C.muted]], 'enter / esc close', { double: true, border: C.accent, bg: '#111829' });
+  const bg = '#111829';
+  const delta = (a, b, upBad) => { if (b == null || !b) return null; const p = (a - b) / b * 100; const up = p >= 0; return [(up ? '▲ ' : '▼ ') + Math.abs(p).toFixed(0) + '%', up ? (upBad ? C.warn : C.good) : (upBad ? C.good : C.bad)]; };
+  const rows = [['tokens', fmtT(V.total), delta(V.total, V.prevTotal)], ['cost', fmtC(V.cost), delta(V.cost, V.prevCost, true)], ['sessions', fmtInt(V.sessions), delta(V.sessions, V.prevSessions)], ['per day', fmtT(V.perDay), null]];
+  rows.forEach((r, i) => {
+    const ry = y + 2 + i;
+    put(x + 4, ry, r[0], C.muted, bg); putR(x + 26, ry, r[1], C.bright, bg, true);
+    if (r[2]) { put(x + 30, ry, r[2][0], r[2][1], bg, true); if (i === 0) put(x + 38, ry, 'vs the previous ' + (S.range === '24h' ? '24 hours' : S.range === 'all' ? 'period' : RANGE_DAYS[S.range] + ' days'), C.label, bg); }
+  });
+  const ratio = V.avg30Cost > 0 ? V.costToday / V.avg30Cost : 0;
+  put(x + 4, y + 8, 'COST TODAY', C.accent2, bg, true); putR(x + 26, y + 8, '$' + V.costToday.toFixed(2), C.bright, bg, true);
+  put(x + 30, y + 8, ratio.toFixed(1) + '× the 30-day daily average', ratio >= 1.5 ? C.warn : C.muted, bg);
+  const mtd = (function () { let t = 0; for (const k of V.keys) for (let di = ND - 4; di < ND - 1; di++) t += costOf(k, dayV(k, di)); return t + V.costToday; })();
+  put(x + 4, y + 9, 'DECEMBER', C.accent2, bg, true); putR(x + 26, y + 9, fmtC(mtd), C.bright, bg, true);
+  put(x + 30, y + 9, 'so far · on pace for ' + fmtC(mtd / 4 * 31), C.muted, bg);
+  put(x + 4, y + 11, 'TOP MODEL', C.accent2, bg, true);
+  const tm = V.models.filter(m => m.v > 0)[0];
+  if (tm) { putR(x + 26, y + 11, fmtT(tm.v), C.bright, bg, true); put(x + 30, y + 11, tm.id + ' · ' + fmtC(tm.cost), C.muted, bg); }
+  put(x + 4, y + 12, 'TOP PROJECT', C.accent2, bg, true);
+  const tp = V.projects[0];
+  if (tp) { putR(x + 26, y + 12, fmtT(tp.v), C.bright, bg, true); put(x + 30, y + 12, tp.id, C.muted, bg); }
+  put(x + 4, y + 14, 'More per model on 5 Models, per project on 6 Projects and', C.label, bg);
+  put(x + 4, y + 15, 'per session on 2 Sessions. Costs are estimates at list prices.', C.label, bg);
+  put(x + 4, y + 17, '← → on the chart inspects a single day.', C.label, bg);
+}
+
+// ───────────────────────────── other tabs ─────────────────────────────
+function sectionTitle(x, y, title, note) { const e = put(x, y, title, C.bright, null, true); if (note) put(e + 3, y, note, C.label); }
+function rangeWords() { return { '24h': 'the last 24 hours', '7d': 'the last 7 days', '30d': 'the last 30 days', '90d': 'the last 90 days', all: 'all time' }[S.range]; }
+function sessionsFiltered() {
+  const lim = { '24h': 1440, '7d': 10080, '30d': 43200, '90d': 129600, all: 1e9 }[S.range];
+  return D.sessions.filter(s => (S.harness === 'all' || s.harness === S.harness) && (S.device === 'all' || s.device === S.device) && s.startedMinAgo <= lim);
+}
+function liveOf(s) { return LIVES.find(L => L.s === s); }
+function drawSessionsTab() {
+  const list = sessionsFiltered();
+  if (S.sel >= list.length) S.sel = Math.max(0, list.length - 1);
+  const det = S.detail && list[S.sel];
+  const W = det ? 130 : COLS - 2;
+  const cx = det
+    ? { title: 17, tw: 30, project: 50, device: 64, started: 86, bar: 90, bw: 24, tok: 125 }
+    : { title: 17, tw: 40, project: 61, device: 77, started: 101, bar: 107, bw: 56, tok: 175 };
+  sectionTitle(3, 3, 'SESSIONS', list.length + ' in ' + rangeWords() + ' · newest first');
+  const hy = 5;
+  put(6, hy, 'harness', C.label); put(cx.title, hy, 'title', C.label); put(cx.project, hy, 'project', C.label); put(cx.device, hy, 'device', C.label);
+  putR(cx.started, hy, 'started', C.label); putR(cx.tok, hy, 'tokens', C.label);
+  const vis = 39, top = Math.max(0, Math.min(S.sel - 19, list.length - vis));
+  pane(1, 3, W - 1, 5 + Math.min(vis, list.length));   // the table is opaque to the fish
+  const tmax = Math.max(...list.map(s => s.tokens), 1);
+  list.slice(top, top + vis).forEach((s, k) => {
+    const i = top + k, ry = 7 + k, sel = i === S.sel, L = liveOf(s), hc = HBY[s.harness].color;
+    if (sel) { fillBg(1, ry, W - 2, 1, C.sel); setc(1, ry, '▌', C.accent); }
+    if (L) setc(3, ry, REDUCED ? '●' : SPIN[(frameNo() + k) % 10], hc, null, true); else setc(3, ry, '·', C.dim);
+    put(6, ry, HNAME[s.harness], hc, null, sel);
+    put(cx.title, ry, trunc(s.title, cx.tw), sel ? C.bright : C.text, null, sel);
+    put(cx.project, ry, trunc(s.project, 12), C.muted); put(cx.device, ry, s.device, C.label);
+    if (L) putR(cx.started, ry, 'live', C.good, null, true); else putR(cx.started, ry, fmtAgo(s.startedMinAgo), C.label);
+    const tk = L ? L.tokens : s.tokens;
+    lbar(cx.bar, ry, cx.bw, tk / tmax, mix(hc, C.bg, sel ? 0 : 0.2), C.faint);
+    putR(cx.tok, ry, fmtT(tk), sel ? C.bright : C.text, null, sel);
+    hit(1, ry, W - 2, 1, () => { if (S.sel === i) S.detail = !S.detail; S.sel = i; });
+  });
+  if (!list.length) putC(90, 20, 'no sessions match the filters', C.muted);
+  if (det) drawSessionDetail(SDET.x, list[S.sel]);
+  zoneFade(1, 3, W, 45, enter(150, 500));
+}
+const SDET = { x: 132, y: 3, w: 46, h: 45 };
+function drawSessionDetail(x, s) {
+  const L = liveOf(s), hc = HBY[s.harness].color, rnd = D.rng(hashStr(s.id));
+  card(SDET.x, SDET.y, SDET.w, SDET.h);
+  const ix = x + 3, iw = SDET.w - 6;
+  const words = s.title.split(' '); let line = '', ly = 3;
+  for (const wd of words) { if ((line + ' ' + wd).trim().length > iw) { put(ix, ly++, line.trim(), C.bright, null, true); line = ''; } line += ' ' + wd; }
+  put(ix, ly, line.trim(), C.bright, null, true);
+  segs(ix, 6, [['●', hc], [' ' + HBY[s.harness].name, hc, true], [' · ' + s.account, C.text]]);
+  put(ix, 7, s.project + ' · ' + s.device + ' · ' + shortModel(s.model), C.muted);
+  const dur = L ? s.startedMinAgo + (NOWT - T0) / 60000 : s.durationMin;
+  segs(ix, 8, [['started ' + fmtAgo(s.startedMinAgo) + ' · ran ' + fmtDur(dur) + ' · ', C.label], [L ? 'live' : 'done', L ? C.good : C.muted, true]]);
+  const tk = L ? L.tokens : s.tokens, cost = L ? L.cost : s.cost;
+  put(ix, 10, 'TOKENS', C.muted, null, true);
+  drawMid(ix, 11, fmtT(tk), C.bright, '#B9C3D4');
+  putR(ix + iw - 1, 11, '$' + cost.toFixed(2), C.accent2, null, true); putR(ix + iw - 1, 12, 'est. cost', C.label);
+  put(ix, 16, 'ACTIVITY', C.muted, null, true);
+  const pts = iw * 2, vals = []; let v = 0.5; for (let i = 0; i < pts; i++) { v = clamp(v + (rnd() - 0.5) * 0.35, 0.05, 1); vals.push(v * (i < 4 ? i / 4 : 1)); }
+  if (L) { const hh = L.hist.slice(-12); const hm = Math.max(...L.hist, 1); for (let i = 0; i < 12; i++) vals[pts - 12 + i] = 0.1 + hh[i] / hm * 0.9; }
+  brailleBlit(ix, 17, iw, 4, (dx, dy) => { const lv = vals[dx] * 15, fb = 15 - dy; if (Math.abs(fb - lv) < 0.8) return hc; if (fb < lv) return mix(hc, C.panel, 0.72); return null; }, cols => cols.includes(hc) ? hc : cols[0]);
+  put(ix, 21, 'start', C.label); putR(ix + iw - 1, 21, L ? 'now' : 'end', L ? C.good : C.label);
+  put(ix, 23, L ? 'LIVE STREAM' : 'FILES TOUCHED', C.muted, null, true);
+  if (L) {
+    L.log.slice(-6).forEach((e, i) => { const ry = 24 + i, ago = e.at ? Math.floor((NOWT - e.at) / 1000) : (-e.t); put(ix, ry, (ago < 60 ? ago + 's' : Math.floor(ago / 60) + 'm').padStart(3), C.label); put(ix + 4, ry, e.tool === '←' ? '←' : e.tool, C.accent2, null, true); put(ix + 4 + (e.tool === '←' ? 2 : e.tool.length + 1), ry, trunc(e.arg, iw - 6 - e.tool.length), C.muted); });
+  } else {
+    const files = ['src/queue/retry.ts', 'src/ws/client.ts', 'auth/passkeys.py', 'tests/e2e/checkout.spec.ts', 'README.md', 'pkg/ledger/ledger.go'];
+    for (let i = 0; i < 5; i++) { const f = files[(hashStr(s.id) + i * 3) % files.length]; put(ix, 24 + i, '·', C.dim); put(ix + 2, 24 + i, f, C.text); }
+  }
+  put(ix, 31, 'RESUME', C.muted, null, true);
+  fillBg(ix, 32, iw, 1, '#0A0E15'); put(ix + 1, 32, '$ ' + (s.harness === 'claude' ? 'claude --resume ' : s.harness + ' resume ') + s.id, C.text, '#0A0E15');
+  let kx = put(ix, 34, ' y ', C.bright, C.chip, true); kx = put(kx, 34, ' copy   ', C.muted);
+  kx = put(kx, 34, ' esc ', C.bright, C.chip, true); put(kx, 34, ' close', C.muted);
+}
+
+function accountDaily(a, di) { const ai = ACC.indexOf(a); return D.daily[di].byHarness[a.harness] * ACCW[a.id] * ACCN[ai][di] * devF(di); }
+function accountQuotas(a) { return D.quotas.filter(q => q.harness === a.harness && (a.label.startsWith(q.account) || q.account === a.label || (a.id === 'codex-plus' && q.account === 'codex plus') || (a.id === 'gem-free' && q.account === 'gemini free'))); }
+function accCardRect(i) { return [[3, 62, 121][i % 3], [3, 26][Math.floor(i / 3)], 55, 21]; }
+function drawAccountsTab() {
+  const accs = ACC.filter(a => S.harness === 'all' || a.harness === S.harness);
+  const cw = 55;
+  if (!accs.length) putC(90, 20, 'no accounts for this harness', C.muted);
+  accs.forEach((a, i) => {
+    const [x, y, , ch] = accCardRect(i), hc = HBY[a.harness].color;
+    card(x, y, cw, ch);
+    const ix = x + 3, iw = cw - 6;
+    segs(ix, y + 1, [['●', hc], [' ' + a.label, C.bright, true]]); putR(ix + iw - 1, y + 1, HBY[a.harness].name + ' · ' + a.plan, C.label);
+    const at = a.allTime * devAll() + (a.id === 'work' ? (LIVE.tok.claude || 0) * 0.7 : a.id === 'alex' ? (LIVE.tok.claude || 0) * 0.3 : 0);
+    const ts = fmtT(at);
+    drawMid(ix, y + 3, ts, mix(hc, '#FFFFFF', 0.1), mix(hc, C.panel, 0.15));
+    put(ix + midWidth(ts) + 3, y + 5, 'tokens, all time', C.label);
+    put(ix, y + 8, 'LAST 30 DAYS', C.muted, null, true);
+    const vals = []; for (let di = ND - 30; di < ND; di++) vals.push(accountDaily(a, di));
+    const vm = Math.max(...vals, 1), chH = 5, rev = ease(prog('growth', 1200, i * 90));
+    brailleBlit(ix, y + 9, iw, chH, (dx, dy) => {
+      if (dx / (iw * 2) > rev) return null;
+      const t = dx / (iw * 2 - 1) * 29, i0 = Math.floor(t), fr = t - i0, v = vals[i0] * (1 - fr) + (vals[Math.min(29, i0 + 1)] || 0) * fr;
+      const lv = v / vm * (chH * 4 - 1), fb = chH * 4 - 1 - dy;
+      if (Math.abs(fb - lv) < 0.7) return hc; if (fb < lv) return mix(hc, C.panel, 0.72); return null;
+    }, cols => cols.includes(hc) ? hc : cols[0]);
+    put(ix, y + 15, 'QUOTAS', C.muted, null, true);
+    const qs = accountQuotas(a);
+    if (!qs.length) put(ix, y + 17, 'none · billed per token', C.label);
+    qs.forEach((q, k) => {
+      const ry = y + 17 + k * 2, u = quotaUsed(q), col = quotaColor(u), f = u / 100 * ease(prog('gauges', 1000));
+      put(ix, ry, WINNAME[q.window], C.text);
+      halfBar(ix + 9, ry, iw - 15, f, col, C.track);
+      putR(ix + iw - 1, ry, Math.round(u) + '%', col, null, true);
+    });
+    zoneFade(x + 1, y + 1, cw - 2, ch - 2, enter(150 + i * 90, 500));
+  });
+}
+
+function drawDevicesTab() {
+  sectionTitle(3, 3, 'DEVICES', 'one database file per device in OneDrive/mntr · merged every 2 min · no server');
+  const syncing = SYNC.syncingUntil > 0;
+  const cx = 90, cy = 5;
+  art(cx - 17, cy, CLOUD_L, ch => /[A-Za-z/]/.test(ch) ? C.bright : (syncing ? C.accent2 : C.muted));
+  const devX = [30, 90, 150], ty = cy + 5, yb = ty + 10;
+  setc(cx, ty, '|', C.dim);
+  for (let i = devX[0]; i <= devX[2]; i++) {
+    const asleep = i > cx, ch = i === devX[0] || i === devX[2] ? '.' : i === cx ? '+' : (asleep && (i - cx) % 2 === 0 ? ' ' : '-');
+    setc(i, ty + 1, ch, asleep ? mix(C.dim, C.bg, 0.3) : C.dim);
+  }
+  for (let k = 0; k < 3; k++) for (let r = ty + 2; r <= ty + 2; r++) setc(devX[k], r, DEV[k].online ? '|' : ':', DEV[k].online ? C.dim : mix(C.dim, C.bg, 0.3));
+  const ago = id => { const a = (NOWT - SYNC.last[id]) / 1000; return a < 60 ? Math.floor(a) + 's' : Math.floor(a / 60) + 'm'; };
+  DEV.forEach((d, k) => {
+    const kind = d.id === 'win-desk' ? 'desktop' : 'laptop', col = DEVCOL[d.id];
+    const frame = d.online ? mix(col, C.text, 0.3) : C.dim, sel = S.device === d.id;
+    const o = drawDevice(kind, devX[k], yb, kind === 'desktop' ? 21 : 19, 4, sel ? C.accent2 : frame);
+    if (d.online) {
+      put(o.sx + 2, o.sy + 1, '>', C.accent2, '#090C13', true);
+      if (liveOnDevice(d.id)) { setc(o.sx + 4, o.sy + 1, REDUCED ? '●' : SPIN[(frameNo() + k * 4) % 10], C.good, '#090C13'); put(o.sx + 6, o.sy + 1, 'running', C.label, '#090C13'); }
+      else setc(o.sx + 4, o.sy + 1, blink(530) ? '_' : ' ', C.accent2, '#090C13');
+    } else {
+      const zt = REDUCED ? 3 : Math.floor((NOWT - T0) / 700) % 4;
+      if (zt >= 1) setc(o.sx + 8, o.sy + 2, 'z', C.warn, '#090C13');
+      if (zt >= 2) setc(o.sx + 10, o.sy + 1, 'z', C.warn, '#090C13');
+      if (zt >= 3) setc(o.sx + 12, o.sy, 'Z', C.warn, '#090C13');
+    }
+    const ny = yb + 2;
+    putC(devX[k], ny, d.id, sel ? C.accent2 : C.bright, null, true);
+    putC(devX[k], ny + 1, d.os, C.label);
+    const ts = fmtT(d.allTime + (LIVE.dev[d.id] ? (LIVE.dev[d.id].claude || 0) : 0));
+    drawMid(devX[k] - Math.floor(midWidth(ts) / 2), ny + 3, ts, d.online ? mix(col, '#FFFFFF', 0.2) : C.muted, d.online ? col : C.label);
+    const st = d.id === 'macbook' ? ['this device', C.accent2] : d.online ? ['synced ' + ago(d.id) + ' ago', C.good] : ['asleep · last sync 2h ago', C.warn];
+    putC(devX[k], ny + 7, st[0], st[1]);
+    hit(devX[k] - 12, o.y, 24, ny + 8 - o.y, () => setDevice(S.device === d.id ? 'all' : d.id));
+  });
+  if (!REDUCED) {
+    const f = frameNo(), sp = syncing ? 1 : 0.34;
+    DEV.forEach((d, k) => {
+      if (!d.online) return;
+      const path = [[devX[k], ty + 2], [devX[k], ty + 1]];
+      if (devX[k] < cx) for (let i = devX[k] + 1; i <= cx; i++) path.push([i, ty + 1]);
+      else if (devX[k] > cx) for (let i = devX[k] - 1; i >= cx; i--) path.push([i, ty + 1]);
+      path.push([cx, ty]);
+      const L = path.length + 10, s = Math.floor(f * sp + k * 17) % L;
+      if (s < path.length) setc(path[s][0], path[s][1], 'o', C.accent2, null, true);
+    });
+  }
+  // one chart: tokens per day by device
+  const py0 = 33;
+  sectionTitle(3, py0 - 2, 'TOKENS PER DAY BY DEVICE', 'last 30 days · v filters by device');
+  const keys = keysNow(), vals = [];
+  for (let di = ND - 30; di < ND; di++) { const tot = sum(keys.map(k => (isH(k) ? D.daily[di].byHarness[k] : MD[k][di]) + (di === ND - 1 ? (LIVE.tok[k] || 0) : 0))); vals.push(DEV.map((d, j) => tot * DEVW[di][j])); }
+  const mx = Math.max(...vals.map(sum)), ph = 12, scale = ph * 8 / (mx * 1.04), px = 4;
+  const el = AN.bars == null ? 1e9 : NOWT - AN.bars;
+  vals.forEach((v, i) => {
+    const g = REDUCED ? 1 : ease(clamp((el - i * 18) / 420, 0, 1)); let acc = 0, pe = 0; const parts = [];
+    DEV.forEach((d, j) => { const dim = S.device !== 'all' && S.device !== d.id; acc += v[j] * scale * g; const e = Math.round(acc); parts.push({ e: e - pe, color: dim ? mix(DEVCOL[d.id], C.bg, 0.7) : DEVCOL[d.id] }); pe = e; });
+    const bx = px + i * 5;
+    for (let c = 0; c < 4; c++) stackVS(bx + c, py0 + ph - 1, ph, c === 0 ? parts.map(q => ({ e: q.e, color: mix(q.color, '#FFFFFF', 0.08) })) : c === 3 ? parts.map(q => ({ e: q.e, color: mix(q.color, C.bg, 0.14) })) : parts);
+    const top = py0 + ph - Math.ceil(pe / 8); pane(bx, top, 5, py0 + ph - top);
+    if ((29 - i) % 14 === 0) putC(bx + 1, py0 + ph + 1, i === 29 ? 'today' : fmtShort(D.daily[ND - 30 + i].date), i === 29 ? C.accent2 : C.label);
+  });
+  for (let i = px; i < px + 149; i++) setc(i, py0 + ph, '─', C.faint);
+  DEV.slice().reverse().forEach((d, j) => { const ly = py0 + 3 + j * 2; put(158, ly, '■', DEVCOL[d.id]); put(160, ly, d.id, S.device === d.id ? C.bright : C.muted, null, S.device === d.id); });
+}
+
+function drawModelsTab() {
+  const V = view();
+  sectionTitle(3, 3, 'MODELS', 'ranked by tokens in ' + rangeWords() + ' · cost estimated at list prices');
+  put(3, 5, '#', C.label); put(6, 5, 'model', C.label); put(26, 5, 'harness', C.label); putR(157, 5, 'tokens', C.label); putR(173, 5, 'cost', C.label);
+  const ms = V.models.filter(m => m.v > 0), mx = ms.length ? ms[0].v : 1;
+  ms.slice(0, 10).forEach((m, i) => {
+    const ry = 7 + i, M = MBY[m.id], hc = HBY[M.harness].color;
+    put(3, ry, String(i + 1), C.label); put(6, ry, m.id, i < 3 ? C.bright : C.text, null, i < 3);
+    put(26, ry, '●', hc); put(28, ry, HNAME[M.harness], C.muted);
+    lbar(40, ry, 108, m.v / mx * ease(prog('bars', 800, i * 50)), m.color, C.faint);
+    putR(157, ry, fmtT(m.v), C.bright); putR(173, ry, fmtC(m.cost), C.muted);
+  });
+  if (!ms.length) putC(90, 10, 'no model activity in range', C.muted);
+  const top = ms.slice(0, 5), n = 60;
+  sectionTitle(3, 20, 'DAILY TOKENS · TOP 5', 'last 60 days');
+  const series = top.map(m => { const a = []; for (let di = ND - n; di < ND; di++) a.push(dayV(m.id, di)); return { id: m.id, color: m.color, a }; });
+  let lx = 60; series.forEach(s2 => { put(lx, 20, '━', s2.color); lx = put(lx + 2, 20, shortModel(s2.id), C.muted) + 3; });
+  const mxv = Math.max(1, ...series.map(s2 => Math.max(...s2.a)));
+  const nm = (function (v) { const e = Math.pow(10, Math.floor(Math.log10(v))), q = v / e; return [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].find(t => t >= q) * e; })(mxv * 1.03);
+  const cx0 = 10, cy0 = 23, cw = 166, chh = 22, DW = cw * 2, DH = chh * 4;
+  [0.5, 1].forEach(f => { const row = cy0 + Math.round((1 - f) * (chh - 1)); putR(cx0 - 2, row, fmtT(nm * f), C.label); for (let i = 0; i < cw; i++) setc(cx0 + i, row, '┈', C.grid); });
+  const buf = new Array(DW * DH).fill(null), rev = ease(prog('growth', 1400));
+  for (let si = series.length - 1; si >= 0; si--) {
+    const s2 = series[si]; let prevY = null;
+    for (let dx = 0; dx < DW * rev; dx++) {
+      const t = dx / (DW - 1) * (n - 1), i0 = Math.floor(t), fr = t - i0, v = s2.a[i0] * (1 - fr) + (s2.a[Math.min(n - 1, i0 + 1)]) * fr;
+      const yy = Math.round((1 - v / nm) * (DH - 1));
+      const a = prevY == null ? yy : prevY; for (let q = Math.min(a, yy); q <= Math.max(a, yy); q++) buf[q * DW + dx] = s2.color;
+      prevY = yy;
+    }
+  }
+  brailleBlit(cx0, cy0, cw, chh, (dx, dy) => buf[dy * DW + dx]);
+  for (let i = 0; i < cw; i++) setc(cx0 + i, cy0 + chh, '─', C.faint);
+  for (let k = 0; k < n; k += 14) { const di = ND - 1 - k, col = cx0 + Math.round((n - 1 - k) / (n - 1) * (cw - 1)); const lab = k === 0 ? 'today' : fmtShort(D.daily[di].date); (k === 0 ? putR : putC)(col, cy0 + chh + 1, lab, k === 0 ? C.accent2 : C.label); }
+}
+
+function squarify(items, X, Y, W, H) {
+  const out = []; let rect = { x: X, y: Y, w: W, h: H }; let rest = items.slice(); const total = sum(items.map(i => i.v)); const scale = W * H / total;
+  const worst = (row, short) => { const s = sum(row.map(r => r.v * scale)), side = s / short; return Math.max(...row.map(r => { const len = r.v * scale / side; return Math.max(side / len, len / side); })); };
+  while (rest.length) {
+    const short = Math.min(rect.w, rect.h); let row = [rest[0]], i = 1;
+    while (i < rest.length) { const nr = row.concat([rest[i]]); if (worst(nr, short) <= worst(row, short)) { row = nr; i++; } else break; }
+    const s = sum(row.map(r => r.v * scale)), side = s / short;
+    if (rect.w >= rect.h) { let yy = rect.y; for (const r of row) { const hh = r.v * scale / side; out.push(Object.assign({}, r, { x: rect.x, y: yy, w: side, h: hh })); yy += hh; } rect = { x: rect.x + side, y: rect.y, w: rect.w - side, h: rect.h }; }
+    else { let xx = rect.x; for (const r of row) { const ww = r.v * scale / side; out.push(Object.assign({}, r, { x: xx, y: rect.y, w: ww, h: side })); xx += ww; } rect = { x: rect.x, y: rect.y + side, w: rect.w, h: rect.h - side }; }
+    rest = rest.slice(row.length);
+  }
+  return out;
+}
+function drawProjectsTab() {
+  const V = view();
+  sectionTitle(3, 3, 'PROJECTS', 'area = tokens in ' + rangeWords());
+  segs(COLS - 30, 3, [['■', C.accent], [' growing   ', C.label], ['■', '#8292B0'], [' cooling', C.label]]);
+  const ps = V.projects.filter(p => p.v > 0), tot = sum(ps.map(p => p.v)) || 1;
+  const ax = 3, ay = 5, aw = 176, ah = 18;
+  const rects = squarify(ps.map(p => ({ p, v: p.v })), 0, 0, aw, ah * 2);
+  const g = ease(prog('donut', 900)), NEUT = '#242D42', COOL = '#8292B0';
+  rects.forEach((r, i) => {
+    const x0 = ax + Math.round(r.x), x1 = ax + Math.round(r.x + r.w) - 2, yy0 = Math.round(r.y), yy1 = Math.round(r.y + r.h) - 1;
+    const y0 = ay + Math.floor(yy0 / 2), w = x1 - x0 + 1; if (w < 2 || yy1 - yy0 < 1) return;
+    const share = r.p.v / tot, rev = REDUCED || g >= (i + 1) / rects.length * 0.9 + 0.05;
+    const t = r.p.trend, a7 = sum(t.slice(7, 13)), b7 = sum(t.slice(1, 7)) || 1, tr = (a7 - b7) / b7;
+    const bg = !rev ? C.bg : tr >= 0 ? mix(NEUT, C.accent, clamp(0.25 + tr * 1.6, 0.25, 0.85)) : mix(NEUT, COOL, clamp(0.25 - tr * 1.6, 0.25, 0.85));
+    halfBlit(x0, y0, w, Math.ceil((yy1 + 1) / 2) - Math.floor(yy0 / 2), (i2, py) => { const hy = Math.floor(yy0 / 2) * 2 + py; return hy >= yy0 && hy < yy1 ? bg : null; });
+    if (!rev) return;
+    const ty = y0 + (yy0 % 2 ? 1 : 0), rows = Math.floor((yy1 - (yy0 % 2 ? yy0 + 1 : yy0)) / 2);
+    if (rows >= 1) put(x0 + 1, ty + (rows >= 3 ? 1 : 0), trunc(r.p.id, w - 2), C.bright, bg, true);
+    if (rows >= 3 && w >= 6) put(x0 + 1, ty + 2, trunc(Math.round(share * 100) + '%', w - 2), mix(C.bright, bg, 0.3), bg);
+  });
+  pane(1, 4, 178, ah + 2);   // treemap and table are opaque to the fish
+  pane(1, 25, 178, 23);
+  sectionTitle(3, 25, 'DETAILS', 'split by ' + (S.harness === 'all' ? 'harness' : 'model'));
+  const hy = 27;
+  put(3, hy, 'project', C.label); put(17, hy, 'split', C.label); putR(132, hy, 'tokens', C.label); putR(146, hy, 'cost', C.label); putR(175, hy, 'last active', C.label);
+  ps.slice(0, 10).forEach((p, i) => {
+    const ry = 29 + i * 2, r2 = D.rng(hashStr(p.id));
+    put(3, ry, p.id, i < 3 ? C.bright : C.text, null, i < 3);
+    const parts = V.keys.map(k => ({ v: (p.byH[k] || 0) / (p.v || 1), color: keyColor(k) })).filter(q => q.v > 0).sort((a, b) => b.v - a.v);
+    stackH(17, ry, 100, parts.map(q => ({ v: q.v * p.v / ps[0].v, color: q.color })), null);
+    putR(132, ry, fmtT(p.v), C.bright); putR(146, ry, fmtC(sum(V.keys.map(k => costOf(k, p.byH[k] || 0)))), C.muted);
+    putR(175, ry, fmtAgo(2 + Math.floor(r2() * 600)), C.label);
+  });
+}
+
+// ───────────────────────────── overlays ─────────────────────────────
+function dimAll() { for (let i = 0; i < N; i++) { GF[i] = mix(GF[i], C.bg, 0.66); GB[i] = mix(GB[i], '#05070B', 0.5); } }
+function helpOverlay() {
+  dimAll();
+  const w = 84, h = 33, x = Math.floor((COLS - w) / 2), y = Math.floor((ROWS - h) / 2), bg = '#111829';
+  box(x, y, w, h, [['monitoring', C.accent, true], [' · keys', C.bright, true]], 'q / esc close', { double: true, border: C.accent, bg });
+  FIG.forEach((ln, r) => { for (let c = 0; c < ln.length; c++) if (ln[c] !== ' ') setc(x + 4 + c, y + 2 + r, ln[c], mix(C.accent2, C.accent, r / 4), bg, true); });
+  put(x + 36, y + 3, 'monitoring', C.bright, bg, true);
+  put(x + 36, y + 4, 'tokens, quotas and live sessions for every', C.muted, bg);
+  put(x + 36, y + 5, 'AI coding agent, account and device.', C.muted, bg);
+  const col = (cx, cy, title, rows) => { put(cx, cy, title, C.accent2, bg, true); rows.forEach(([k, d], i) => { put(cx, cy + 1 + i, k, C.bright, bg, true); put(cx + 11, cy + 1 + i, d, C.text, bg); }); };
+  col(x + 4, y + 9, 'NAVIGATE', [['1 - 6', 'switch tab'], ['tab', 'next tab'], ['click', 'tabs, chips, bars, legend'], ['?', 'toggle this help'], ['q  esc', 'close overlay / details']]);
+  col(x + 46, y + 9, 'FILTER', [['h  H', 'next / previous harness'], ['a', 'all harnesses'], ['t  T', 'next / previous range'], ['d', 'daily ⇄ hourly chart'], ['v', 'next device']]);
+  col(x + 4, y + 16, 'DASHBOARD', [['← →', 'inspect one bar'], ['enter', 'range details and cost'], ['', 'one harness splits by model']]);
+  col(x + 46, y + 16, 'SESSIONS', [['↑ ↓  j k', 'select session'], ['enter', 'open / close details'], ['y', 'copy resume command']]);
+  put(x + 4, y + 22, 'THE AQUARIUM', C.accent2, bg, true);
+  put(x + 4, y + 23, 'Each coloured fish is a live session, in its harness colour. It swims faster', C.muted, bg);
+  put(x + 4, y + 24, 'while the session is busy, lets out a bubble per response and grows with its', C.muted, bg);
+  put(x + 4, y + 25, 'tokens. A new session swims in from the left. Filters empty the tank.', C.muted, bg);
+  put(x + 4, y + 27, 'One character per cell with fg, bg and bold: ASCII fish, ▀ half blocks for', C.label, bg);
+  put(x + 4, y + 28, 'the anti-aliased pie, eighth blocks for bars, braille and box drawing.', C.label, bg);
+  put(x + 4, y + 30, 'All data is made up. Live activity is simulated from the shared demo feed.', C.label, bg);
+}
+let toast = null;
+function drawToast() {
+  if (!toast || NOWT > toast.until) { toast = null; return; }
+  const w = toast.text.length + 6, x = COLS - w - 2, y = ROWS - 5;
+  box(x, y, w, 3, null, null, { border: C.accent, bg: '#141B2C' });
+  put(x + 2, y + 1, '●', C.accent); put(x + 4, y + 1, toast.text, C.text, '#141B2C');
+}
+
+// ───────────────────────────── actions ─────────────────────────────
+// filters re-sweep the pie and refill the gauges; the bars ease from their old heights to the new ones
+function filtersChanged() { kick('donut'); kick('growth'); kick('gauges'); S.cursor = null; S.focusSlice = null; VCACHE = null; BCACHE = null; }
+function setTab(i) { if (S.tab !== i) { S.tab = i; S.drill = false; kick('bars'); kick('growth'); kick('donut'); kick('gauges'); } }
+function setHarness(h) { if (S.harness !== h) { S.harness = h; filtersChanged(); } }
+function cycleHarness(d) { const i = FILTER_ORDER.indexOf(S.harness); setHarness(FILTER_ORDER[(i + d + FILTER_ORDER.length) % FILTER_ORDER.length]); }
+function setRange(r) { if (S.range !== r) { S.range = r; filtersChanged(); } }
+function cycleRange(d) { const i = RANGES.indexOf(S.range); setRange(RANGES[(i + d + RANGES.length) % RANGES.length]); }
+function setView(v) { if (S.view !== v) { S.view = v; S.cursor = null; BCACHE = null; } }
+function setDevice(d) { if (S.device !== d) { S.device = d; filtersChanged(); } }
+function cycleDevice() { const opts = ['all'].concat(DEVID); setDevice(opts[(opts.indexOf(S.device) + 1) % opts.length]); }
+function showToast(t) { toast = { text: t, until: NOWT + 2600 }; }
+
+window.addEventListener('keydown', e => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  const k = e.key; let handled = true;
+  if (S.help && k !== '?') { if (k === 'q' || k === 'Escape') S.help = false; else handled = false; }
+  else switch (k) {
+    case '1': case '2': case '3': case '4': case '5': case '6': setTab(+k - 1); break;
+    case 'Tab': setTab((S.tab + (e.shiftKey ? 5 : 1)) % 6); break;
+    case 'h': cycleHarness(1); break;
+    case 'H': cycleHarness(-1); break;
+    case 'a': setHarness('all'); break;
+    case 't': cycleRange(1); break;
+    case 'T': cycleRange(-1); break;
+    case 'd': setView(S.view === 'daily' ? 'hourly' : 'daily'); break;
+    case 'v': cycleDevice(); break;
+    case '?': S.help = !S.help; break;
+    case 'Escape': case 'q':
+      if (S.tab === 0 && S.drill) S.drill = false;
+      else if (S.tab === 0 && S.cursor != null) S.cursor = null;
+      else if (S.tab === 1 && S.detail) S.detail = false;
+      else showToast(k === 'q' ? 'q quits mntr · disabled in this mockup' : 'nothing to close');
+      break;
+    case 'ArrowLeft': if (S.tab === 0) { const n = getBars().bars.length; S.cursor = Math.max(0, (S.cursor == null ? n : S.cursor) - 1); } break;
+    case 'ArrowRight': if (S.tab === 0) { const n = getBars().bars.length; S.cursor = Math.min(n - 1, (S.cursor == null ? n - 2 : S.cursor) + 1); } break;
+    case 'ArrowUp': case 'k': if (S.tab === 1) S.sel = Math.max(0, S.sel - 1); break;
+    case 'ArrowDown': case 'j': if (S.tab === 1) S.sel = Math.min(sessionsFiltered().length - 1, S.sel + 1); break;
+    case 'Enter': if (S.tab === 1) S.detail = !S.detail; else if (S.tab === 0) S.drill = !S.drill; break;
+    case 'y': if (S.tab === 1) showToast('copied: claude --resume ' + (sessionsFiltered()[S.sel] || {}).id); break;
+    default: handled = false;
+  }
+  if (handled) { e.preventDefault(); frame(true); }
+});
+function cellAt(e) { const r = cv.getBoundingClientRect(); return [Math.floor((e.clientX - r.left) / r.width * COLS), Math.floor((e.clientY - r.top) / r.height * ROWS)]; }
+cv.addEventListener('mousedown', e => {
+  const [cx, cy] = cellAt(e);
+  if (S.help) { S.help = false; frame(true); return; }
+  if (S.drill) { S.drill = false; frame(true); return; }
+  for (let i = HITS.length - 1; i >= 0; i--) { const [x, y, w, h, fn] = HITS[i]; if (cx >= x && cx < x + w && cy >= y && cy < y + h) { fn(cx - x, cy - y); frame(true); return; } }
+});
+cv.addEventListener('mousemove', e => { const [cx, cy] = cellAt(e); cv.style.cursor = HITS.some(([x, y, w, h]) => cx >= x && cx < x + w && cy >= y && cy < y + h) ? 'pointer' : 'default'; });
+
+// ───────────────────────────── main loop ─────────────────────────────
+// drop shadows of this tab's glass cards are baked into the water colour before anything is drawn
+function setShadows() {
+  SHADE.fill(1);
+  if (S.tab === 0) cardShadow(CARD.x, CARD.y, CARD.w, CARD.h);
+  if (S.tab === 1 && S.detail && sessionsFiltered()[S.sel]) cardShadow(SDET.x, SDET.y, SDET.w, SDET.h);
+  if (S.tab === 2) ACC.filter(a => S.harness === 'all' || a.harness === S.harness).forEach((a, i) => { const r = accCardRect(i); cardShadow(r[0], r[1], r[2], r[3]); });
+}
+function draw() {
+  setShadows();
+  clearAll();
+  MARK = 1;
+  topBar(); filterBar();
+  [drawDashboard, drawSessionsTab, drawAccountsTab, drawDevicesTab, drawModelsTab, drawProjectsTab][S.tab]();
+  keyHints();
+  MARK = 0;
+  drawAquarium();          // behind everything: only fills cells the data left empty
+  MARK = 1;
+  if (S.tab === 0 && S.drill) drillOverlay();
+  if (S.help) helpOverlay();
+  drawToast();
+}
+function frame() { FRAMEN++; step(performance.now()); ambStep(); draw(); present(); }
+// URL params: ?tab=sessions&harness=claude&range=7d&view=hourly&device=win-desk&help=1&sel=3&detail=1 (also accepted in the #hash)
+function readParams() {
+  const P = new URLSearchParams(location.search + '&' + location.hash.replace(/^#/, ''));
+  const tab = (P.get('tab') || '').toLowerCase(); const ti = TABS.findIndex(t => t.toLowerCase() === tab); if (ti >= 0) S.tab = ti; else if (/^[1-6]$/.test(tab)) S.tab = +tab - 1;
+  const h = P.get('harness'); if (h && FILTER_ORDER.includes(h)) S.harness = h;
+  const r = P.get('range'); if (r && RANGES.includes(r)) S.range = r;
+  const v = P.get('view'); if (v === 'hourly' || v === 'daily') S.view = v;
+  const d = P.get('device'); if (d && DEVID.includes(d)) S.device = d;
+  if (P.get('help') === '1') S.help = true;
+  if (P.get('sel')) { S.sel = +P.get('sel') || 0; S.detail = true; }
+  if (P.get('detail') === '1') { if (S.tab === 0) S.drill = true; else S.detail = true; }
+}
+readParams();
+window.addEventListener('hashchange', () => { readParams(); filtersChanged(); frame(); });
+layout();
+NOWT = performance.now();
+['donut', 'bars', 'growth', 'gauges'].forEach(kick);
+window.addEventListener('resize', () => { layout(); frame(); });
+frame();
+if (!REDUCED) setInterval(frame, 1000 / FPS);
+cv.focus();
+})();
+</script>
+</body>
+</html>

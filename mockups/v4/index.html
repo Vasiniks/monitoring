@@ -18,6 +18,8 @@
 </style></head><body>
 <h1><b>mntr</b> · mockups</h1>
 <p class="sub">Five directions for the TUI, drawn as real terminal character grids. Demo data only. Click one to open it full size, then press <code>?</code> for its keys.</p>
+<h2 class="sec">Round 3 · stylish</h2>
+<div class="grid" id="g3"></div>
 <h2 class="sec">Round 2 · A, decluttered</h2>
 <div class="grid" id="g2"></div>
 <h2 class="sec">Round 1 · five directions</h2>
@@ -40,6 +42,11 @@ const card = ([d, t, s, by]) =>
   `<a class="card" href="${d}/"><div class="thumb"><iframe src="${d}/" loading="lazy" tabindex="-1"></iframe></div>
    <div class="meta"><div><h2>${t}</h2><span>${s}</span></div><span class="by">${by}</span></div></a>`;
 document.getElementById('g2').innerHTML = M2.map(card).join('');
+const M3 = [
+  ['s-aquarium', 'Aquarium', 'fish for live sessions, bubbles, seaweed, new pie', 'Opus 5.5'],
+  ['s-rain', 'Rain', 'rain that follows the token rate, ripples, new pie', 'Opus 5.5'],
+];
+document.getElementById('g3').innerHTML = M3.map(card).join('');
 document.getElementById('g').innerHTML = M.map(([d, t, s, by]) =>
   `<a class="card" href="${d}/"><div class="thumb"><iframe src="${d}/" loading="lazy" tabindex="-1"></iframe></div>
    <div class="meta"><div><h2>${t}</h2><span>${s}</span></div><span class="by">${by}</span></div></a>`).join('');
