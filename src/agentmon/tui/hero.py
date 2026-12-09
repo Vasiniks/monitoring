@@ -15,21 +15,29 @@ from .palette import C, mix
 
 # ── the text ──
 
-_UNITS = ((10**9, "B"), (10**6, "M"), (10**3, "K"))
+# The mockup's odoFormat: from how many tokens, the unit's size, its letter, the decimals shown.
+_BANDS = (
+    (10**9, 10**9, "B", 2),      # 48.71B, 4.87B
+    (10**8, 10**6, "M", 0),      # 912M
+    (10**7, 10**6, "M", 1),      # 91.2M
+    (0, 10**6, "M", 2),          # 9.12M, 0.45M
+)
 
 
 def hero_text(tokens: int | None) -> str:
-    """The number as the hero shows it: two decimals and a unit, ``48.71B``; ``0`` for nothing.
+    """The number as the hero shows it: about three figures and a unit, ``48.71B``; ``0`` for nothing.
 
-    Cut, not rounded, like an odometer: a figure shows only once it is reached. Under a
-    thousand the count stands as it is.
+    Cut, not rounded, like an odometer: a figure shows only once it is reached, so 99.96M is
+    ``99.9M`` and never ``100.0M``.
     """
     t = max(0, int(tokens or 0))
-    for div, unit in _UNITS:
-        if t >= div:
-            whole, cents = divmod(t * 100 // div, 100)
-            return f"{whole}.{cents:02d}{unit}"
-    return str(t)
+    if not t:
+        return "0"
+    for floor, div, unit, dec in _BANDS:
+        if t >= floor:
+            break
+    whole, frac = divmod(t * 10**dec // div, 10**dec)
+    return f"{whole}.{frac:0{dec}d}{unit}" if dec else f"{whole}{unit}"
 
 
 # ── the block font ──
@@ -120,12 +128,12 @@ def _draw_block(buf: Buffer, x: int, y: int, pix: tuple[tuple[int, ...], ...], r
 
 # ── the line font ──
 
-# The digits, the point and B are LINES of scripts/glyphcheck.py (tests keep the two alike).
+# The digits, the point and B are LINES of scripts/glyphcheck.py (tests keep the two alike); M is new.
 LINES: dict[str, tuple[str, str, str]] = {
     "0": ("┏━┓", "┃ ┃", "┗━┛"), "1": ("╺┓ ", " ┃ ", "╺┻╸"), "2": ("╺━┓", "┏━┛", "┗━╸"), "3": ("╺━┓", " ━┫", "╺━┛"),
     "4": ("╻ ╻", "┗━┫", "  ╹"), "5": ("┏━╸", "┗━┓", "╺━┛"), "6": ("┏━╸", "┣━┓", "┗━┛"), "7": ("╺━┓", "  ┃", "  ╹"),
     "8": ("┏━┓", "┣━┫", "┗━┛"), "9": ("┏━┓", "┗━┫", "╺━┛"), ".": (" ", " ", "•"), "B": ("┳━┓", "┣━┫", "┻━┛"),
-    "M": ("┏┳┓", "┃╹┃", "╹ ╹"), "K": ("╻┏╸", "┣┻┓", "╹ ╹"),
+    "M": ("┏┳┓", "┃╹┃", "╹ ╹"),
 }
 _LINE_ROWS = 3
 

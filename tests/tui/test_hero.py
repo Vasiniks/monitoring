@@ -17,23 +17,33 @@ def test_hero_text():
     assert hero_text(48_712_000_000) == "48.71B" and hero_text(0) == "0"
 
 
+# The bands of the mockup's odoFormat (index.html lines 727-733), each with both of its ends.
 @pytest.mark.parametrize("tokens,want", [
-    (1, "1"), (999, "999"),
-    (1_000, "1.00K"), (56_789, "56.78K"),
-    (1_000_000, "1.00M"), (912_400_000, "912.40M"),
-    (999_999_999, "999.99M"),               # counts up like an odometer: never shown before it is reached
-    (1_000_000_000, "1.00B"), (48_719_999_999, "48.71B"),
-    (1_234_560_000_000, "1234.56B"),
+    # under 10M: M, two decimals
+    (1, "0.00M"), (9_999, "0.00M"), (10_000, "0.01M"), (450_000, "0.45M"), (999_999, "0.99M"),
+    (1_000_000, "1.00M"), (9_120_000, "9.12M"), (9_999_999, "9.99M"),
+    # from 10M: M, one decimal
+    (10_000_000, "10.0M"), (91_200_000, "91.2M"), (99_960_000, "99.9M"), (99_999_999, "99.9M"),
+    # from 100M: M, no decimals
+    (100_000_000, "100M"), (912_400_000, "912M"), (999_500_000, "999M"), (999_999_999, "999M"),
+    # from 1B: B, two decimals
+    (1_000_000_000, "1.00B"), (4_870_000_000, "4.87B"), (9_999_999_999, "9.99B"),
+    (10_000_000_000, "10.00B"), (48_719_999_999, "48.71B"), (99_999_999_999, "99.99B"),
+    (123_456_000_000, "123.45B"),            # past the mockup's four digits: nothing is dropped
     (-5, "0"), (None, "0"), (2_500_000.0, "2.50M"),
 ])
-def test_hero_text_units_and_two_decimals(tokens, want):
+def test_hero_text_follows_the_mockups_bands(tokens, want):
     assert hero_text(tokens) == want
 
 
+def test_hero_text_has_no_thousands_unit():
+    assert all(hero_text(n).endswith("M") for n in (1, 999, 1_000, 56_789, 999_999))
+
+
 def test_every_character_of_a_hero_text_has_a_glyph_in_both_fonts():
-    chars = set("".join(hero_text(n) for n in (0, 7, 1234, 5_678_901, 23_456_789_012, 10**13)))
-    assert chars | set("0123456789.BMK") <= set(BLOCKS)
-    assert chars | set("0123456789.BMK") <= set(LINES)
+    chars = set("".join(hero_text(n) for n in (0, 7, 5_678_901, 98_789_012, 345_678_901, 23_456_789_012, 10**13)))
+    assert chars == set("0123456789.BM")
+    assert chars <= set(BLOCKS) and chars <= set(LINES)
 
 
 # ── the block font ──
@@ -136,7 +146,7 @@ def test_block_sizes():
 
 
 @pytest.mark.parametrize("font", ["blocks", "lines"])
-@pytest.mark.parametrize("text", ["0", "7", "48.71B", "912.40M", "1.00K", "1234.56B", ""])
+@pytest.mark.parametrize("text", ["0", "7", "48.71B", "912M", "91.2M", "0.45M", "1234.56B", ""])
 def test_draw_returns_the_width_of_hero_size_and_stays_inside_it(text, font):
     w, h = hero_size(text, font)
     b = Buffer(w + 6, h + 4)
@@ -270,8 +280,8 @@ def test_digit_flash_is_still_at_the_start_and_after_180ms():
 
 
 def test_digit_flash_eases_out():
-    f = DigitFlash(); f.update("1.00K", 0.0); f.update("1.01K", 10.0)
-    seen = [f.update("1.01K", 10.0 + ms / 1000)[3] for ms in (0, 45, 90, 135, 180)]
+    f = DigitFlash(); f.update("1.00M", 0.0); f.update("1.01M", 10.0)
+    seen = [f.update("1.01M", 10.0 + ms / 1000)[3] for ms in (0, 45, 90, 135, 180)]
     assert seen == sorted(seen, reverse=True) and seen[0] == pytest.approx(1.0) and seen[-1] == pytest.approx(0.0)
     assert seen[2] == pytest.approx(0.125)                 # 1 - (1 - (1 - p)^3) at half time
     assert seen[0] - seen[1] > seen[3] - seen[4]           # fast first, then settling
@@ -284,7 +294,7 @@ def test_digit_flash_every_changed_character():
 
 
 def test_digit_flash_a_new_length_or_key_starts_still():
-    f = DigitFlash(); f.update("999.99M", 0.0)
+    f = DigitFlash(); f.update("999M", 0.0)
     assert f.update("1.00B", 1.0) == [0.0] * 5              # the number was laid out anew: no flash
     f.update("1.00B", 2.0, key="all")
     assert f.update("7.31B", 3.0, key="claude") == [0.0] * 5  # another filter, another number
@@ -324,7 +334,7 @@ def test_line_glyphs_are_three_rows_of_one_width():
 
 
 def test_line_font_digits_fg0_unit_accent():
-    b, w = drawn("912.40M", "lines")
+    b, w = drawn("91.2M", "lines")
     uw = hero_size("M", "lines")[0]
     unit = {b.get(x, y).fg for y in range(3) for x in range(w - uw, w) if b.get(x, y).ch.strip()}
     rest = {b.get(x, y).fg for y in range(3) for x in range(w - uw) if b.get(x, y).ch.strip()}
