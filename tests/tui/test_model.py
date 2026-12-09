@@ -1,0 +1,75 @@
+import time
+from dataclasses import dataclass
+
+from agentmon.demo import build_demo_store
+from agentmon.query import Filters, Query
+from agentmon.store import Store
+from agentmon.tui.model import LiveTracker, ViewModel, build_view_model
+
+
+@dataclass
+class St:
+    view: str = "daily"
+    device: str = "all"
+    search: str = ""
+    metric: str = "tokens"
+
+    def filters(self):
+        return Filters.for_range("30d")
+
+
+def test_demo_view_model():
+    store, live = build_demo_store()
+    q = Query(store.reader())
+    vm = build_view_model(q, St(), live, LiveTracker(), True)
+    assert isinstance(vm, ViewModel) and vm.demo
+    assert vm.alltime["tokens"] > 0 and len(vm.daily) == 385
+    assert vm.ring_items and vm.ring_items[0][1] >= vm.ring_items[-1][1]
+    assert len(vm.live) == 3 and vm.models["rows"] and vm.sessions and vm.projects and vm.accounts
+    assert max(x["used_pct"] for x in vm.quotas) >= 90
+    assert {"account", "window", "used_pct", "resets_at"} <= set(vm.quotas[0])
+    me = vm.devices[0]
+    assert me["name"] == "macbook" and me["os"] == "macOS" and me["state"] == "this device" and me["ago"] == "now"
+    assert {d["os"] for d in vm.devices[1:]} == {"Windows"}
+    assert {d["state"] for d in vm.devices[1:]} == {"synced", "asleep"}
+    assert vm.tokens_per_min == 0
+
+
+def test_device_filter_search_metric(tmp_path):
+    store, live = build_demo_store()
+    q = Query(store.reader())
+    a = build_view_model(q, St(), live, LiveTracker(), True)
+    b = build_view_model(q, St(device="win-desk"), live, LiveTracker(), True)
+    assert 0 < sum(r["tokens"] for r in b.models["rows"]) < sum(r["tokens"] for r in a.models["rows"])
+    c = build_view_model(q, St(metric="sessions"), live, LiveTracker(), True)
+    assert c.models["rows"][0]["peak"] >= 1
+    s = build_view_model(q, St(search="zzz-no-match"), live, LiveTracker(), True)
+    assert s.sessions == []
+
+
+def test_device_ago_and_states(tmp_path):
+    st = Store(tmp_path / "t.sqlite", device_id="me")
+    now = time.time()
+    rows = [("a", "synced", now - 120), ("b", "synced", now - 3 * 3600), ("c", "asleep", now - 2 * 86400),
+            ("d", "unreachable", None), ("e", "synced", now - 5 * 86400)]
+    for i, s, lp in rows:
+        st.conn.execute("INSERT INTO devices(id,name,os,state,last_pull) VALUES(?,?,?,?,?)",
+                        (i, i, {"a": "darwin", "b": "windows", "c": "linux"}.get(i, "Linux"), s, lp))
+    st.commit()
+    vm = build_view_model(Query(st.reader()), St(), {}, LiveTracker(), False)
+    by = {d["id"]: d for d in vm.devices}
+    assert by[""]["state"] == "this device" and by[""]["ago"] == "now" and not vm.demo
+    assert (by["a"]["state"], by["a"]["ago"], by["a"]["os"]) == ("synced", "2m ago", "macOS")
+    assert (by["b"]["state"], by["b"]["ago"], by["b"]["os"]) == ("unreachable", "3h ago", "Windows")
+    assert (by["c"]["state"], by["c"]["ago"]) == ("asleep", "2d ago")
+    assert (by["d"]["state"], by["d"]["ago"]) == ("unreachable", "–")
+    assert by["e"]["state"] == "unreachable" and by["e"]["ago"] == "5d ago"
+
+
+def test_tracker_ema_decays():
+    t = LiveTracker()
+    t.update({"a": 0}, 0.0)
+    t.update({"a": 6000}, 10.0)
+    hi = t.per_min
+    t.update({"a": 6000}, 130.0)
+    assert 0 < t.per_min < hi

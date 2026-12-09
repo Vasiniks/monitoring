@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import sqlite3
 import time
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 from .store import hour_of
 
@@ -26,7 +27,9 @@ class Filters:
     accounts: frozenset[str] | None = None
     models: frozenset[str] | None = None
     projects: frozenset[str] | None = None
+    devices: frozenset[str] | None = None  # "" is this device
     search: str = ""
+    metric: str = "tokens"
 
     @classmethod
     def for_range(cls, r: str, **kw) -> "Filters":
@@ -58,7 +61,7 @@ class Filters:
     @property
     def active_count(self) -> int:
         return sum(
-            1 for v in (self.harnesses, self.accounts, self.models, self.projects) if v
+            1 for v in (self.harnesses, self.accounts, self.models, self.projects, self.devices) if v
         ) + (1 if self.search else 0)
 
 
@@ -145,7 +148,8 @@ class Query:
         if f.until:
             c.append(f"{alias}.hour < ?")
             p.append(f.until)
-        for attr, col in (("harnesses", "harness"), ("accounts", "account"), ("models", "model")):
+        for attr, col in (("harnesses", "harness"), ("accounts", "account"), ("models", "model"),
+                          ("devices", "device")):
             vals = getattr(f, attr)
             if vals is not None:
                 c.append(f"{alias}.{col} IN ({','.join('?' * len(vals))})")
@@ -165,6 +169,9 @@ class Query:
         if f.projects is not None:
             c.append(f"{alias}.project IN ({','.join('?' * len(f.projects))})")
             p += sorted(f.projects)
+        if f.devices is not None:
+            c.append(f"{alias}.device IN ({','.join('?' * len(f.devices))})")
+            p += sorted(f.devices)
         if f.search:
             like = f"%{f.search}%"
             c.append(
@@ -210,7 +217,8 @@ class Query:
             p,
         ).fetchall()
 
-    def top(self, f: Filters, dim: str, limit: int = 10, metric: str = "tokens") -> list[dict]:
+    def top(self, f: Filters, dim: str, limit: int = 10, metric: str | None = None) -> list[dict]:
+        metric = metric or f.metric
         w, p = self._usage_where(f)
         if dim == "project":
             key = "s.project"
@@ -347,6 +355,8 @@ class Query:
                     quota = json.loads(m["quota"])
                 except ValueError:
                     quota = None
+                if not isinstance(quota, dict):
+                    quota = None
             out.append({
                 "key": k,
                 "harness": k.split(":", 1)[0],
@@ -365,6 +375,156 @@ class Query:
                 "selected": f.accounts is None or k in f.accounts,
             })
         out.sort(key=lambda a: (-(a["tokens"] or 0), -(a["last"] or 0), a["label"]))
+        return out
+
+    # ---- r6 views ---------------------------------------------------------
+    def alltime(self, f: Filters) -> dict:
+        """All-time token totals; ignores the range, respects the other filters."""
+        w, p = self._usage_where(replace(f, since=None, until=None))
+        rows = self.conn.execute(
+            f"SELECT u.harness h, sum({TOKENS_SQL}) t, min(u.hour) first FROM usage u WHERE {w} GROUP BY u.harness", p
+        ).fetchall()
+        by = {r["h"]: r["t"] or 0 for r in rows}
+        firsts = [r["first"] for r in rows if r["first"] is not None]
+        return {"tokens": sum(by.values()), "by_harness": by, "first": float(min(firsts)) if firsts else None}
+
+    def _bucketed(self, f: Filters, lo: float, hi: float, step: str) -> tuple:
+        """metric value per (key, bin start) for hours in [lo, hi); the range is ignored."""
+        w, p = self._usage_where(replace(f, since=None, until=None))
+        w += " AND u.hour >= ? AND u.hour < ?"
+        p = p + [lo, hi]
+        metric = f.metric
+        if metric == "sessions":
+            sql = f"SELECT DISTINCT u.hour h, u.uid k FROM usage u WHERE {w}"
+        else:
+            col = {"cost": "sum(u.cost)", "output": "sum(u.output)"}.get(metric, f"sum({TOKENS_SQL})")
+            sql = f"SELECT u.hour h, {col} v FROM usage u WHERE {w} GROUP BY u.hour"
+        return metric, self.conn.execute(sql, p).fetchall()
+
+    def daily(self, f: Filters, days: int, now: float | None = None) -> list[tuple[date, int]]:
+        """Metric per local calendar day, oldest first, exactly ``days`` items, the last one today."""
+        today = datetime.fromtimestamp(now if now is not None else time.time()).date()
+        first = today - timedelta(days=days - 1)
+        lo = datetime.combine(first, datetime.min.time()).timestamp() - 3600
+        hi = datetime.combine(today + timedelta(days=1), datetime.min.time()).timestamp() + 3600
+        metric, rows = self._bucketed(f, hour_of(lo), hi, "day")
+        acc: dict[date, float] = {}
+        seen: dict[date, set] = {}
+        for r in rows:
+            d = datetime.fromtimestamp(r["h"]).date()
+            if metric == "sessions":
+                seen.setdefault(d, set()).add(r["k"])
+            else:
+                acc[d] = acc.get(d, 0) + (r["v"] or 0)
+        out = []
+        for i in range(days):
+            d = first + timedelta(days=i)
+            v = len(seen.get(d, ())) if metric == "sessions" else acc.get(d, 0)
+            out.append((d, v if metric == "cost" else int(v)))
+        return out
+
+    def _bins(self, f: Filters, view: str, now: float) -> list[float]:
+        today = datetime.fromtimestamp(now).date()
+        midnight = lambda d: datetime.combine(d, datetime.min.time()).timestamp()  # noqa: E731
+        end_ts = f.until if f.until else now
+        if view == "hourly" or f.range == "24h":
+            n_cap = 45 * 24
+            end = hour_of(end_ts - 1) if f.until else hour_of(now)
+            if f.range in RANGE_SECONDS and not f.until:
+                start = end - (RANGE_SECONDS[f.range] // 3600 - 1) * 3600
+            elif f.since:
+                start = hour_of(f.since)
+            else:
+                start = hour_of(self.alltime(replace(f, harnesses=f.harnesses))["first"] or now)
+            start = max(start, end - (n_cap - 1) * 3600)
+            return [float(h) for h in range(int(start), int(end) + 1, 3600)]
+        last = datetime.fromtimestamp(end_ts - 1).date() if f.until else today
+        if f.range in RANGE_SECONDS and not f.until:
+            first = last - timedelta(days=RANGE_SECONDS[f.range] // 86400 - 1)
+        elif f.since:
+            first = datetime.fromtimestamp(f.since).date()
+        else:
+            t0 = self.alltime(f)["first"]
+            first = datetime.fromtimestamp(t0).date() if t0 else last
+        return [midnight(first + timedelta(days=i)) for i in range((last - first).days + 1)]
+
+    def model_series(self, f: Filters, view: str, now: float | None = None) -> dict:
+        """Per-model series over the range, one bin per local day ("daily") or hour ("hourly")."""
+        now = now if now is not None else time.time()
+        bins = self._bins(f, view, now)
+        hourly = view == "hourly" or f.range == "24h"
+        if not bins:
+            return {"bins": [], "rows": []}
+        metric = f.metric
+        w, p = self._usage_where(replace(f, since=None, until=None))
+        w += " AND u.hour >= ? AND u.hour < ?"
+        hi = bins[-1] + (3600 if hourly else 90000)
+        p = p + [hour_of(bins[0]) - (0 if hourly else 3600), hi]
+        index: dict = {}
+        if hourly:
+            slot = lambda h: int((h - bins[0]) // 3600)  # noqa: E731
+        else:
+            for i, b in enumerate(bins):
+                index[datetime.fromtimestamp(b).date()] = i
+            slot = lambda h: index.get(datetime.fromtimestamp(h).date(), -1)  # noqa: E731
+        rows = self.conn.execute(
+            f"SELECT u.model m, u.harness hs, u.hour h, u.uid uid, {TOKENS_SQL} t, u.cost c, u.output o "
+            f"FROM usage u WHERE {w}", p
+        ).fetchall()
+        acc: dict[str, dict] = {}
+        for r in rows:
+            i = slot(r["h"])
+            if not 0 <= i < len(bins):
+                continue
+            a = acc.setdefault(r["m"], {"series": [0.0] * len(bins), "tokens": 0, "sets": [set() for _ in bins]
+                                        if metric == "sessions" else None, "hs": {}})
+            a["tokens"] += r["t"] or 0
+            a["hs"][r["hs"]] = a["hs"].get(r["hs"], 0) + (r["t"] or 0)
+            if metric == "sessions":
+                a["sets"][i].add(r["uid"])
+            else:
+                a["series"][i] += (r["c"] if metric == "cost" else r["o"] if metric == "output" else r["t"]) or 0
+        out = []
+        for m, a in acc.items():
+            if metric == "sessions":
+                a["series"] = [float(len(s)) for s in a["sets"]]
+                total = float(len(set().union(*a["sets"])))
+            else:
+                total = float(sum(a["series"]))
+            out.append({"model": m, "harness": max(a["hs"], key=a["hs"].get), "tokens": a["tokens"],
+                        "value": total, "peak": max(a["series"]), "series": a["series"]})
+        out.sort(key=lambda r: (-r["value"], -r["tokens"], r["model"]))
+        grand = sum(r["value"] for r in out) or 1.0
+        for r in out:
+            r["share"] = r["value"] / grand
+        return {"bins": bins, "rows": out}
+
+    def devices(self, f: Filters, this_name: str | None = None, this_os: str | None = None) -> list[dict]:
+        """This device first, then every row of the devices table. ``tokens`` follows the range."""
+        fd = replace(f, devices=None)
+        w, p = self._usage_where(fd)
+        tot = {r[0]: r[1] or 0 for r in self.conn.execute(
+            f"SELECT u.device, sum({TOKENS_SQL}) FROM usage u WHERE {w} GROUP BY u.device", p)}
+        now = time.time()
+        today = datetime.fromtimestamp(now).date()
+        wd, pd = self._usage_where(replace(fd, since=None, until=None))
+        per_day: dict[str, list[float]] = {}
+        lo = datetime.combine(today - timedelta(days=29), datetime.min.time()).timestamp()
+        for r in self.conn.execute(
+            f"SELECT u.device, u.hour, sum({TOKENS_SQL}) FROM usage u WHERE {wd} AND u.hour >= ? GROUP BY 1,2",
+            pd + [hour_of(lo) - 3600],
+        ):
+            i = 29 - (today - datetime.fromtimestamp(r[1]).date()).days
+            if 0 <= i < 30:
+                per_day.setdefault(r[0], [0.0] * 30)[i] += r[2] or 0
+        os_name = {"Darwin": "macOS", "Windows": "Windows", "Linux": "Linux"}.get(platform.system(), platform.system())
+        out = [{"id": "", "name": this_name or platform.node() or "this device", "os": this_os or os_name,
+                "state": "this device", "last_pull": None, "tokens": tot.get("", 0),
+                "daily": per_day.get("", [0.0] * 30)}]
+        for r in self.conn.execute("SELECT * FROM devices WHERE id != '' ORDER BY name, id"):
+            out.append({"id": r["id"], "name": r["name"] or r["id"], "os": r["os"] or "", "state": r["state"] or "",
+                        "last_pull": r["last_pull"], "tokens": tot.get(r["id"], 0),
+                        "daily": per_day.get(r["id"], [0.0] * 30)})
         return out
 
     # ---- live -------------------------------------------------------------

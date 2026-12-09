@@ -1,0 +1,187 @@
+import hashlib
+import json
+import sqlite3
+import time
+from datetime import date, datetime, time as dtime, timedelta
+
+import pytest
+
+from agentmon.demo import build_demo_store
+from agentmon.query import Filters, Query
+from agentmon.store import Store
+from agentmon.tui.model import LiveTracker
+
+
+def noon(days_ago: int) -> float:
+    d = date.today() - timedelta(days=days_ago)
+    return datetime.combine(d, dtime(12, 0)).timestamp()
+
+
+NOW = noon(0)
+# (harness, model, days_ago, tokens as input)
+ROWS = [
+    ("claude", "m-big", 0, 1000), ("claude", "m-big", 1, 500), ("claude", "m-mid", 2, 300),
+    ("opencode", "m-small", 0, 100), ("opencode", "m-small", 2, 50),
+]
+TOTAL_ALL = sum(r[3] for r in ROWS)
+
+
+def _fill(store):
+    for i, (h, m, d, t) in enumerate(ROWS):
+        store.add_usage(f"{h}:u{i}", h, f"{h}:a", m, noon(d), input=t, cost=t / 1000)
+        store.upsert_session(f"{h}:u{i}", harness=h, sid=str(i), started=noon(d), updated=noon(d))
+    store.commit()
+
+
+@pytest.fixture
+def store(tmp_path):
+    s = Store(tmp_path / "t.sqlite", device_id="me")
+    _fill(s)
+    return s
+
+
+@pytest.fixture
+def q(store):
+    return Query(store.reader())
+
+
+@pytest.fixture
+def empty_q(tmp_path):
+    return Query(Store(tmp_path / "e.sqlite", device_id="me").reader())
+
+
+@pytest.fixture
+def now():
+    return NOW
+
+
+@pytest.fixture
+def q_with_peer(store):
+    store.apply_peer("dev2", {
+        "sessions": [{"uid": "p1", "harness": "claude", "sid": "p1"}],
+        "usage": [{"uid": "p1", "model": "m-big", "hour": int(noon(1)) // 3600 * 3600, "harness": "claude",
+                   "account": "claude:a", "input": 700}],
+    }, cursor=3, epoch="e1")
+    return Query(store.reader())
+
+
+def test_daily_fills_missing_days_and_ends_today(q, now):
+    rows = q.daily(Filters.for_range("30d"), days=7, now=now)
+    assert len(rows) == 7 and rows[-1][0] == datetime.fromtimestamp(now).date()
+    assert [v for _, v in rows].count(0) >= 4
+    assert rows[-1][1] == 1100 and rows[-3][1] == 350
+
+
+def test_daily_metric_and_harness(q, now):
+    f = Filters.for_range("30d").only("harnesses", "opencode")
+    assert q.daily(f, days=3, now=now)[-1][1] == 100
+    import dataclasses
+    fs = dataclasses.replace(Filters(), metric="sessions")
+    assert q.daily(fs, days=3, now=now)[-1][1] == 2
+
+
+def test_alltime_ignores_range_respects_harness(q):
+    a = q.alltime(Filters.for_range("24h"))
+    assert a["tokens"] == TOTAL_ALL and set(a["by_harness"]) == {"claude", "opencode"}
+    assert a["first"] is not None
+    assert q.alltime(Filters.for_range("24h").only("harnesses", "claude"))["by_harness"].keys() == {"claude"}
+
+
+def test_model_series_shapes(q, now):
+    ms = q.model_series(Filters.for_range("7d"), "daily", now=now)
+    assert len(ms["bins"]) == 7 and all(len(r["series"]) == 7 for r in ms["rows"])
+    assert ms["rows"][0]["tokens"] >= ms["rows"][-1]["tokens"]
+    assert abs(sum(r["share"] for r in ms["rows"]) - 1) < 1e-9
+    assert [r["model"] for r in ms["rows"]] == ["m-big", "m-mid", "m-small"]
+    assert ms["rows"][0]["peak"] == 1000 and ms["rows"][0]["harness"] == "claude"
+
+
+def test_model_series_views_and_metric(q, now):
+    import dataclasses
+    assert len(q.model_series(Filters.for_range("24h"), "daily", now=now)["bins"]) == 24
+    assert len(q.model_series(Filters.for_range("90d"), "hourly", now=now)["bins"]) == 45 * 24
+    assert len(q.model_series(Filters.for_range("all"), "daily", now=now)["bins"]) == 3
+    fc = dataclasses.replace(Filters.for_range("7d"), metric="sessions")
+    ms = q.model_series(fc, "daily", now=now)
+    assert ms["rows"][0]["model"] in ("m-big", "m-small") and sum(ms["rows"][0]["series"]) == 2
+
+
+def test_top_honours_metric(q):
+    import dataclasses
+    f = dataclasses.replace(Filters.for_range("all"), metric="sessions")
+    assert q.top(f, "harness")[0]["key"] == "claude"
+
+
+def test_empty_store_is_safe(empty_q, now):
+    assert empty_q.alltime(Filters())["tokens"] == 0
+    assert empty_q.alltime(Filters())["first"] is None
+    assert empty_q.model_series(Filters.for_range("30d"), "daily", now=now)["rows"] == []
+    assert len(empty_q.model_series(Filters.for_range("all"), "daily", now=now)["bins"]) >= 0
+    assert len(empty_q.daily(Filters(), days=5, now=now)) == 5
+
+
+def test_device_filter_and_devices(q_with_peer):
+    assert q_with_peer.kpis(Filters.for_range("all").only("devices", ""))["tokens"] < q_with_peer.kpis(Filters.for_range("all"))["tokens"]
+    assert q_with_peer.kpis(Filters.for_range("all").only("devices", "dev2"))["tokens"] == 700
+    ds = q_with_peer.devices(Filters.for_range("30d"))
+    assert ds[0]["id"] == "" and {d["id"] for d in ds} == {"", "dev2"}
+    d2 = ds[1]
+    assert d2["tokens"] == 700 and len(d2["daily"]) == 30 and d2["daily"][-2] == 700
+    assert ds[0]["tokens"] == TOTAL_ALL
+    assert q_with_peer.devices(Filters(), this_name="box", this_os="macOS")[0]["name"] == "box"
+    assert len(q_with_peer.sessions(Filters.for_range("all").only("devices", "dev2"))) == 1
+
+
+def test_account_quota_not_dict_tolerated(store):
+    store.conn.execute("INSERT INTO accounts(key,harness,account,quota,device) VALUES('x:a','x','a','[1,2]','')")
+    store.conn.execute("INSERT INTO accounts(key,harness,account,quota,device) VALUES('x:b','x','b','\"s\"','')")
+    store.commit()
+    accts = Query(store.reader()).accounts(Filters())
+    assert {a["key"]: a["quota"] for a in accts if a["harness"] == "x"} == {"x:a": None, "x:b": None}
+
+
+def test_peer_account_quota_must_be_object(store):
+    def acct(quota):
+        return {"accounts": [{"key": "claude:z", "harness": "claude", "plan": None, "quota": quota, "updated": 1.0}]}
+    for bad in ("[1]", '"s"', "5", "null"):
+        with pytest.raises(ValueError):
+            store.apply_peer("dev2", acct(bad))
+    assert store.apply_peer("dev2", acct(json.dumps({"buckets": []}))) == 1
+
+
+def test_live_tracker():
+    t = LiveTracker(); assert t.update({"a": 100}, 0.0) == {}
+    assert t.update({"a": 700, "b": 50}, 30.0) == {"a": 600, "b": 50}
+    assert t.per_min > 0
+    assert t.update({"a": 700}, 40.0) == {}
+
+
+def test_demo_has_year_and_three_live():
+    t0 = time.time()
+    store, live = build_demo_store()
+    assert time.time() - t0 < 3
+    assert len(live) == 3
+    q = Query(store.reader())
+    days = q.daily(Filters(), days=385)
+    assert sum(1 for _, v in days if v) > 300
+    assert len(days) == 385
+
+
+def test_demo_devices_quota_and_keys():
+    store, live = build_demo_store()
+    q = Query(store.reader())
+    ds = q.devices(Filters.for_range("all"))
+    by = {d["id"]: d for d in ds}
+    assert set(by) == {"", "win-desk", "win-laptop"}
+    assert by["win-desk"]["os"] == "Windows" and by["win-desk"]["tokens"] > 0
+    assert {by["win-desk"]["state"], by["win-laptop"]["state"]} == {"synced", "asleep"}
+    assert not any(u in live for u in [r[0] for r in store.conn.execute("SELECT uid FROM sessions WHERE device!=''")])
+    assert all(r[0].startswith(r[1] + "/") for r in store.conn.execute("SELECT uid, device FROM usage WHERE device!=''"))
+    share = by["win-desk"]["tokens"] + by["win-laptop"]["tokens"]
+    assert 0.1 < share / sum(d["tokens"] for d in ds) < 0.5
+    used = [round((1 - b["remaining"]) * 100) for a in q.accounts(Filters()) if a["quota"] for b in a["quota"]["buckets"]]
+    assert max(used) >= 90 and sum(1 for u in used if u >= 75) >= 2
+    for a in q.accounts(Filters()):
+        if a["harness"] == "antigravity":
+            assert "@" not in a["key"]
+            assert a["key"] == "antigravity:" + hashlib.sha256(a["email"].strip().lower().encode()).hexdigest()[:12]

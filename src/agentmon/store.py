@@ -659,7 +659,9 @@ def _check_account(r: dict) -> dict:
         if len(out["quota"]) > _QUOTA_MAX:
             raise ValueError("quota too large")
         try:
-            json.loads(out["quota"])
+            parsed = json.loads(out["quota"])
         except (ValueError, RecursionError) as e:
             raise ValueError("quota is not valid JSON") from e
+        if not isinstance(parsed, dict):
+            raise ValueError("quota must be a JSON object")
     return out

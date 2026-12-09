@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import random
 import tempfile
 import time
@@ -48,18 +49,24 @@ def _pick(rng: random.Random, items):
     return items[-1]
 
 
-def build_demo_store(days: int = 45, seed: int = 7) -> tuple[Store, dict]:
+PEERS = [("win-desk", "synced", 100), ("win-laptop", "asleep", 1500)]  # (id, state, seconds since last pull)
+RECENT_DAYS = 45
+
+
+def build_demo_store(days: int = 400, seed: int = 7) -> tuple[Store, dict]:
     rng = random.Random(seed)
     path = Path(tempfile.mkdtemp(prefix="agentmon-demo-")) / "demo.sqlite"
-    store = Store(path)
+    store = Store(path, device_id="demo-macbook")  # never touches the real config dir
     now = time.time()
     live: dict = {}
+    mine: list[tuple[str, str, float]] = []  # (uid, harness, start) of this device's sessions
     n = 0
     for d in range(days, -1, -1):
         day_start = now - d * 86400
         weekday = time.localtime(day_start).tm_wday
-        busy = (0.35 if weekday >= 5 else 1.0) * (0.6 + 0.8 * rng.random()) * (1 + (days - d) / days)
-        for _ in range(int(9 * busy)):
+        old = d > RECENT_DAYS
+        busy = (0.35 if weekday >= 5 else 1.0) * (0.6 + 0.8 * rng.random()) * (1 + max(0, RECENT_DAYS - d) / RECENT_DAYS)
+        for _ in range(rng.randint(1, 4) if old else int(9 * busy)):
             harness = _pick(rng, [(h, w) for h, w in HARNESS_WEIGHT.items()])[0]
             acct_name, email, plan, _w = _pick(rng, ACCOUNTS[harness])
             project = rng.choice(PROJECTS)
@@ -74,7 +81,7 @@ def build_demo_store(days: int = 45, seed: int = 7) -> tuple[Store, dict]:
             n += 1
             acct = f"{harness}:{acct_name}"
             store.upsert_account(harness, acct_name, email=email, plan=plan)
-            reqs = max(2, int(dur / rng.uniform(25, 70)))
+            reqs = rng.randint(2, 6) if old else max(2, int(dur / rng.uniform(25, 70)))
             t = start
             for _r in range(reqs):
                 model = _pick(rng, MODELS[harness])[0]
@@ -100,16 +107,38 @@ def build_demo_store(days: int = 45, seed: int = 7) -> tuple[Store, dict]:
                 extra={"subagents": rng.choice([0, 0, 1, 2, 3])} if harness in ("claude", "opencode") else None,
             )
             store.recompute_sessions([uid])
-            if d == 0 and now - end < 3 * 3600 and len(live) < 3:
-                store.upsert_session(uid, updated=now - rng.randint(5, 90))
-                live[uid] = {"harness": harness, "pid": rng.randint(20000, 60000), "since": start}
+            mine.append((uid, harness, start))
+    # Exactly three live sessions: the most recent ones.
+    for uid, harness, start in mine[-3:]:
+        store.upsert_session(uid, updated=now - rng.randint(5, 90))
+        live[uid] = {"harness": harness, "pid": rng.randint(20000, 60000), "since": start}
+    _tag_peers(store, rng, [u for u, *_ in mine[:-3]], now)
     store.upsert_account("codex", "default", plan="plus", quota={
         "buckets": [{"name": "5h window", "remaining": 0.62, "resets_at": now + 2.2 * 3600},
                     {"name": "weekly", "remaining": 0.81, "resets_at": now + 4.5 * 86400}]})
-    for i, (email, rem) in enumerate([("team-a@example.com", (0.92, 0.40)), ("team-b@example.com", (0.15, 0.71))]):
-        store.upsert_account("antigravity", email, email=email, plan="Pro", quota={
+    for i, (email, rem) in enumerate([("team-a@example.com", (0.92, 0.40)), ("team-b@example.com", (0.15, 0.07))]):
+        key = hashlib.sha256(email.strip().lower().encode()).hexdigest()[:12]  # keyed by hash, like the collector
+        store.upsert_account("antigravity", key, email=email, plan="Pro", quota={
             "buckets": [{"name": "Gemini · weekly", "remaining": rem[0], "resets_at": now + (2 + i) * 86400},
                         {"name": "Claude and GPT · weekly", "remaining": rem[1], "resets_at": now + (2 + i) * 86400}]})
     store.set_meta("last_scan", now - 3)
     store.commit()
     return store, live
+
+
+def _tag_peers(store: Store, rng: random.Random, uids: list[str], now: float) -> None:
+    """Move ~30% of sessions (and their usage) onto two made-up peers, as real peer rows."""
+    c = store.conn
+    for uid in uids:
+        if rng.random() >= 0.3:
+            continue
+        peer = rng.choice(PEERS)[0]
+        new = f"{peer}/{uid}"
+        c.execute("UPDATE usage SET uid=?, device=?, rev=0 WHERE uid=?", (new, peer, uid))
+        c.execute("UPDATE sessions SET uid=?, device=?, rev=0, project=replace(project, rtrim(project, replace(project, '/', '')), '') "
+                  "WHERE uid=?", (new, peer, uid))
+    for i, (peer, state, ago) in enumerate(PEERS):
+        c.execute(
+            "INSERT INTO devices(id,name,os,ip,last_seen,last_pull,cursor,state,epoch) VALUES(?,?,?,?,?,?,?,?,?)",
+            (peer, peer, "Windows", f"100.64.0.{20 + i}", now - ago, now - ago, 1000 + i, state, f"demo-{peer}"),
+        )
