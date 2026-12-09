@@ -74,7 +74,7 @@ class AgentMon(App):
             self.demo_live = DemoLive(store, live, clock())
         self.store = store or Store()
         self.collectors = collectors if collectors is not None else build(self.cfg)
-        self.q = Query(self.store.reader(), self.cfg.labels)
+        self.q = Query(self.store.reader(), self._labels())
         self.live_map: dict[str, dict] = live or {}
         self.scanning = False
         self.progress_msg = ""
@@ -290,8 +290,16 @@ class AgentMon(App):
             labels.update(before)
             self._show_toast("couldn't save the label")
             return
-        self.q.labels = self.cfg.labels
+        self.q.labels = self._labels()
         self._rebuild()
+
+    def _labels(self) -> dict[str, str]:
+        """The names the accounts were given. The demo's accounts have names of their own under them."""
+        if not self.demo:
+            return self.cfg.labels
+        from ..demo import LABELS
+
+        return {**LABELS, **self.cfg.labels}
 
     def _copy_resume(self) -> None:
         """Copy the selected session's resume command, the one whose details may be open, and say so.

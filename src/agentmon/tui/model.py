@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 import time
 from dataclasses import dataclass, field, replace
 
@@ -13,6 +14,7 @@ SYNC_FRESH_S = 600
 SESSIONS_LISTED = 1000  # the most sessions a view model carries; the count beside the list is of all of them
 # What a session never takes to another device. A row from one that has them all the same loses them here.
 PRIVATE_FIELDS = ("first_prompt", "path", "resume", "extra")
+_NOTE = re.compile(r"\s*\([^()]*\)\s*$")       # a note in brackets at the end of a label
 OS_NAMES = {"darwin": "macOS", "macos": "macOS", "mac": "macOS", "windows": "Windows", "win32": "Windows",
             "linux": "Linux"}
 
@@ -93,6 +95,18 @@ def _harnesses(q: Query) -> list[str]:
     return [h for h in HARNESS if h in found] + sorted(h for h in found if h not in HARNESS)
 
 
+def quota_names(accounts: list[dict]) -> dict[str, str]:
+    """What the quota rows call each account, by its key: its label without a note in brackets at its end.
+
+    The rows have eleven cells for a name, so ``alex@ (personal)`` is ``alex@`` there, as in
+    the mockup. A label keeps its note when without it two accounts would have one name.
+    """
+    full = {a["key"]: str(a.get("label") or "") for a in accounts}
+    short = {k: _NOTE.sub("", v) or v for k, v in full.items()}
+    taken = list(short.values())
+    return {k: v if taken.count(v) == 1 else full[k] for k, v in short.items()}
+
+
 def peer_safe(s: dict) -> dict:
     """A session row as the views may show it.
 
@@ -141,11 +155,12 @@ def build_view_model(q: Query, st, live_map: dict, tracker: LiveTracker, demo: b
     for a in accounts:
         a["alltime"] = totals.get(a["key"], 0)
     quotas = []
+    names = quota_names(accounts)
     for a in accounts:
         for b in ((a.get("quota") or {}).get("buckets") or []):
             if not isinstance(b, dict) or not isinstance(b.get("remaining"), (int, float)):
                 continue
-            quotas.append({"account": a["label"], "window": b.get("name", ""),
+            quotas.append({"account": names[a["key"]], "window": b.get("name", ""),
                            "used_pct": round((1 - b["remaining"]) * 100), "resets_at": b.get("resets_at")})
     devices = [_device_view(d, now) for d in
                q.devices(f, this_name="macbook" if demo else None, this_os="macOS" if demo else None)]

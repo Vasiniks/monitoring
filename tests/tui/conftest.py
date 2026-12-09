@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import pytest
 
-from agentmon.demo import build_demo_store
+from agentmon.demo import LABELS, build_demo_store
 from agentmon.query import Query
 from agentmon.tui.model import LiveTracker, ViewModel, build_view_model
 from agentmon.tui.state import UiState
@@ -16,11 +16,11 @@ _demo: tuple[Query, dict] | None = None
 
 
 def demo_query() -> tuple[Query, dict]:
-    """The demo store's query and its live sessions."""
+    """The demo store's query, with the demo's account names, and its live sessions."""
     global _demo
     if _demo is None:
         store, live = build_demo_store()
-        _demo = Query(store.reader()), live
+        _demo = Query(store.reader(), dict(LABELS)), live
     return _demo
 
 

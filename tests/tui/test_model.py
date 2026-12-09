@@ -1,10 +1,10 @@
 import time
 from dataclasses import dataclass
 
-from agentmon.demo import build_demo_store
+from agentmon.demo import LABELS, build_demo_store
 from agentmon.query import Filters, Query
 from agentmon.store import Store
-from agentmon.tui.model import LiveTracker, ViewModel, build_view_model
+from agentmon.tui.model import LiveTracker, ViewModel, build_view_model, quota_names
 
 
 @dataclass
@@ -26,7 +26,8 @@ def test_demo_view_model():
     assert vm.alltime["tokens"] > 0 and len(vm.daily) == 385
     assert vm.ring_items and vm.ring_items[0][1] >= vm.ring_items[-1][1]
     assert len(vm.live) == 3 and vm.models["rows"] and vm.sessions and vm.projects and vm.accounts
-    assert max(x["used_pct"] for x in vm.quotas) >= 90
+    hot = max(vm.quotas, key=lambda x: x["used_pct"])                    # the mockup's windows
+    assert (hot["used_pct"], hot["window"]) == (88, "weekly") and len(vm.quotas) == 6
     assert {"account", "window", "used_pct", "resets_at"} <= set(vm.quotas[0])
     me = vm.devices[0]
     assert me["name"] == "macbook" and me["os"] == "macOS" and me["state"] == "this device" and me["ago"] == "now"
@@ -34,6 +35,23 @@ def test_demo_view_model():
     assert {d["state"] for d in vm.devices[1:]} == {"synced", "asleep"}
     assert vm.tokens_per_min == 0
     assert vm.harnesses == ["claude", "opencode", "codex", "muse", "gemini"]        # the palette's order
+
+
+def test_quota_rows_name_an_account_without_its_note():
+    def names(*labels):
+        return list(quota_names([{"key": f"k{i}", "label": label} for i, label in enumerate(labels)]).values())
+
+    assert names("alex@ (personal)", "work@acme", "codex plus") == ["alex@", "work@acme", "codex plus"]
+    assert names("alex@ (personal)", "alex@ (work)") == ["alex@ (personal)", "alex@ (work)"]    # they would be one name
+    assert names("alex@ (personal)", "alex@") == ["alex@ (personal)", "alex@"]
+    assert names("(personal)", "a (b) c", "a  (b (c))", "", None) == ["(personal)", "a (b) c", "a  (b (c))", "", ""]
+    assert quota_names([]) == {}
+    store, live = build_demo_store()
+    vm = build_view_model(Query(store.reader(), dict(LABELS)), St(), live, LiveTracker(), True)
+    assert [(x["account"], x["window"], x["used_pct"]) for x in sorted(vm.quotas, key=lambda x: -x["used_pct"])] == [
+        ("work@acme", "weekly", 88), ("work@acme", "5h window", 82), ("codex plus", "5h window", 75),
+        ("alex@", "weekly", 59), ("gemini free", "daily", 22), ("alex@", "5h window", 18)]
+    assert {a["label"] for a in vm.accounts} == set(LABELS.values())    # the accounts keep their whole names
 
 
 def test_harnesses_ignore_the_filters(tmp_path):

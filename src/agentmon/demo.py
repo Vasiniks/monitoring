@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import random
 import tempfile
 import time
@@ -23,12 +22,29 @@ TITLES = [
     "Kubernetes autoscaling", "Search relevance tuning", "Accessibility audit", "Bump deps + changelog",
 ]
 
+# The mockup's six made-up accounts, as (account, plan, its share of the harness's sessions). The two
+# claude accounts share that harness as their all-time totals do in the mockup, 22.6B to 16.3B.
 ACCOUNTS = {
-    "claude": [("work", "dev@acme.example", "Max", 0.55), ("personal", "me@example.com", "Pro", 0.25)],
-    "opencode": [("anthropic", None, None, 0.12), ("openrouter", None, None, 0.08), ("ollama", None, None, 0.05)],
-    "codex": [("default", None, "plus", 0.06)],
-    "muse": [("meta", None, None, 0.04)],
-    "gemini": [("default", None, None, 0.03)],
+    "claude": [("alex", "Max", 0.58), ("work", "Team", 0.42)],
+    "opencode": [("zen", "API", 1.0)],
+    "muse": [("dev", "Pro", 1.0)],
+    "codex": [("plus", "Plus", 1.0)],
+    "gemini": [("free", "Free", 1.0)],
+}
+# The names the accounts were given, as a user's labels are kept: by account key. The app and the
+# tests hand them to ``Query``.
+LABELS = {
+    "claude:alex": "alex@ (personal)", "claude:work": "work@acme", "opencode:zen": "opencode zen",
+    "muse:dev": "muse dev", "codex:plus": "codex plus", "gemini:free": "gemini free",
+}
+MONDAY = "monday"   # a window that resets on the next Monday at 09:00
+# The mockup's quota windows, as (window, percent used, resets in so many seconds or on ``MONDAY``).
+# ``opencode zen`` and ``muse dev`` report none.
+QUOTAS = {
+    "claude:alex": [("5h window", 18, 3 * 3600 + 41 * 60), ("weekly", 59, MONDAY)],
+    "claude:work": [("5h window", 82, 1 * 3600 + 12 * 60), ("weekly", 88, MONDAY)],
+    "codex:plus": [("5h window", 75, 2 * 3600 + 3 * 60)],
+    "gemini:free": [("daily", 22, 9 * 3600 + 5 * 60)],
 }
 MODELS = {
     "claude": [("claude-opus-5-5", 0.6), ("claude-sonnet-5-5", 0.25), ("claude-fable-5-2", 0.1), ("claude-haiku-5-5", 0.05)],
@@ -130,7 +146,7 @@ def build_demo_store(days: int = 400, seed: int = 7) -> tuple[Store, dict]:
         busy = (0.35 if weekday >= 5 else 1.0) * (0.6 + 0.8 * rng.random()) * (1 + max(0, RECENT_DAYS - d) / RECENT_DAYS)
         for _ in range(rng.randint(1, 4) if old else int(9 * busy)):
             harness = _pick(rng, [(h, w) for h, w in HARNESS_WEIGHT.items()])[0]
-            acct_name, email, plan, _w = _pick(rng, ACCOUNTS[harness])
+            acct_name, plan, _w = _pick(rng, ACCOUNTS[harness])
             project = rng.choice(PROJECTS)
             hour = min(23, max(7, int(rng.gauss(14, 3.5))))
             lt = time.localtime(day_start)
@@ -142,7 +158,7 @@ def build_demo_store(days: int = 400, seed: int = 7) -> tuple[Store, dict]:
             uid = f"{harness}:demo-{n:05d}"
             n += 1
             acct = f"{harness}:{acct_name}"
-            store.upsert_account(harness, acct_name, email=email, plan=plan)
+            store.upsert_account(harness, acct_name, plan=plan)
             reqs = rng.randint(2, 6) if old else max(2, int(dur / rng.uniform(25, 70)))
             t = start
             for _r in range(reqs):
@@ -173,17 +189,26 @@ def build_demo_store(days: int = 400, seed: int = 7) -> tuple[Store, dict]:
         store.upsert_session(uid, updated=now - rng.randint(5, 90))
         live[uid] = {"harness": harness, "pid": rng.randint(20000, 60000), "since": start}
     _tag_peers(store, rng, [u for u, *_ in mine[:-3]], now)
-    store.upsert_account("codex", "default", plan="plus", quota={
-        "buckets": [{"name": "5h window", "remaining": 0.62, "resets_at": now + 2.2 * 3600},
-                    {"name": "weekly", "remaining": 0.81, "resets_at": now + 4.5 * 86400}]})
-    for i, (email, rem) in enumerate([("team-a@example.com", (0.92, 0.40)), ("team-b@example.com", (0.15, 0.07))]):
-        key = hashlib.sha256(email.strip().lower().encode()).hexdigest()[:12]  # keyed by hash, like the collector
-        store.upsert_account("antigravity", key, email=email, plan="Pro", quota={
-            "buckets": [{"name": "Gemini · weekly", "remaining": rem[0], "resets_at": now + (2 + i) * 86400},
-                        {"name": "Claude and GPT · weekly", "remaining": rem[1], "resets_at": now + (2 + i) * 86400}]})
+    plans = {f"{h}:{name}": (h, name, plan) for h, accounts in ACCOUNTS.items() for name, plan, _ in accounts}
+    for key, windows in QUOTAS.items():
+        harness, name, plan = plans[key]
+        store.upsert_account(harness, name, plan=plan, quota={"buckets": [
+            {"name": window, "remaining": round(1 - used / 100, 2),
+             "resets_at": next_monday(now) if resets == MONDAY else now + resets}
+            for window, used, resets in windows]})
     store.set_meta("last_scan", now - 3)
     store.commit()
     return store, live
+
+
+def next_monday(now: float) -> float:
+    """The next Monday at 09:00, local time, after ``now``."""
+    lt = time.localtime(now)
+    for ahead in ((7 - lt.tm_wday) % 7, (7 - lt.tm_wday) % 7 + 7):
+        at = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday + ahead, 9, 0, 0, 0, 0, -1))
+        if at > now:
+            break
+    return at
 
 
 def _tag_peers(store: Store, rng: random.Random, uids: list[str], now: float) -> None:

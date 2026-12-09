@@ -11,7 +11,7 @@ from conftest import demo_query, vm_with
 from textual import events
 
 from agentmon import config
-from agentmon.demo import DemoLive
+from agentmon.demo import LABELS, DemoLive
 from agentmon.query import Filters, Query, fmt_cost, fmt_tokens
 from agentmon.store import Store
 from agentmon.tui import app as app_module
@@ -21,6 +21,7 @@ from agentmon.tui.cells import Buffer
 from agentmon.tui.inputline import PASTE_MOST, InputLine
 from agentmon.tui.model import PRIVATE_FIELDS, SESSIONS_LISTED, peer_safe
 from agentmon.tui.palette import HARNESS, C, mix
+from agentmon.tui.side import reset_words
 from agentmon.tui.state import UiState, apply_action, apply_key, apply_paste
 from agentmon.tui.views import draw_screen, input_hint
 from agentmon.tui.views.tabs import (
@@ -552,12 +553,32 @@ def test_details_with_no_usage_and_no_resume_command(vm_fixture):
 
 # ── accounts ──
 
+# The mockup's six accounts as the demo has them: label -> (harness, plan, its quota rows).
+MOCKUP_ACCOUNTS = {
+    "alex@ (personal)": ("claude", "Max", [("5-hour", 18), ("weekly", 59)]),
+    "work@acme": ("claude", "Team", [("5-hour", 82), ("weekly", 88)]),
+    "opencode zen": ("opencode", "API", "none · billed per token"),
+    "muse dev": ("muse", "Pro", "none reported"),
+    "codex plus": ("codex", "Plus", [("5-hour", 75)]),
+    "gemini free": ("gemini", "Free", [("daily", 22)]),
+}
+
+
+def with_ten_accounts(vm):
+    """The view model with four more made-up accounts, for the grid's second page."""
+    vm.accounts = vm.accounts + [{**a, "key": f"{a['harness']}:extra-{k}", "label": f"extra {k}", "quota": None}
+                                 for k, a in enumerate(vm.accounts[:4])]
+    return vm
+
+
 def test_accounts_are_a_grid_of_sections(vm_fixture):
     b = screen(vm_fixture, UiState(tab=2))
     rows = text_of(b).split("\n")
     since = date.fromtimestamp(vm_fixture.now - 30 * 86400)
-    assert len(vm_fixture.accounts) == 10
-    for k, a in enumerate(vm_fixture.accounts[:6]):
+    assert {a["label"]: (a["harness"], a["plan"]) for a in vm_fixture.accounts} == {
+        k: v[:2] for k, v in MOCKUP_ACCOUNTS.items()}
+    assert all(not a["email"] for a in vm_fixture.accounts)
+    for k, a in enumerate(vm_fixture.accounts):
         x, y = (3, 63, 123)[k % 3], (3, 27)[k // 3]
         cell = [row[x:x + 54] for row in rows]
         plan = f" · {a['plan'].lower()}" if a["plan"] else ""
@@ -574,17 +595,38 @@ def test_accounts_are_a_grid_of_sections(vm_fixture):
         assert cell[y + 10].strip() == "" and cell[y + 11] == f"{since:%b} {since.day:02d}".ljust(49) + "today"
         assert {b.get(i, y + 11).fg for i in range(x + 49, x + 54)} == {C["accent"]} and b.get(x, y + 11).fg == C["fg2"]
         assert cell[y + 13].rstrip() == "quotas" and b.get(x, y + 13).fg == C["fg2"]
-        assert cell[y + 15].rstrip() == ("none reported" if a["plan"] else "none · billed per token")
+        quotas = MOCKUP_ACCOUNTS[a["label"]][2]
+        if isinstance(quotas, str):
+            assert cell[y + 15].rstrip() == quotas and cell[y + 17].strip() == ""
+        for i, (window, used) in enumerate(quotas if isinstance(quotas, list) else ()):
+            ry = y + 15 + 2 * i                                          # a window every second row, as the mockup
+            assert cell[ry][:9].rstrip() == window and cell[ry][48:] == f"{used}%".rjust(6)
+            ink = C["over"] if used >= 90 else C["warn"] if used >= 75 else C["fg2"]
+            filled = sum(b.get(x + 9 + j, ry).fg == ink for j in range(39))
+            assert abs(filled - 39 * used / 100) <= 1 and b.get(x + 47, ry).fg == C["bg2"]
         assert b.get(x, y + 15).fg == C["fg1"]
         assert all(b.claimed(i, j) for j in range(y, y + 19) for i in range(x, x + 54))
         assert b.hit_at(x + 20, y + 8) == f"row:{k}"
     assert all(not b.claimed(x, y) for y in range(22, 27) for x in range(180))        # water between the rows
+    assert all(row.strip() == "" for row in rows[46:51])                              # six fit: no line about pages
+    rows = text_of(screen(with_ten_accounts(vm_fixture), UiState(tab=2))).split("\n")
     assert rows[47].strip() == "accounts 1–6 of 10 · ↑ ↓ for the others" and rows[47].index("accounts") == 3
     assert rows[46].strip() == "" and all(row.strip() == "" for row in rows[48:51])
 
 
+def test_the_dashboards_quotas_read_as_the_mockups(vm_fixture):
+    rows = [row[136:178].rstrip() for row in text_of(screen(vm_fixture, UiState())).split("\n")]
+    at = next(y for y, row in enumerate(rows) if row.startswith("── quotas ─"))
+    monday = reset_words(next(q["resets_at"] for q in vm_fixture.quotas if q["window"] == "weekly"), vm_fixture.now)
+    assert rows[at + 2] == f"88%  work@acme · weekly  {monday}" and monday.startswith("resets ")
+    listed = [(row[:11].rstrip(), row[12:15].rstrip(), row[-4:].strip()) for row in rows[at + 4:at + 13]]
+    assert listed == [("work@acme", "5h", "82%"), ("", "wk", "88%"), ("", "", ""), ("codex plus", "5h", "75%"), ("", "", ""),
+                      ("alex@", "5h", "18%"), ("", "wk", "59%"), ("", "", ""), ("gemini free", "day", "22%")]
+    assert rows[at + 13] == "" and "none" not in "\n".join(rows[at:at + 14])
+
+
 def test_selected_account_and_the_pages_of_the_grid(vm_fixture):
-    names = [a["label"] for a in vm_fixture.accounts]
+    names = [a["label"] for a in with_ten_accounts(vm_fixture).accounts]
     hues = set(HARNESS.values())
     for sel in (0, 4, 5):
         b = screen(vm_fixture, UiState(tab=2, sel=sel))
@@ -653,8 +695,8 @@ def test_accounts_at_other_sizes_and_with_none(vm_fixture):
         heads = [y for y in range(3, rows - 1) if text[y][3:6] == "── "]
         assert tuple(heads) == firsts and sum(row.count("tokens, all time") for row in text) == per, (cols, rows)
         assert "tokens per day" in "\n".join(text) and "today" in "\n".join(text)
-        note = ("account 1 of 10" if per == 1 else f"accounts 1–{per} of 10") + " · ↑ ↓ for the others"
-        assert [row.strip() for row in text[heads[-1] + 1:rows - 1] if "of 10" in row] == [note]
+        note = ("account 1 of 6" if per == 1 else f"accounts 1–{per} of 6") + " · ↑ ↓ for the others"
+        assert [row.strip() for row in text[heads[-1] + 1:rows - 1] if "of 6" in row] == ([note] if per < 6 else [])
         assert all(len(row) == cols for row in text) and text[rows - 1].lstrip()[0] in "1↑?"
     for cols, rows in ((30, 9), (24, 6), (10, 4), (180, 5)):
         screen(vm_fixture, UiState(tab=2, sel=3), cols, rows)
@@ -1037,13 +1079,14 @@ async def test_rename_shows_at_once_and_an_empty_label_resets_it(tmp_path, monke
     async with app.run_test(size=(180, 52)) as pilot:
         await pilot.pause()
         canvas = app.query_one(Canvas)
-        key, email = app.vm.accounts[0]["key"], app.vm.accounts[0]["email"]
+        key, name = app.vm.accounts[0]["key"], app.vm.accounts[0]["label"]
+        assert name == LABELS[key]                                       # the demo's own name for it
         await pilot.press("3", "e")
         bar = canvas.text_dump().split("\n")[51]
-        assert bar.lstrip().startswith(f"rename {email} ▸ {email}") and bar.rstrip().endswith("enter save · esc cancel")
+        assert bar.lstrip().startswith(f"rename {name} ▸ {name}") and bar.rstrip().endswith("enter save · esc cancel")
         await pilot.press("ctrl+u", *"Work", "space", "A", "enter")
         rows = canvas.text_dump().split("\n")
-        assert rows[3][3:].startswith("── Work A ─") and email in rows[5][3:57] and app.vm.accounts[0]["label"] == "Work A"
+        assert rows[3][3:].startswith("── Work A ─") and app.vm.accounts[0]["label"] == "Work A"
         assert config.load().labels == {key: "Work A"}
         await pilot.press("1")                                           # the dashboard's quotas and chips use it too
         await pilot.press("3", "enter")
@@ -1052,9 +1095,9 @@ async def test_rename_shows_at_once_and_an_empty_label_resets_it(tmp_path, monke
         assert app.st.input.text == "Work A"                             # prefilled with the label it has now
         await pilot.press("ctrl+u", "enter")
         rows = canvas.text_dump().split("\n")
-        assert rows[3][3:].startswith(f"── {email} ─") and "Work A" not in "\n".join(rows) and config.load().labels == {}
+        assert rows[3][3:].startswith(f"── {name} ─") and "Work A" not in "\n".join(rows) and config.load().labels == {}
         await pilot.press("e", *"x", "escape")                           # cancelled: nothing is written
-        assert app.vm.accounts[0]["label"] == email and config.load().labels == {}
+        assert app.vm.accounts[0]["label"] == name and config.load().labels == {}
 
 
 async def test_a_new_toast_takes_the_place_of_the_old_one(tmp_path, monkeypatch):

@@ -1,4 +1,3 @@
-import hashlib
 import json
 import sqlite3
 import time
@@ -179,12 +178,41 @@ def test_demo_devices_quota_and_keys():
     assert all(r[0].startswith(r[1] + "/") for r in store.conn.execute("SELECT uid, device FROM usage WHERE device!=''"))
     share = by["win-desk"]["tokens"] + by["win-laptop"]["tokens"]
     assert 0.1 < share / sum(d["tokens"] for d in ds) < 0.5
-    used = [round((1 - b["remaining"]) * 100) for a in q.accounts(Filters()) if a["quota"] for b in a["quota"]["buckets"]]
-    assert max(used) >= 90 and sum(1 for u in used if u >= 75) >= 2
-    for a in q.accounts(Filters()):
-        if a["harness"] == "antigravity":
-            assert "@" not in a["key"]
-            assert a["key"] == "antigravity:" + hashlib.sha256(a["email"].strip().lower().encode()).hexdigest()[:12]
+
+
+def test_demo_accounts_and_quota_windows_are_the_mockups():
+    from agentmon.demo import LABELS, next_monday
+    store, _ = build_demo_store()
+    now = time.time()
+    accounts = {a["label"]: a for a in Query(store.reader(), dict(LABELS)).accounts(Filters.for_range("all"))}
+    assert {k: (a["key"], a["harness"], a["plan"]) for k, a in accounts.items()} == {
+        "alex@ (personal)": ("claude:alex", "claude", "Max"), "work@acme": ("claude:work", "claude", "Team"),
+        "opencode zen": ("opencode:zen", "opencode", "API"), "muse dev": ("muse:dev", "muse", "Pro"),
+        "codex plus": ("codex:plus", "codex", "Plus"), "gemini free": ("gemini:free", "gemini", "Free")}
+    assert all(a["tokens"] > 0 and not a["email"] for a in accounts.values())
+    assert {r[0] for r in store.conn.execute("SELECT DISTINCT account FROM usage")} == set(LABELS)
+    assert {r[0] for r in store.conn.execute("SELECT DISTINCT account FROM sessions")} == set(LABELS)
+    alex, work = accounts["alex@ (personal)"]["tokens"], accounts["work@acme"]["tokens"]
+    assert 0.5 < alex / (alex + work) < 0.66                            # the mockup's 22.6B to 16.3B is 58%
+
+    def windows(label):
+        return [(b["name"], round((1 - b["remaining"]) * 100), round((b["resets_at"] - now) / 60))
+                for b in (accounts[label]["quota"] or {}).get("buckets", [])]
+
+    monday = round((next_monday(now) - now) / 60)
+    assert windows("alex@ (personal)") == [("5h window", 18, 3 * 60 + 41), ("weekly", 59, monday)]
+    assert windows("work@acme") == [("5h window", 82, 60 + 12), ("weekly", 88, monday)]
+    assert windows("codex plus") == [("5h window", 75, 2 * 60 + 3)] and windows("gemini free") == [("daily", 22, 9 * 60 + 5)]
+    assert windows("opencode zen") == windows("muse dev") == []
+
+
+def test_next_monday_is_the_coming_one_at_nine():
+    from agentmon.demo import next_monday
+    for day, hour, ahead in ((7, 12, 7), (9, 18, 5), (13, 23, 1), (14, 8, 0), (14, 9, 7), (14, 10, 7)):
+        now = datetime(2026, 12, day, hour, 30 if hour != 9 else 0).timestamp()     # 7 and 14 Dec 2026 are Mondays
+        at = datetime.fromtimestamp(next_monday(now))
+        assert (at.weekday(), at.hour, at.minute) == (0, 9, 0) and now < at.timestamp() <= now + 7 * 86400 + 3600
+        assert (at.date() - datetime.fromtimestamp(now).date()).days == ahead
 
 
 def test_demo_harness_mix_near_weights():

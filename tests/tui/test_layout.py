@@ -268,7 +268,8 @@ def test_sections_shown_at_each_size(demo_vm, cols, rows):
     for name, word in (("hero", "── all time"), ("calendar", "── activity"), ("models", "── models")):
         assert (find_row(text, word) == L[name][1]) if L[name] else find_row(text, word) is None, name
     assert (find_row(text, "── live") is not None) == (L["side"] is not None)
-    shown = sum("peak " in row and "──" not in row for row in text)
+    main = slice(L["hero"][0], L["hero"][0] + L["hero"][2])  # the side column's rules may stand on these rows
+    shown = sum("peak " in row[main] and "──" not in row[main] for row in text)
     assert shown == ((L["models"][3] - 2) // 3 if L["models"] else 0)
     hx, _, hw, hh = L["hero"]
     marks = "▀▄█" if hh == 12 else "┏┓┃━╺"                  # the demo's number fits in blocks wherever its rows do

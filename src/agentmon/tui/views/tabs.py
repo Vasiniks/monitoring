@@ -575,9 +575,9 @@ def _account(buf: Buffer, x: int, y: int, g: dict, a: dict, on: bool, now: float
     if full:
         buf.put(x, qy, "quotas", C["fg2"])
         qy += 2
-    if not buckets:                                 # a plan has limits, reported or not
+    if not buckets:                                 # a plan has limits, reported or not; an API key has none
         if free(qy):
-            buf.put(x, qy, "none reported" if plan else "none · billed per token", C["fg1"], maxw=cw)
+            buf.put(x, qy, "none reported" if plan not in ("", "api") else "none · billed per token", C["fg1"], maxw=cw)
         return
     step = g["step"]
     if qy + (len(buckets) - 1) * step >= limit:
@@ -602,9 +602,9 @@ def draw_accounts(buf: Buffer, rect: Rect, vm: ViewModel, st: UiState) -> None:
     A section is the account's name with its harness and plan in the rule, its tokens of all
     time, a line of its tokens per day over thirty days, and its quota windows as bars. An
     account with no windows says ``none · billed per token``, or ``none reported`` when it is
-    on a plan. An account that was given a name shows its address beside its tokens. Harness
-    colour is on the swatch and the line. The selected account's name is in the accent; a
-    click on a section answers ``row:N``.
+    on a plan other than ``API``. An account that was given a name shows its address beside
+    its tokens. Harness colour is on the swatch and the line. The selected account's name is
+    in the accent; a click on a section answers ``row:N``.
     """
     x0, y0, w, h = rect
     if w < 24 or h < 1:
