@@ -12,6 +12,10 @@ with ``motion = "still"`` (or ``AGENTMON_MOTION=still``).
 
 On demo data the live sessions work: ``demo.DemoLive`` writes a made-up batch of tokens to
 one of them every few seconds, off the same one-second tick as the clock.
+
+A toast is a short note at the bottom right: what ``y`` copied, or that a label could not be
+saved. It goes away by itself after ``TOAST_SECONDS``. It is not motion, so it shows with
+``motion = "still"`` too.
 """
 
 from __future__ import annotations
@@ -20,6 +24,7 @@ import os
 import sys
 import time
 from collections.abc import Callable
+from dataclasses import replace
 
 from textual import events, work
 from textual.app import App, ComposeResult
@@ -38,10 +43,12 @@ from .layout import dashboard_layout
 from .model import LiveTracker, ViewModel, build_view_model
 from .modelchart import TodayGrow
 from .palette import C
-from .state import SESSIONS, UiState, apply_action, apply_key
+from .state import SESSIONS, UiState, apply_action, apply_key, apply_paste
 from .views import draw_screen, tab_rows
+from .views.tabs import device_name
 
 MOTION_FPS = 30
+TOAST_SECONDS = 2.6
 
 
 class AgentMon(App):
@@ -89,6 +96,8 @@ class AgentMon(App):
         self._grow = TodayGrow()
         self._anim: Timer | None = None
         self._canvas: Canvas | None = None
+        self.toast = ""
+        self._toast_timer: Timer | None = None
 
     # ------------------------------------------------------------------ layout
     def compose(self) -> ComposeResult:
@@ -161,7 +170,19 @@ class AgentMon(App):
         self.vm.now = self.clock()
         self.tracker.update({s["uid"]: s.get("tokens") or 0 for s in self.vm.live}, self.vm.now)
         self.vm.tokens_per_min = self.tracker.per_min
+        self._keep_details()
         self._draw()
+
+    def _keep_details(self) -> None:
+        """Open details stay with their session when the list changes under them, and close when it has left the list."""
+        st, vm = self.st, self.vm
+        if st.detail is None or st.tab != SESSIONS:
+            return
+        at = next((i for i, s in enumerate(vm.sessions) if s["uid"] == st.detail), None)
+        if at is None or vm.detail is None:
+            self.st, vm.detail = replace(st, detail=None), None
+        elif at != st.sel:
+            self.st = replace(st, sel=at)
 
     def _tick(self) -> None:
         """Once a second: the clock and the texts that count time, and on demo data the batches that are due."""
@@ -187,7 +208,8 @@ class AgentMon(App):
             grow = self._grow.update(today, now, key)
             moving = self.st.tab == 0 and (max(flash, default=0.0) > 0 or abs(grow - 1.0) > 1e-9)
         buf = Buffer(canvas.size.width, canvas.size.height)
-        draw_screen(buf, vm, self.st, self.gs, self.hero_font, flash=flash, grow=grow, status=self._status())
+        draw_screen(buf, vm, self.st, self.gs, self.hero_font, flash=flash, grow=grow, status=self._status(),
+                    toast=self.toast)
         canvas.set_frame(buf)
         if moving and self._anim is None:
             self._anim = self.set_interval(1 / MOTION_FPS, self._draw)
@@ -211,6 +233,7 @@ class AgentMon(App):
             "row": row[:2] if row else None,
             "label": row[2] if row else "",
             "rows": len(rows),
+            "keys": [r[1] for r in rows],
             "span": day_span(vm.daily, calendar[2]) if calendar else None,
         }
 
@@ -223,6 +246,13 @@ class AgentMon(App):
         event.stop()
         self._apply(st, effect)
 
+    def on_paste(self, event: events.Paste) -> None:
+        """A paste goes into the open input line. With none open it is ignored."""
+        st = apply_paste(self.st, event.text)
+        if st is not self.st:
+            event.stop()
+            self._apply(st, None)
+
     def on_canvas_hit(self, message: Canvas.Hit) -> None:
         self._apply(*apply_action(self.st, message.action, self._ctx()))
 
@@ -232,9 +262,7 @@ class AgentMon(App):
             self.exit()
             return
         if isinstance(effect, tuple) and effect[0] == "rename":
-            self.cfg.set_label(effect[1], effect[2])
-            self.q.labels = self.cfg.labels
-            self._rebuild()
+            self._rename(effect[1], effect[2])
             return
         if effect == "rescan":
             self.action_rescan()
@@ -247,13 +275,54 @@ class AgentMon(App):
         elif st != old:
             self._draw()
 
-    def _copy_resume(self) -> None:
-        """Copy the selected session's resume command. Only this device's sessions can be resumed here."""
-        if self.vm is None or self.st.tab != SESSIONS or not self.vm.sessions:
+    def _rename(self, key: str, label: str) -> None:
+        """Give the account ``key`` the name ``label`` (none: its own name again) and show it at once.
+
+        A label that cannot be written to the config directory is not applied either: the
+        screen would show a name that is gone at the next start.
+        """
+        labels = self.cfg.labels
+        before = dict(labels)
+        try:
+            self.cfg.set_label(key, label)
+        except OSError:
+            labels.clear()
+            labels.update(before)
+            self._show_toast("couldn't save the label")
             return
-        s = self.vm.sessions[min(self.st.sel, len(self.vm.sessions) - 1)]
-        if s.get("resume") and not s.get("device"):
+        self.q.labels = self.cfg.labels
+        self._rebuild()
+
+    def _copy_resume(self) -> None:
+        """Copy the selected session's resume command, the one whose details may be open, and say so.
+
+        Only a session of this device can be resumed here. For one of another device the
+        toast says which.
+        """
+        vm = self.vm
+        if vm is None or self.st.tab != SESSIONS or not vm.sessions:
+            return
+        s = vm.sessions[min(self.st.sel, len(vm.sessions) - 1)]
+        if s.get("device"):
+            self._show_toast(f"resume is on {device_name(vm, s['device'])}")
+        elif s.get("resume"):
             self.copy_to_clipboard(s["resume"])
+            self._show_toast(f"copied: {s['resume']}")
+        else:
+            self._show_toast("this session has no resume command")
+
+    # ------------------------------------------------------------------ toast
+    def _show_toast(self, text: str) -> None:
+        """Show ``text`` at the bottom right for ``TOAST_SECONDS``, in place of a toast that is still up."""
+        if self._toast_timer is not None:
+            self._toast_timer.stop()
+        self.toast = text
+        self._toast_timer = self.set_timer(TOAST_SECONDS, self._hide_toast)
+        self._draw()
+
+    def _hide_toast(self) -> None:
+        self.toast, self._toast_timer = "", None
+        self._draw()
 
 
 def run(demo: bool = False) -> None:

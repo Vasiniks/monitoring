@@ -1,4 +1,4 @@
-"""The whole screen as one drawing: the two bars on top, the tab's view, the key bar.
+"""The whole screen as one drawing: the two bars on top, the tab's view, the key bar, and over them help and the toast.
 
 ``draw_screen`` draws only from a ``ViewModel`` and a ``UiState``; it reads no file, no clock
 and no database. The app builds the view model, the canvas shows the buffer.
@@ -15,11 +15,12 @@ from ..model import ViewModel
 from ..modelchart import short_model
 from ..palette import C
 from ..side import TABS, draw_filter_bar, draw_key_bar, draw_top_bar
-from ..state import DASHBOARD, UiState
+from ..state import ACCOUNTS, DASHBOARD, SESSIONS, UiState
 from .dashboard import draw_dashboard, live_shown
+from .tabs import draw_accounts, draw_help, draw_sessions, draw_toast
 
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
-SESSIONS_LISTED = 300       # the most sessions a view model carries
+BODY_TOP = 3                # the row of a tab's rule: the two bars, then an empty row
 
 
 def tab_rows(vm: ViewModel, tab: int) -> list[tuple[str, str, str]]:
@@ -77,14 +78,15 @@ def chip_labels(vm: ViewModel, st: UiState) -> list[tuple[str, str]]:
 
 
 def input_hint(vm: ViewModel, st: UiState) -> str:
-    """What the key bar says beside the open input."""
+    """What the key bar says beside the open input: for a search, how many sessions it leaves, of how many."""
     if st.input is None:
         return ""
     if not st.searching:
         return "enter save · esc cancel"
-    n = len(vm.sessions)
-    count = f"{n}+" if n >= SESSIONS_LISTED else str(n)
-    return f"{count} session{'' if n == 1 else 's'} · enter keep · esc clear"
+    n = len(vm.sessions) if vm.sessions_matched is None else vm.sessions_matched
+    total = n if vm.sessions_total is None else vm.sessions_total
+    count = f"{n:,} of {total:,}" if st.search else f"{n:,}"
+    return f"{count} session{'' if total == 1 else 's'} · enter keep · esc clear"
 
 
 def _clock(now: float) -> str:
@@ -101,13 +103,14 @@ def _placeholder(buf: Buffer, st: UiState) -> None:
 
 
 def draw_screen(buf: Buffer, vm: ViewModel, st: UiState, gs: str, hero_font: str, *,
-                flash: list[float] | None = None, grow: float = 1.0, status: str = "") -> None:
+                flash: list[float] | None = None, grow: float = 1.0, status: str = "", toast: str = "") -> None:
     """Draw the screen for ``st`` into ``buf``: the top bar, the filter bar, the tab's view and the key bar.
 
     ``gs`` is the glyph set and ``hero_font`` the font of the big number (``glyphs.detect_*``).
     ``flash`` (a brightness per character of the number), ``grow`` (today's end of the model
     charts, 0..1) and ``status`` (a note for the dashboard's title rule) are the app's to pass;
-    left out, the frame is at rest.
+    left out, the frame is at rest. Open help is drawn over everything, and ``toast``, a short
+    note at the bottom right, over that.
     """
     cols, rows = buf.cols, buf.rows
     if cols <= 0 or rows <= 0:
@@ -116,11 +119,20 @@ def draw_screen(buf: Buffer, vm: ViewModel, st: UiState, gs: str, hero_font: str
     if rows >= 2:
         draw_filter_bar(buf, cols, vm.harnesses, st.harness, st.range, st.view if st.tab == DASHBOARD else None,
                         chip_labels(vm, st), st.metric)
+    body = (0, BODY_TOP, cols, rows - 1 - BODY_TOP)     # between the bars and the key bar
     if st.tab == DASHBOARD:
         draw_dashboard(buf, vm, st, gs, hero_font, flash=flash, grow=grow, status=status)
+    elif st.tab == SESSIONS:
+        draw_sessions(buf, body, vm, st)
+    elif st.tab == ACCOUNTS:
+        draw_accounts(buf, body, vm, st)
     else:
         _placeholder(buf, st)
     if rows >= 3:
         rate = vm.tokens_per_min if vm.live else None   # with nothing live there is no rate to show
         draw_key_bar(buf, cols, rows - 1, st.tab, rate, st.input, input_hint(vm, st), filtered=st.filtered,
                      calendar=dashboard_layout(cols, rows)["calendar"] is not None)
+    if st.help:
+        draw_help(buf, vm)
+    if toast:
+        draw_toast(buf, toast)

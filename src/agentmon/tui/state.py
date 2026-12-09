@@ -4,6 +4,7 @@
 ``apply_action`` give back the state after a key (by its Textual name) or after a click on a
 target a draw function registered, and with it a side effect for the app to carry out:
 ``"quit"``, ``"copy"``, ``"rescan"``, ``"pull"`` or ``("rename", account key, label)``.
+``apply_paste`` gives the state after a paste, which only an open input takes.
 
 What the state cannot know comes in ``ctx``:
 
@@ -11,6 +12,7 @@ What the state cannot know comes in ``ctx``:
 - ``devices``: the device ids, this device (``""``) first
 - ``row``: the selected row of the tab as ``(kind, key)``, with ``label`` for its name
 - ``rows``: how many rows the tab lists
+- ``keys``: the key of every row the tab lists, in its order
 - ``span``: the first and the last day the calendar shows, or ``None`` when it is not on screen
 
 Filters are the harness, the device, the search and the chips. A chip is ``(kind, key)`` with a
@@ -84,7 +86,7 @@ class UiState:
 
     def data_key(self) -> tuple:
         """Everything the queries read. While it stays the same, a new state needs no new data."""
-        return self.harness, self.range, self.view, self.metric, self.device, self.search, self.chips
+        return self.harness, self.range, self.view, self.metric, self.device, self.search, self.chips, self.detail
 
 
 # ── helpers ──
@@ -142,11 +144,21 @@ def _input_key(st: UiState, key: str) -> tuple[UiState, Effect]:
         return (closed, None) if st.rename is None else (closed, ("rename", st.rename, st.input.text.strip()))
     if out == "cancel":                                     # a search is cleared; a rename is left alone
         return replace(st, input=None, rename=None, search="" if st.rename is None else st.search), None
-    if out is st.input:
-        return st, None
-    if st.rename is None:                                   # the sessions filter as you type
-        return replace(st, input=out, search=out.text, sel=0), None
-    return replace(st, input=out), None
+    return _typed(st, out), None
+
+
+def _typed(st: UiState, line: InputLine) -> UiState:
+    """The open input is now ``line``. A search filters the sessions as it is typed."""
+    if line == st.input:
+        return st
+    if st.rename is None:
+        return replace(st, input=line, search=line.text, sel=0)
+    return replace(st, input=line)
+
+
+def apply_paste(st: UiState, text: str) -> UiState:
+    """The state after ``text`` is pasted: it goes into the open input, at the cursor. With none open, nothing."""
+    return st if st.input is None else _typed(st, st.input.insert(text))
 
 
 # ── keys ──
@@ -235,7 +247,14 @@ def _arrow(st: UiState, way: str, ctx: dict) -> UiState:
     rows = ctx.get("rows")
     if rows is not None:
         sel = min(sel, max(0, rows - 1))
-    return replace(st, sel=sel)
+    return _select(st, sel, ctx)
+
+
+def _select(st: UiState, sel: int, ctx: dict) -> UiState:
+    """Row ``sel`` is the selected one. Open details go with it."""
+    keys = ctx.get("keys") or ()
+    follows = st.detail is not None and st.tab == SESSIONS and sel < len(keys)
+    return replace(st, sel=sel, detail=keys[sel] if follows else st.detail)
 
 
 # ── clicks ──
@@ -245,8 +264,9 @@ def apply_action(st: UiState, action: str, ctx: dict) -> tuple[UiState, Effect]:
 
     ``tab:N``, ``harness:H``, ``view:V``, ``range:R``, ``metric:M`` and ``day:YYYY-MM-DD`` set
     that value; ``device:ID`` sets the device filter, or clears it when it is that device;
-    ``chip:KIND`` takes that filter off. A click closes help, and does nothing while an input
-    is open. An action that names nothing known changes nothing.
+    ``chip:KIND`` takes that filter off. ``row:N`` selects row N of the tab; on the session
+    that is selected already it opens the details, or closes them. A click closes help, and
+    does nothing while an input is open. An action that names nothing known changes nothing.
     """
     if st.input is not None:
         return st, None
@@ -270,4 +290,11 @@ def apply_action(st: UiState, action: str, ctx: dict) -> tuple[UiState, Effect]:
         return replace(st, device="all" if st.device == value else value), None
     if kind == "chip" and value:
         return _without_chip(st, value), None
+    if kind == "row" and value.isdigit() and st.tab != DASHBOARD:
+        i, keys = int(value), ctx.get("keys") or ()
+        if i >= ctx.get("rows", len(keys)):
+            return st, None
+        if st.tab == SESSIONS and i == st.sel and i < len(keys):
+            return _pick_row(st, ("session", keys[i])), None
+        return _select(st, i, ctx), None
     return st, None

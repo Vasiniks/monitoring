@@ -6,10 +6,13 @@ import math
 import time
 from dataclasses import dataclass, field, replace
 
-from ..query import Query
+from ..query import RANGES, Query, short_project
 from .palette import HARNESS
 
 SYNC_FRESH_S = 600
+SESSIONS_LISTED = 1000  # the most sessions a view model carries; the count beside the list is of all of them
+# What a session never takes to another device. A row from one that has them all the same loses them here.
+PRIVATE_FIELDS = ("first_prompt", "path", "resume", "extra")
 OS_NAMES = {"darwin": "macOS", "macos": "macOS", "mac": "macOS", "windows": "Windows", "win32": "Windows",
             "linux": "Linux"}
 
@@ -30,6 +33,9 @@ class ViewModel:
     tokens_per_min: float
     demo: bool = False
     harnesses: list[str] = field(default_factory=list)  # every harness with usage, whatever the filters
+    sessions_matched: int | None = None     # the sessions the filters let through, listed or not
+    sessions_total: int | None = None       # the same with no search and no chip on
+    detail: dict | None = None              # the session whose details are open (``UiState.detail``)
 
 
 class LiveTracker:
@@ -87,6 +93,40 @@ def _harnesses(q: Query) -> list[str]:
     return [h for h in HARNESS if h in found] + sorted(h for h in found if h not in HARNESS)
 
 
+def peer_safe(s: dict) -> dict:
+    """A session row as the views may show it.
+
+    A session of another device arrives without its first prompt, path, resume command and
+    extra, and with the last part of its project's path only. A row that carries more than
+    that is cut down to it here, so that no view can show what is not shared.
+    """
+    if not s.get("device"):
+        return s
+    out = dict(s)
+    if out.get("first_prompt") and out.get("title") == out["first_prompt"]:
+        out["title"] = out.get("sid") or ""             # the list's title falls back to the first prompt
+    for k in PRIVATE_FIELDS:
+        out[k] = None
+    if out.get("project"):
+        out["project"] = short_project(out["project"])
+    return out
+
+
+def _detail(q: Query, uid: str, live_map: dict, accounts: list[dict], devices: list[dict]) -> dict | None:
+    """The session ``uid`` for its details: its models and timeline, and the names to write."""
+    s = q.session(uid)
+    if s is None:
+        return None
+    s = peer_safe(s)
+    s["title"] = s.get("title") or s.get("first_prompt") or s.get("sid") or ""
+    device = s.get("device") or ""
+    s["device_name"] = next((str(d.get("name") or "") for d in devices if d.get("id") == device), "") or device
+    key = s.get("account")
+    s["account_label"] = next((str(a["label"]) for a in accounts if a["key"] == key), None) or (q.label(key) if key else "")
+    s["live"] = live_map.get(uid)
+    return s
+
+
 def build_view_model(q: Query, st, live_map: dict, tracker: LiveTracker, demo: bool) -> ViewModel:
     now = time.time()
     f = replace(st.filters(), metric=st.metric)
@@ -97,6 +137,9 @@ def build_view_model(q: Query, st, live_map: dict, tracker: LiveTracker, demo: b
     alltime = q.alltime(f)
     ring = sorted(alltime["by_harness"].items(), key=lambda kv: -kv[1])
     accounts = q.accounts(f)
+    totals = q.account_totals(f)
+    for a in accounts:
+        a["alltime"] = totals.get(a["key"], 0)
     quotas = []
     for a in accounts:
         for b in ((a.get("quota") or {}).get("buckets") or []):
@@ -106,9 +149,19 @@ def build_view_model(q: Query, st, live_map: dict, tracker: LiveTracker, demo: b
                            "used_pct": round((1 - b["remaining"]) * 100), "resets_at": b.get("resets_at")})
     devices = [_device_view(d, now) for d in
                q.devices(f, this_name="macbook" if demo else None, this_os="macOS" if demo else None)]
+    sessions = [peer_safe(s) for s in q.sessions(f, limit=SESSIONS_LISTED)]
+    matched = len(sessions) if len(sessions) < SESSIONS_LISTED else q.session_count(f)
+    total = matched
+    if f.search or f.accounts or f.models or f.projects or f.until:     # a search or a chip is on (a day sets until)
+        rng = getattr(st, "range", f.range)
+        base = f.with_range(rng) if rng in RANGES else f
+        total = q.session_count(replace(base, search="", accounts=None, models=None, projects=None))
+    uid = getattr(st, "detail", None)
     return ViewModel(
         now=now, alltime=alltime, ring_items=ring, daily=q.daily(f, 385, now),
         models=q.model_series(f, st.view, now), live=q.live(live_map), quotas=quotas, accounts=accounts,
-        sessions=q.sessions(f, limit=300), projects=q.top(f, "project", limit=50), devices=devices,
+        sessions=sessions, projects=q.top(f, "project", limit=50), devices=devices,
         tokens_per_min=tracker.per_min, demo=demo, harnesses=_harnesses(q),
+        sessions_matched=matched, sessions_total=total,
+        detail=_detail(q, uid, live_map, accounts, devices) if uid else None,
     )

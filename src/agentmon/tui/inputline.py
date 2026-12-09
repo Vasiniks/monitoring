@@ -10,6 +10,8 @@ from dataclasses import dataclass, replace
 
 from textual.keys import REPLACED_KEYS, key_to_character
 
+PASTE_MOST = 500    # the characters one paste may add to the line
+
 
 def _character(key: str) -> str | None:
     """The character a key types, by its Textual name (``a``, ``A``, ``space``, ``slash``, ``full_stop``)."""
@@ -57,6 +59,16 @@ class InputLine:
         if k == "ctrl+u":
             return replace(self, text="", cursor=0)
         ch = _character(k)
-        if ch is None:
+        return self if ch is None else self.insert(ch)
+
+    def insert(self, s: str) -> InputLine:
+        """The line with ``s`` put in at the cursor, as a paste does, and the cursor after it.
+
+        Only what can be printed goes in: line breaks, tabs and control characters are left
+        out. At most ``PASTE_MOST`` characters of a paste are taken.
+        """
+        s = "".join(ch for ch in s if ch.isprintable())[:PASTE_MOST]
+        if not s:
             return self
-        return replace(self, text=text[:at] + ch + text[at:], cursor=at + 1)
+        at = self.cursor
+        return replace(self, text=self.text[:at] + s + self.text[at:], cursor=at + len(s))

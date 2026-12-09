@@ -271,11 +271,12 @@ def test_apply_action_maps_every_click_target():
 
 def test_data_key_changes_only_with_what_the_queries_read():
     base = UiState()
-    for same in (UiState(tab=3), UiState(day=date(2026, 12, 3)), UiState(sel=4), UiState(help=True), UiState(detail="u"),
+    for same in (UiState(tab=3), UiState(day=date(2026, 12, 3)), UiState(sel=4), UiState(help=True),
                  UiState(input=InputLine("rename x ▸", "y", 1), rename="k")):
         assert same.data_key() == base.data_key()
     for other in (UiState(harness="codex"), UiState(range="7d"), UiState(view="hourly"), UiState(metric="cost"),
-                  UiState(device=""), UiState(search="x"), UiState(chips=(("model", "m"),))):
+                  UiState(device=""), UiState(search="x"), UiState(chips=(("model", "m"),)),
+                  UiState(detail="u")):                                  # open details are read from the index
         assert other.data_key() != base.data_key()
 
 
@@ -287,6 +288,7 @@ def test_any_keys_at_any_size_draw_without_error():
     from agentmon.query import Query
     from agentmon.tui.calendar import day_span
     from agentmon.tui.model import LiveTracker, build_view_model
+    from agentmon.tui.palette import mix
     from agentmon.tui.views import draw_screen, tab_rows
 
     store, live = build_demo_store(days=120)
@@ -306,19 +308,22 @@ def test_any_keys_at_any_size_draw_without_error():
         cols, rows = sizes[step % len(sizes)]
         buf = Buffer(cols, rows)
         draw_screen(buf, vm, st, ("octant", "sextant", "half")[step % 3], ("blocks", "lines")[step % 2],
-                    flash=[rng.random()] * 8, grow=rng.random())
-        assert buf.row_text(0).lstrip().startswith("mntr") and buf.get(0, rows - 1).bg == C["bg1"]
+                    flash=[rng.random()] * 8, grow=rng.random(), toast="copied: x" if step % 5 == 0 else "")
+        bar = mix(C["bg1"], C["bg0"], 0.66) if st.help else C["bg1"]     # help dims the bars with the rest
+        assert buf.row_text(0).lstrip().startswith("mntr") and buf.get(0, rows - 1).bg == bar
         listed = tab_rows(vm, st.tab)
         row = listed[min(st.sel, len(listed) - 1)] if listed else None
         calendar = dashboard_layout(cols, rows)["calendar"]
         ctx = {"harnesses": vm.harnesses, "devices": [d["id"] for d in vm.devices], "row": row[:2] if row else None,
-               "label": row[2] if row else "", "rows": len(listed),
+               "label": row[2] if row else "", "rows": len(listed), "keys": [r[1] for r in listed],
                "span": day_span(vm.daily, calendar[2]) if calendar else None}
         st, effect = apply_key(st, rng.choice(pool), ctx)
         assert effect in (None, "quit", "copy", "pull", "rescan") or effect[0] == "rename"
         assert 0 <= st.tab <= 5 and st.sel >= 0
-        seen.add((st.tab, bool(st.chips), st.device != "all", st.input is not None, st.help, st.day is not None))
+        seen.add((st.tab, bool(st.chips), st.device != "all", st.input is not None, st.help, st.day is not None,
+                  st.detail is not None))
     assert len(seen) > 25 and {t for t, *_ in seen} == set(range(6))        # the walk went places
+    assert {(tab, help_, detail) for tab, _, _, _, help_, _, detail in seen} >= {(1, False, True), (2, True, False)}
 
 
 # ── the canvas ──
@@ -454,7 +459,8 @@ async def test_keys_change_the_state_and_the_frame(tmp_path):
 
         for i, k in enumerate("23456"):
             await pilot.press(k)
-            assert app.st.tab == i + 1 and "coming in the next task" in canvas.text_dump()
+            shows = ("── sessions ─", "tokens, all time", *["coming in the next task"] * 3)[i]
+            assert app.st.tab == i + 1 and shows in canvas.text_dump()
         await pilot.press("tab")                                         # Textual's own tab binding does not take it
         assert app.st.tab == 0
         await pilot.press("shift+tab", "up", "down", "down")

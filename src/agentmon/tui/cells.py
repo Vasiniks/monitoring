@@ -20,7 +20,7 @@ from rich.segment import Segment
 from rich.style import Style
 from textual.strip import Strip
 
-from .palette import C
+from .palette import C, mix
 
 _FG = C["fg1"]
 _BG = C["bg0"]
@@ -238,6 +238,12 @@ class Buffer:
         for j in range(y0, y1):
             a = j * cols + x0
             self._claim[a:a + n] = b"\x01" * n
+
+    def dim(self, toward: str, t: float) -> None:
+        """Blend the colours of every cell toward ``toward`` by ``t``: one even veil, for under an overlay."""
+        shade = {c: mix(c, toward, t) for c in {*self._fg, *self._bg}}
+        self._fg = [shade[c] for c in self._fg]
+        self._bg = [shade[c] for c in self._bg]
 
     # ── reading ──
 

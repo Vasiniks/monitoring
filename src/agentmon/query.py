@@ -173,13 +173,13 @@ class Query:
         if f.devices is not None:
             c.append(f"{alias}.device IN ({','.join('?' * len(f.devices))})")
             p += sorted(f.devices)
-        if f.search:
+        if f.search:                        # the title as it is listed, the project, the model, the branch, the id
             like = f"%{f.search}%"
             c.append(
-                f"({alias}.title LIKE ? OR {alias}.project LIKE ? OR {alias}.first_prompt LIKE ? "
-                f"OR {alias}.model LIKE ? OR {alias}.sid LIKE ? OR {alias}.branch LIKE ?)"
+                f"(coalesce(nullif({alias}.title,''), {alias}.first_prompt, {alias}.sid) LIKE ? "
+                f"OR {alias}.project LIKE ? OR {alias}.model LIKE ? OR {alias}.sid LIKE ? OR {alias}.branch LIKE ?)"
             )
-            p += [like] * 6
+            p += [like] * 5
         return (" AND ".join(c) or "1"), p
 
     def label(self, key: str | None, email: str | None = None, plan: str | None = None) -> str:
@@ -258,7 +258,8 @@ class Query:
         "model": "s.model", "requests": "s.requests", "duration": "(s.updated - s.started)",
     }
 
-    def sessions(self, f: Filters, sort: str = "updated", desc: bool = True, limit: int = 3000) -> list[dict]:
+    def _sessions_where(self, f: Filters) -> tuple[str, list]:
+        """The sessions ``f`` lets through: those with usage it matches, and those with none that it would."""
         uw, up = self._usage_where(f, "u")
         sw, sp = self._session_where(f, "s")
         nousage = ["NOT EXISTS(SELECT 1 FROM usage u0 WHERE u0.uid=s.uid)"]
@@ -274,15 +275,25 @@ class Query:
         if f.accounts is not None:
             nousage.append(f"s.account IN ({','.join('?' * len(f.accounts))})")
             np += sorted(f.accounts)
+        where = (f"({sw}) AND (EXISTS(SELECT 1 FROM usage u WHERE u.uid=s.uid AND {uw}) "
+                 f"OR ({' AND '.join(nousage)}))")
+        return where, sp + up + np
+
+    def sessions(self, f: Filters, sort: str = "updated", desc: bool = True, limit: int = 3000) -> list[dict]:
+        where, params = self._sessions_where(f)
         order = self.SORTS.get(sort, "s.updated")
         rows = self.conn.execute(
             f"SELECT s.*, (s.input+s.output+s.cache_read+s.cache_write) tokens, "
             f"coalesce(nullif(s.title,''), s.first_prompt, s.sid) title FROM sessions s "
-            f"WHERE ({sw}) AND (EXISTS(SELECT 1 FROM usage u WHERE u.uid=s.uid AND {uw}) OR ({' AND '.join(nousage)})) "
-            f"ORDER BY {order} {'DESC' if desc else 'ASC'} NULLS LAST LIMIT ?",
-            sp + up + np + [limit],
+            f"WHERE {where} ORDER BY {order} {'DESC' if desc else 'ASC'} NULLS LAST LIMIT ?",
+            params + [limit],
         ).fetchall()
         return [dict(r) for r in rows]
+
+    def session_count(self, f: Filters) -> int:
+        """How many sessions ``sessions(f)`` would list with no limit."""
+        where, params = self._sessions_where(f)
+        return int(self.conn.execute(f"SELECT count(*) FROM sessions s WHERE {where}", params).fetchone()[0])
 
     def session(self, uid: str) -> dict | None:
         r = self.conn.execute(
@@ -377,6 +388,12 @@ class Query:
             })
         out.sort(key=lambda a: (-(a["tokens"] or 0), -(a["last"] or 0), a["label"]))
         return out
+
+    def account_totals(self, f: Filters) -> dict[str, int]:
+        """All-time tokens per account key; ignores the range and the account filter, respects the others."""
+        w, p = self._usage_where(replace(f, since=None, until=None, accounts=None))
+        return {r[0]: int(r[1] or 0) for r in self.conn.execute(
+            f"SELECT u.account, sum({TOKENS_SQL}) FROM usage u WHERE {w} GROUP BY u.account", p)}
 
     # ---- r6 views ---------------------------------------------------------
     def alltime(self, f: Filters) -> dict:
