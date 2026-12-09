@@ -123,11 +123,16 @@ def detect_glyphs(env: Mapping[str, str], platform: str, encoding: str | None, c
 
 
 def detect_hero_font(env: Mapping[str, str], platform: str) -> str:
-    """How the big number is drawn: ``"blocks"``, or ``"lines"`` where block rows show gaps."""
-    if (env.get("TERM_PROGRAM") == "Apple_Terminal" or env.get("AGENTMON_HERO") == "lines"
-            or _legacy_console(env, platform)):
-        return "lines"
-    return "blocks"
+    """How the big number is drawn: ``"blocks"``, or ``"lines"`` where block rows show gaps.
+
+    ``AGENTMON_HERO`` set to either one wins. Otherwise only Terminal.app gets the lines: the
+    old Windows console keeps the blocks, as its fonts lack the heavy box drawing of the line
+    digits. ``platform`` is not needed for the rule as it stands.
+    """
+    choice = env.get("AGENTMON_HERO")
+    if choice in ("lines", "blocks"):
+        return choice
+    return "lines" if env.get("TERM_PROGRAM") == "Apple_Terminal" else "blocks"
 
 
 # ── drawing ──

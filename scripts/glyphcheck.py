@@ -97,10 +97,10 @@ def detect_glyphs(env, platform, encoding, cfg_value="auto"):
 
 def detect_hero_font(env, platform):
     """How agentmon would draw the big number. A copy of the rule in src/agentmon/tui/glyphs.py."""
-    if (env.get("TERM_PROGRAM") == "Apple_Terminal" or env.get("AGENTMON_HERO") == "lines"
-            or legacy_console(env, platform)):
-        return "lines"
-    return "blocks"
+    choice = env.get("AGENTMON_HERO")
+    if choice in ("lines", "blocks"):
+        return choice
+    return "lines" if env.get("TERM_PROGRAM") == "Apple_Terminal" else "blocks"
 
 
 def auto_choice(env, platform, encoding):

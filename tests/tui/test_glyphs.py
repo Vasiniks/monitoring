@@ -88,10 +88,21 @@ def test_hero_font():
     assert detect_hero_font({}, "linux") == "blocks"
 
 
-def test_hero_font_override_and_legacy_console():
+def test_hero_font_override_wins_both_ways():
+    terminal_app = {"TERM_PROGRAM": "Apple_Terminal"}
     assert detect_hero_font({"TERM_PROGRAM": "ghostty", "AGENTMON_HERO": "lines"}, "darwin") == "lines"
     assert detect_hero_font({"TERM_PROGRAM": "ghostty", "AGENTMON_HERO": "blocks"}, "darwin") == "blocks"
-    assert detect_hero_font({}, "win32") == "lines"
+    assert detect_hero_font({**terminal_app, "AGENTMON_HERO": "blocks"}, "darwin") == "blocks"
+    assert detect_hero_font({"AGENTMON_HERO": "lines"}, "win32") == "lines"
+    for other in ("", "auto", "big", "Lines"):                      # not a font: detection decides
+        assert detect_hero_font({**terminal_app, "AGENTMON_HERO": other}, "darwin") == "lines"
+        assert detect_hero_font({"TERM_PROGRAM": "ghostty", "AGENTMON_HERO": other}, "darwin") == "blocks"
+
+
+def test_hero_font_legacy_console_keeps_blocks():
+    # its fonts hold the block characters but not the heavy box drawing of the line digits
+    assert detect_hero_font({}, "win32") == "blocks"
+    assert detect_glyphs({}, "win32", "utf-8") == "half"
     assert detect_hero_font({"WT_SESSION": "x"}, "win32") == "blocks"
     assert detect_hero_font({"ConEmuANSI": "ON"}, "win32") == "blocks"
     assert detect_hero_font({"TERM": "xterm-256color"}, "win32") == "blocks"
@@ -343,7 +354,7 @@ def test_glyphcheck_rules_match_the_app(glyphcheck):
         "KITTY_WINDOW_ID": (None, "1"),
         "WT_SESSION": (None, "x"),
         "AGENTMON_GLYPHS": (None, "quadrant", "basic"),
-        "AGENTMON_HERO": (None, "lines"),
+        "AGENTMON_HERO": (None, "lines", "blocks", "big"),
     }
     n = 0
     for values in itertools.product(*options.values()):
@@ -383,3 +394,6 @@ def test_glyphcheck_prints(glyphcheck, capsys, monkeypatch):
     glyphcheck.main()
     out = capsys.readouterr().out
     assert "half glyphs" in out and "lines number" in out
+    monkeypatch.setenv("AGENTMON_HERO", "blocks")
+    glyphcheck.main()
+    assert "blocks number" in capsys.readouterr().out
