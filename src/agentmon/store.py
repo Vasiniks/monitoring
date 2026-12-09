@@ -100,7 +100,8 @@ CREATE TABLE IF NOT EXISTS devices(
   last_seen REAL,
   last_pull REAL,
   cursor INTEGER DEFAULT 0,
-  state TEXT
+  state TEXT,
+  epoch TEXT
 );
 CREATE TABLE IF NOT EXISTS seen(key TEXT PRIMARY KEY) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
@@ -122,6 +123,7 @@ EXPORT_SESSION_COLUMNS = ("uid", "harness", "sid") + _S_STR + _S_NUM + _S_INT + 
 _U_INT = ("input", "output", "cache_read", "cache_write", "reasoning", "requests")
 EXPORT_USAGE_COLUMNS = ("uid", "model", "hour", "harness", "account") + _U_INT + ("cost",)
 EXPORT_ACCOUNT_COLUMNS = ("key", "harness", "plan", "quota", "updated")
+_QUOTA_MAX = 16 * 1024
 _DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 
@@ -140,6 +142,8 @@ class Store:
         self._lock = threading.RLock()
         # The device id lives outside the cache DB: _migrate drops every table, and a
         # new id would make every peer keep a duplicate copy of this device's rows.
+        if device_id is not None and not _DEVICE_ID_RE.match(str(device_id)):
+            raise ValueError("bad device id")
         self._device_id = device_id or _load_device_id()
         self._rev = 0
         self._rev_loaded = False
@@ -188,16 +192,22 @@ class Store:
     # ---- transactions -------------------------------------------------
     def commit(self) -> None:
         with self._lock:
-            if self._rev_loaded:
+            if self._rev_loaded and self.conn.in_transaction:
                 self.set_meta("rev", self._rev)
-                self._rev_loaded = False
+            self._rev_loaded = False
             self.conn.commit()
 
     def next_rev(self) -> int:
-        """Next local revision. Re-read from meta at the start of each transaction so
-        a second Store on the same file (the TUI's writer) never reuses a number."""
+        """Next local revision, allocated while holding the write lock.
+
+        The counter is read at the start of a write transaction after taking the
+        SQLite write lock (BEGIN IMMEDIATE), so a second Store on the same file can
+        neither reuse a number nor write a smaller one back: rev order is commit order.
+        If DML already ran in this transaction the lock is already held."""
         with self._lock:
-            if not self._rev_loaded:
+            if not (self._rev_loaded and self.conn.in_transaction):
+                if not self.conn.in_transaction:
+                    self.conn.execute("BEGIN IMMEDIATE")
                 self._rev = int(self.get_meta("rev", "0") or 0)
                 self._rev_loaded = True
             self._rev += 1
@@ -381,27 +391,35 @@ class Store:
         quota: dict | None = None,
     ) -> str:
         key = f"{harness}:{account}"
+        qjson = json.dumps(quota) if quota else None
         existing = self.conn.execute("SELECT * FROM accounts WHERE key=?", (key,)).fetchone()
         if existing is None:
             self.conn.execute(
                 "INSERT INTO accounts(key,harness,account,email,plan,org,quota,updated,device,rev) "
                 "VALUES(?,?,?,?,?,?,?,?,'',?)",
-                (key, harness, account, email, plan, org, json.dumps(quota) if quota else None, time.time(),
-                 self.next_rev()),
+                (key, harness, account, email, plan, org, qjson, time.time(), self.next_rev()),
             )
         else:
-            self.conn.execute(
-                "UPDATE accounts SET email=coalesce(?,email), plan=coalesce(?,plan), org=coalesce(?,org), "
-                "quota=coalesce(?,quota), updated=?, device='', rev=? WHERE key=?",
-                (email, plan, org, json.dumps(quota) if quota else None, time.time(), self.next_rev(), key),
-            )
+            shared = (plan is not None and plan != existing["plan"]) or (qjson is not None and qjson != existing["quota"])
+            local = (email is not None and email != existing["email"]) or (org is not None and org != existing["org"])
+            if shared:
+                # Only a real change takes the row back from a peer and re-exports it.
+                self.conn.execute(
+                    "UPDATE accounts SET email=coalesce(?,email), plan=coalesce(?,plan), org=coalesce(?,org), "
+                    "quota=coalesce(?,quota), updated=?, device='', rev=? WHERE key=?",
+                    (email, plan, org, qjson, time.time(), self.next_rev(), key),
+                )
+            elif local:
+                self.conn.execute(
+                    "UPDATE accounts SET email=coalesce(?,email), org=coalesce(?,org) WHERE key=?", (email, org, key)
+                )
         return key
 
     # ---- device linking -----------------------------------------------
     _REV_UNION = (
         "SELECT rev FROM sessions WHERE device='' AND rev>:s UNION ALL "
         "SELECT rev FROM usage WHERE device='' AND rev>:s UNION ALL "
-        "SELECT rev FROM accounts WHERE device='' AND rev>:s"
+        "SELECT rev FROM accounts WHERE device='' AND rev>:s AND instr(key,'@')=0"
     )
 
     def export_since(self, since: int, limit: int) -> dict:
@@ -414,47 +432,56 @@ class Store:
         """
         since = int(since)
         limit = max(1, int(limit))
-        with self._lock:
-            c = self.conn
-            u = self._REV_UNION
-            edge = c.execute(f"SELECT rev FROM ({u}) ORDER BY rev LIMIT 1 OFFSET :o", {"s": since, "o": limit - 1}).fetchone()
-            if edge is None:
-                upper = c.execute(f"SELECT max(rev) FROM ({u})", {"s": since}).fetchone()[0]
-            else:
-                upper = edge[0]
-                n_le = c.execute(f"SELECT count(*) FROM ({u}) WHERE rev<=:u", {"s": since, "u": upper}).fetchone()[0]
-                if n_le > limit:
-                    lower = c.execute(f"SELECT max(rev) FROM ({u}) WHERE rev<:u", {"s": since, "u": upper}).fetchone()[0]
-                    if lower is not None:
-                        upper = lower
-            out: dict[str, Any] = {
-                "device_id": self.device_id, "epoch": self.epoch, "rev": since, "more": False,
-                "sessions": [], "usage": [], "accounts": [],
-            }
-            if upper is None:
-                return out
-            out["rev"] = upper
-            args = (since, upper)
-            for r in c.execute(
-                f"SELECT {','.join(EXPORT_SESSION_COLUMNS)} FROM sessions WHERE device='' AND rev>? AND rev<=? ORDER BY rev, uid", args
-            ):
-                row = dict(r)
-                row["project"] = _basename(row["project"])
-                out["sessions"].append(row)
-            out["usage"] = [
-                dict(r) for r in c.execute(
-                    f"SELECT {','.join(EXPORT_USAGE_COLUMNS)} FROM usage WHERE device='' AND rev>? AND rev<=? ORDER BY rev", args
-                )
-            ]
-            out["accounts"] = [
-                dict(r) for r in c.execute(
-                    f"SELECT {','.join(EXPORT_ACCOUNT_COLUMNS)} FROM accounts WHERE device='' AND rev>? AND rev<=? ORDER BY rev", args
-                )
-            ]
-            out["more"] = c.execute(f"SELECT 1 FROM ({u}) WHERE rev>:u LIMIT 1", {"s": since, "u": upper}).fetchone() is not None
-            return out
+        # A separate connection in one read transaction: only committed rows, one snapshot.
+        c = self.reader()
+        try:
+            c.execute("BEGIN")
+            return self._export(c, since, limit)
+        finally:
+            c.close()
 
-    def apply_peer(self, device_id: str, payload: dict) -> int:
+    def _export(self, c: sqlite3.Connection, since: int, limit: int) -> dict:
+        u = self._REV_UNION
+        edge = c.execute(f"SELECT rev FROM ({u}) ORDER BY rev LIMIT 1 OFFSET :o", {"s": since, "o": limit - 1}).fetchone()
+        if edge is None:
+            upper = c.execute(f"SELECT max(rev) FROM ({u})", {"s": since}).fetchone()[0]
+        else:
+            upper = edge[0]
+            n_le = c.execute(f"SELECT count(*) FROM ({u}) WHERE rev<=:u", {"s": since, "u": upper}).fetchone()[0]
+            if n_le > limit:
+                lower = c.execute(f"SELECT max(rev) FROM ({u}) WHERE rev<:u", {"s": since, "u": upper}).fetchone()[0]
+                if lower is not None:
+                    upper = lower
+        out: dict[str, Any] = {
+            "device_id": self.device_id, "epoch": (c.execute("SELECT value FROM meta WHERE key='epoch'").fetchone() or [""])[0], "rev": since, "more": False,
+            "sessions": [], "usage": [], "accounts": [],
+        }
+        if upper is None:
+            return out
+        out["rev"] = upper
+        args = (since, upper)
+        for r in c.execute(
+            f"SELECT {','.join(EXPORT_SESSION_COLUMNS)} FROM sessions WHERE device='' AND rev>? AND rev<=? ORDER BY rev, uid", args
+        ):
+            row = dict(r)
+            row["project"] = _basename(row["project"])
+            out["sessions"].append(row)
+        out["usage"] = [
+            dict(r) for r in c.execute(
+                f"SELECT {','.join(EXPORT_USAGE_COLUMNS)} FROM usage WHERE device='' AND rev>? AND rev<=? ORDER BY rev", args
+            )
+        ]
+        out["accounts"] = [
+            dict(r) for r in c.execute(
+                f"SELECT {','.join(EXPORT_ACCOUNT_COLUMNS)} FROM accounts WHERE device='' AND rev>? AND rev<=? AND instr(key,'@')=0 ORDER BY rev", args
+            )
+        ]
+        out["more"] = c.execute(f"SELECT 1 FROM ({u}) WHERE rev>:u LIMIT 1", {"s": since, "u": upper}).fetchone() is not None
+        return out
+
+    def apply_peer(
+        self, device_id: str, payload: dict, cursor: int | None = None, epoch: str | None = None
+    ) -> int:
         """Store a peer's exported rows in one transaction; return the rows applied.
 
         Validates everything first. Raises ValueError (nothing committed) on a bad
@@ -470,6 +497,10 @@ class Store:
             raise ValueError("payload device_id mismatch")
         if "rev" in payload and not _is_int(payload["rev"]):
             raise ValueError("bad rev")
+        if cursor is not None and not _is_int(cursor):
+            raise ValueError("bad cursor")
+        if epoch is not None and not (isinstance(epoch, str) and len(epoch) <= 64):
+            raise ValueError("bad epoch")
         sessions = [_check_session(r) for r in _rows(payload, "sessions")]
         usage = [_check_usage(r) for r in _rows(payload, "usage")]
         accounts = [_check_account(r) for r in _rows(payload, "accounts")]
@@ -515,8 +546,15 @@ class Store:
                     else:
                         continue
                     applied += 1
+                if cursor is not None or epoch is not None:
+                    self.conn.execute(
+                        "INSERT INTO devices(id,cursor,epoch,last_pull) VALUES(?,coalesce(?,0),?,?) "
+                        "ON CONFLICT(id) DO UPDATE SET cursor=coalesce(?,cursor), epoch=coalesce(?,epoch), "
+                        "last_pull=excluded.last_pull",
+                        (device_id, cursor, epoch, time.time(), cursor, epoch),
+                    )
                 self.conn.commit()
-            except sqlite3.Error as e:
+            except (sqlite3.Error, OverflowError, UnicodeError) as e:
                 self.conn.rollback()
                 raise ValueError(f"could not store peer rows: {e}") from e
             except BaseException:
@@ -525,6 +563,8 @@ class Store:
         return applied
 
     def forget_device(self, device_id: str) -> None:
+        if not isinstance(device_id, str) or not _DEVICE_ID_RE.match(device_id) or device_id == self.device_id:
+            raise ValueError("bad device id")
         with self._lock:
             self.commit()
             for t in ("sessions", "usage", "accounts"):
@@ -556,11 +596,15 @@ def _basename(p: Any) -> Any:
 
 
 def _is_int(v: Any) -> bool:
-    return isinstance(v, int) and not isinstance(v, bool)
+    return isinstance(v, int) and not isinstance(v, bool) and -(2**63) <= v < 2**63
 
 
 def _is_num(v: Any) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+    if isinstance(v, bool):
+        return False
+    if isinstance(v, int):
+        return -(2**63) <= v < 2**63
+    return isinstance(v, float) and math.isfinite(v)
 
 
 def _rows(payload: dict, name: str) -> list:
@@ -612,8 +656,10 @@ def _check_account(r: dict) -> dict:
     if not out["key"].startswith(out["harness"] + ":") or len(out["key"]) <= len(out["harness"]) + 1:
         raise ValueError("account key does not match harness")
     if out["quota"] is not None:
+        if len(out["quota"]) > _QUOTA_MAX:
+            raise ValueError("quota too large")
         try:
             json.loads(out["quota"])
-        except ValueError as e:
+        except (ValueError, RecursionError) as e:
             raise ValueError("quota is not valid JSON") from e
     return out

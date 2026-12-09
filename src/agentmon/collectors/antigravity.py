@@ -5,6 +5,7 @@ Only quota/plan fields are read; tokens in those files are never touched or stor
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -54,7 +55,7 @@ class AntigravityCollector(Collector):
                 for m in q.get("models") or [] if m.get("percentage") is not None
             ]
             store.upsert_account(
-                H, email, email=email,
+                H, hashlib.sha256(email.strip().lower().encode()).hexdigest()[:12], email=email,
                 plan=(q.get("subscription_tier") or "").replace("Antigravity ", "").replace(" Quota", "") or None,
                 quota={
                     "buckets": buckets,
