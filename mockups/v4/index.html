@@ -18,6 +18,8 @@
 </style></head><body>
 <h1><b>mntr</b> · mockups</h1>
 <p class="sub">Five directions for the TUI, drawn as real terminal character grids. Demo data only. Click one to open it full size, then press <code>?</code> for its keys.</p>
+<h2 class="sec">Round 6 · fish, activity squares, model graph</h2>
+<div class="grid" id="g6"></div>
 <h2 class="sec">Round 5 · one colour system, two palettes</h2>
 <div class="grid" id="g5"></div>
 <h2 class="sec">Round 4 · rain, rearranged</h2>
@@ -51,6 +53,9 @@ const M3 = [
   ['s-rain', 'Rain', 'rain that follows the token rate, ripples, new pie', 'Opus 5.5'],
 ];
 document.getElementById('g3').innerHTML = M3.map(card).join('');
+document.getElementById('g6').innerHTML = [
+  ['r6-fish', 'Aquarium · Fable', 'activity squares on top, per-model graph below, smooth pie, fish by Fable', 'Fable 5.2'],
+].map(card).join('');
 document.getElementById('g5').innerHTML = [
   ['r5-rain/?palette=night', 'Night', 'cool slate tones, one accent, quieter type', 'Opus 5.5'],
   ['r5-rain/?palette=sodium', 'Sodium', 'rain under a streetlight: warm amber tones, harnesses by texture', 'Opus 5.5'],
