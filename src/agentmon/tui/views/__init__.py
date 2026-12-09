@@ -10,6 +10,7 @@ from datetime import date, datetime
 
 from ...query import short_project
 from ..cells import Buffer, rule
+from ..layout import dashboard_layout
 from ..model import ViewModel
 from ..modelchart import short_model
 from ..palette import C
@@ -120,5 +121,6 @@ def draw_screen(buf: Buffer, vm: ViewModel, st: UiState, gs: str, hero_font: str
     else:
         _placeholder(buf, st)
     if rows >= 3:
-        draw_key_bar(buf, cols, rows - 1, st.tab, vm.tokens_per_min, st.input, input_hint(vm, st),
-                     filtered=st.filtered)
+        rate = vm.tokens_per_min if vm.live else None   # with nothing live there is no rate to show
+        draw_key_bar(buf, cols, rows - 1, st.tab, rate, st.input, input_hint(vm, st), filtered=st.filtered,
+                     calendar=dashboard_layout(cols, rows)["calendar"] is not None)

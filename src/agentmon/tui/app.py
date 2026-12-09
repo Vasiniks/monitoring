@@ -9,6 +9,9 @@ to the canvas, which repaints the rows that changed.
 Two things move outside the water: a changed digit of the big number brightens, and today's
 end of the model charts grows. A short timer runs only while one of them does, and never
 with ``motion = "still"`` (or ``AGENTMON_MOTION=still``).
+
+On demo data the live sessions work: ``demo.DemoLive`` writes a made-up batch of tokens to
+one of them every few seconds, off the same one-second tick as the clock.
 """
 
 from __future__ import annotations
@@ -16,6 +19,7 @@ from __future__ import annotations
 import os
 import sys
 import time
+from collections.abc import Callable
 
 from textual import events, work
 from textual.app import App, ComposeResult
@@ -47,15 +51,20 @@ class AgentMon(App):
     Screen {{ background: {C["bg0"]}; }}
     """
 
-    def __init__(self, demo: bool = False, store: Store | None = None, collectors=None, live: dict | None = None) -> None:
+    def __init__(self, demo: bool = False, store: Store | None = None, collectors=None, live: dict | None = None,
+                 clock: Callable[[], float] = time.time) -> None:
+        """``clock`` gives the time of the frame and of the demo's batches; tests pass their own."""
         super().__init__()
         self.cfg = config.load()
         self.demo = demo
+        self.clock = clock
+        self.demo_live = None
         if demo and store is None:
-            from ..demo import build_demo_store
+            from ..demo import DemoLive, build_demo_store
 
             store, live = build_demo_store()
             collectors = []
+            self.demo_live = DemoLive(store, live, clock())
         self.store = store or Store()
         self.collectors = collectors if collectors is not None else build(self.cfg)
         self.q = Query(self.store.reader(), self.cfg.labels)
@@ -73,6 +82,8 @@ class AgentMon(App):
 
         self.st = UiState()
         self.tracker = LiveTracker()
+        if self.demo_live is not None:                  # the demo opens on work under way, as the mockup does
+            self.tracker.per_min = self.demo_live.typical_rate
         self.vm: ViewModel | None = None
         self._flash = DigitFlash()
         self._grow = TodayGrow()
@@ -147,15 +158,21 @@ class AgentMon(App):
     def _rebuild(self) -> None:
         """Read the data for the current state again, then draw."""
         self.vm = build_view_model(self.q, self.st, self.live_map, self.tracker, self.demo)
+        self.vm.now = self.clock()
         self.tracker.update({s["uid"]: s.get("tokens") or 0 for s in self.vm.live}, self.vm.now)
         self.vm.tokens_per_min = self.tracker.per_min
         self._draw()
 
     def _tick(self) -> None:
-        """Once a second: the clock, and the texts that count time."""
-        if self.vm is not None:
-            self.vm.now = time.time()
-            self._draw()
+        """Once a second: the clock and the texts that count time, and on demo data the batches that are due."""
+        if self.vm is None:
+            return
+        now = self.clock()
+        if self.demo_live is not None and self.demo_live.step(now):
+            self._rebuild()                             # new tokens: the data is read again
+            return
+        self.vm.now = now
+        self._draw()
 
     def _draw(self) -> None:
         """Draw the frame for the state and the view model and hand it to the canvas."""

@@ -8,10 +8,13 @@ from __future__ import annotations
 import time
 from datetime import date, datetime, timedelta
 
+import pytest
 from textual.geometry import Region
 from textual.strip import Strip
 
 from agentmon import config
+from agentmon.demo import DemoLive, build_demo_store
+from agentmon.query import Query, fmt_tokens
 from agentmon.store import Store
 from agentmon.tui.app import AgentMon
 from agentmon.tui.canvas import Canvas
@@ -20,6 +23,15 @@ from agentmon.tui.inputline import InputLine
 from agentmon.tui.layout import dashboard_layout
 from agentmon.tui.palette import C
 from agentmon.tui.state import UiState, apply_action, apply_key
+
+DEMO_GAP = DemoLive.GAP
+
+
+@pytest.fixture(autouse=True)
+def demo_holds_still(monkeypatch):
+    """No batch of demo tokens lands in the middle of a test. The tests of the batches put ``DEMO_GAP`` back."""
+    monkeypatch.setattr(DemoLive, "GAP", (1e9, 2e9))
+
 
 # ── the brief's tests ──
 
@@ -556,6 +568,7 @@ async def test_scan_done_rebuilds_the_frame(tmp_path):
         await pilot.pause()
         canvas = app.query_one(Canvas)
         assert "no usage yet" in canvas.text_dump() and "0 live" in canvas.text_dump().split("\n")[0]
+        assert canvas.text_dump().split("\n")[51].rstrip().endswith("nothing running")   # no live session, no rate
         writer = Store(app.store.path)
         writer.add_usage("claude:s1", "claude", "claude:work", "claude-opus-5-5", time.time() - 60, input=1_500_000)
         writer.upsert_session("claude:s1", harness="claude", sid="s1", account="claude:work", project="~/code/demo",
@@ -566,10 +579,143 @@ async def test_scan_done_rebuilds_the_frame(tmp_path):
         text = canvas.text_dump()
         rows = text.split("\n")
         assert "1 live" in rows[0] and "codex scan failed" in rows[3] and "Made-up session" in text
+        assert rows[51].rstrip().endswith(" tokens/min")                 # a live session: a rate
+        app.tracker.per_min = 0.0                                        # and when it is idle, a rate of 0
+        app._rebuild()
+        assert canvas.text_dump().split("\n")[51].rstrip().endswith("   0 tokens/min")
         assert "opus-5-5" in text and "no usage in this range" not in text
         assert app.vm.harnesses == ["claude"] and not app.scanning
         app._scan_done({"touched": 0, "errors": {}}, {})
         assert "scan failed" not in canvas.text_dump() and "0 live" in canvas.text_dump().split("\n")[0]
+        assert canvas.text_dump().split("\n")[51].rstrip().endswith("nothing running")
+
+
+# ── the demo's live sessions at work ──
+
+class NoStore:
+    """Takes the writes and keeps nothing."""
+
+    def get_session(self, uid):
+        return None
+
+    def recompute_sessions(self, uids):
+        pass
+
+    def commit(self):
+        pass
+
+
+@pytest.fixture
+def demo_runs(monkeypatch):
+    monkeypatch.setattr(DemoLive, "GAP", DEMO_GAP)
+
+
+def test_demo_batches_are_the_same_for_the_same_seed_and_times(demo_runs):
+    def run(seed):
+        demo = DemoLive(NoStore(), {"a": {}, "b": {}, "c": {}}, 100.0, seed)
+        return [(now, sorted(demo.step(float(now)).items())) for now in range(100, 160)], demo.next_at
+
+    assert run(11) == run(11) and run(11) != run(12)
+    steps, _ = run(11)
+    batches = [n for _, got in steps for _, n in got]
+    assert 12 <= len(batches) <= 30                                      # one every two to five seconds
+    assert all(20_000 <= n <= 400_000 for n in batches) and len(set(batches)) > 8
+    assert {uid for _, got in steps for uid, _ in got} == {"a", "b", "c"}
+    assert all(len(got) <= 1 for _, got in steps)                        # never two in one second
+    assert DemoLive(NoStore(), {}, 100.0).step(1e6) == {}                # nothing live: nothing to do
+
+
+def test_demo_batch_times_and_catching_up(demo_runs):
+    demo = DemoLive(NoStore(), {"a": {}}, 100.0)
+    first = demo.next_at
+    assert 102.0 <= first <= 105.0
+    assert demo.step(first - 0.01) == {} and demo.next_at == first       # not due yet
+    assert list(demo.step(first)) == ["a"] and 2.0 <= demo.next_at - first <= 5.0
+    got = demo.step(demo.next_at + 3600)                                 # after an hour asleep: not an hour's worth
+    assert 20_000 <= got["a"] <= 400_000
+    assert 4e5 < demo.typical_rate < 2e7                                 # 3.6M tokens a minute, about
+
+
+def test_demo_batches_land_in_the_store():
+    store, live = build_demo_store(days=20)
+    q = Query(store.reader())
+    before = {uid: q.session(uid) for uid in live}
+    t0 = time.time()
+    demo = DemoLive(store, live, t0)
+    assert demo.step(t0 + 20) == {}                                      # held still by the fixture: nothing is due
+    demo.next_at = t0 + 1
+    got = demo.step(t0 + 1)
+    (uid, tokens), = got.items()
+    s = q.session(uid)
+    assert s["tokens"] == before[uid]["tokens"] + tokens and s["updated"] == t0 + 1
+    assert s["cost"] >= before[uid]["cost"] and s["requests"] == before[uid]["requests"] + 1
+    assert s["model"] == before[uid]["model"] and s["account"] == before[uid]["account"]
+    for other in set(live) - {uid}:
+        assert q.session(other)["tokens"] == before[other]["tokens"]
+
+
+async def test_demo_live_sessions_advance(tmp_path, demo_runs):
+    now = [time.time()]
+    app = AgentMon(demo=True, clock=lambda: now[0])
+    async with app.run_test(size=(180, 52)) as pilot:
+        await pilot.pause()
+        canvas = app.query_one(Canvas)
+        rate = app.vm.tokens_per_min                                     # the demo opens with work under way
+        assert rate == app.demo_live.typical_rate and len(app.vm.live) == 3
+        assert canvas.text_dump().split("\n")[51].rstrip().endswith(f"   {fmt_tokens(rate)} tokens/min")
+        before = {s["uid"]: s["tokens"] for s in app.vm.live}
+        total, frames = app.vm.alltime["tokens"], set()
+        for _ in range(30):                                              # half a minute, a second at a time
+            now[0] += 1.0
+            app._tick()
+            frames.add(canvas.text_dump().split("\n")[51])
+        after = {s["uid"]: s["tokens"] for s in app.vm.live}
+        grown = {uid: after[uid] - before[uid] for uid in before}
+        assert all(n >= 0 for n in grown.values()) and sum(n > 0 for n in grown.values()) >= 2
+        assert 6 * 20_000 <= sum(grown.values()) <= 15 * 400_000         # six to fifteen batches
+        assert app.vm.alltime["tokens"] == total + sum(grown.values())   # the big number counts them
+        assert app.vm.now == now[0] and app.vm.tokens_per_min != rate and app.vm.tokens_per_min > 0
+        assert len(frames) >= 6                                          # the rate moved on the key bar
+        text = canvas.text_dump()
+        assert text.split("\n")[51].rstrip().endswith(f"   {fmt_tokens(app.vm.tokens_per_min)} tokens/min")
+        for uid, n in after.items():                                     # and the live rows show the new counts
+            assert f" {fmt_tokens(n)} tokens · " in text, uid
+        assert "3 live" in text.split("\n")[0] and "3 running" in text
+
+
+async def test_demo_without_batches_keeps_its_clock(tmp_path):
+    app = AgentMon(demo=True)                                            # held still by the fixture
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        total = app.vm.alltime["tokens"]
+        app._tick()
+        assert app.vm.alltime["tokens"] == total and abs(app.vm.now - time.time()) < 5
+
+
+async def test_an_app_on_a_store_has_no_demo_batches(tmp_path):
+    app = AgentMon(store=Store(tmp_path / "e.sqlite"), collectors=[])
+    assert app.demo_live is None and app.tracker.per_min == 0.0
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        app._tick()
+        assert app.query_one(Canvas).text_dump().split("\n")[39].rstrip().endswith("nothing running")
+
+
+async def test_key_bar_offers_the_day_keys_only_with_a_calendar(tmp_path):
+    app = AgentMon(demo=True)
+    async with app.run_test(size=(180, 30)) as pilot:
+        await pilot.pause()
+        canvas = app.query_one(Canvas)
+        assert "inspect a day" in canvas.text_dump().split("\n")[29]     # 30 rows: the calendar shows
+        await pilot.resize_terminal(180, 29)
+        await pilot.pause()
+        assert len(canvas.text_dump().split("\n")) == 29 and "── activity" not in canvas.text_dump()
+        bar = canvas.text_dump().split("\n")[28]
+        assert "inspect a day" not in bar and "d daily/hourly    enter details" in bar
+        await pilot.press("left", "down")                                # and the arrows select no day there
+        assert app.st.day is None
+        await pilot.press("2")
+        assert "↑ ↓ select" in canvas.text_dump().split("\n")[28]
 
 
 async def test_rescan_and_pull_keys_do_not_break_without_collectors(tmp_path):

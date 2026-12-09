@@ -12,11 +12,16 @@ mockups/v4/r6-fish/index.html lines 827-829 and 855).
     rows 46-50  the tank, across the whole width
     row 51      the key bar
 
-A smaller terminal gives up, in this order: the tank; the water under the number (never the
-rows the ring stands on); the model charts, from five down to two; and, under 30 rows, the
-calendar. If the charts still do not fit they go down to one, without the empty row above
-it, and then go. Rows left over go to the charts first, then to the water under the number,
-then to the tank, which takes all there are in a taller terminal.
+A shorter terminal gives up, in this order: the tank; the water under the number (never the
+rows the ring stands on); the model charts, from five down to two; the ring, and its legend
+with it; the block digits of the number, for the three rows of line digits and an empty row
+under them; and, under 30 rows, the calendar. While the calendar shows there are two charts
+at least. Under 18 rows two charts do not fit: then the number keeps its block digits while
+they fit, with one chart if there is room for it, and under nine rows nothing is shown.
+
+What comes later in that order is kept first: the number in blocks if two charts fit under
+it, then the ring, then as many charts as fit. Rows left over go to the water under the
+number, then to the tank, which takes all there are in a taller terminal.
 
 The side column is the last 46 columns, from 140 columns up, and the main column stops two
 cells before it. The ring needs a main column of 100 and its legend one of 128. Under 100
@@ -36,8 +41,9 @@ RING_MIN = 100          # the main column's width from which the ring shows: 74 
 LEGEND_MIN = 128        # and from which its legend does: the mockup's main column
 
 TOP = 3                             # the row of the first rule
-HERO_ROWS = 12                      # the rule, an empty row, the number and its shadow
-HERO_LEAST = 5                      # the rule, an empty row and three rows of line digits
+HERO_ROWS = 12                      # the rule, an empty row, the number in blocks and its shadow
+HERO_LINES_ROWS = 6                 # the rule, an empty row, three rows of line digits, an empty row
+HERO_LEAST = 5                      # the same without the last empty row: under this nothing shows
 RING_AT, RING_W, RING_H = 79, 25, 13    # the ring's box, from the main column's left edge, one row under the rule
 LEGEND_AT, LEGEND_W, LEGEND_H = 108, 20, 9
 WATER_ROWS = 4                      # open rows under the number, at most
@@ -73,40 +79,45 @@ def dashboard_layout(cols: int, rows: int) -> dict[str, Rect | None]:
     if width < MAIN_MIN or foot - TOP < HERO_LEAST:
         return out
 
-    hero_h = min(HERO_ROWS, foot - TOP)
-    ring = width >= RING_MIN and foot >= TOP + 1 + RING_H
+    blocks_fit = foot - TOP >= HERO_ROWS
+    ring_fits = blocks_fit and width >= RING_MIN and foot >= TOP + 1 + RING_H
+    calendar = rows >= CALENDAR_MIN_ROWS
+
+    def fits(blocks: bool, ring: bool, n: int, water: int = 0) -> int | None:
+        """The row after everything, if it all fits above the key bar."""
+        y = TOP + (HERO_ROWS if blocks else HERO_LINES_ROWS) + water
+        y = max(y, TOP + 1 + RING_H) if ring else y     # the ring ends two rows under the number
+        y += CALENDAR_ROWS if calendar else 0
+        y += (1 if calendar else 0) + models_rows(n) if n else 0
+        return y if y <= foot else None
+
+    # what is kept first comes first: the blocks, then the ring, then the most charts
+    plans = [(blocks, ring, n)
+             for blocks in ((True, False) if blocks_fit else (False,))
+             for ring in ((True, False) if blocks and ring_fits else (False,))
+             for n in range(MODELS_MOST, MODELS_LEAST - 1, -1)]
+    blocks, ring, n = next((plan for plan in plans if fits(*plan)), (blocks_fit, ring_fits, 0))
+    if not n:                                           # two charts fit in no way (under 18 rows): one, or none
+        n = 1 if fits(blocks, ring, 1) else 0
+    hero_h = HERO_ROWS if blocks else min(HERO_LINES_ROWS, foot - TOP)
+    water = max((w for w in range(WATER_ROWS + 1) if fits(blocks, ring, n, w)), default=0)
+
     ring_x = lx + (RING_AT if width >= LEGEND_MIN else width - RING_W)
     out["hero"] = (lx, TOP, ring_x - lx - 1 if ring else width, hero_h)
     if ring:
         out["ring"] = (ring_x, TOP + 1, RING_W, RING_H)
         if width >= LEGEND_MIN:
             out["legend"] = (lx + LEGEND_AT, TOP + 3, LEGEND_W, LEGEND_H)
-    end = TOP + hero_h                                  # the first row under what is placed so far
-
-    if hero_h == HERO_ROWS:
-        under = TOP + 1 + RING_H if ring else end       # the first row under the number and the ring
-        calendar = rows >= CALENDAR_MIN_ROWS
-
-        def fits(n: int, water: int, gap: int = 1) -> int | None:
-            """The row after everything with ``n`` charts and ``water`` rows under the number, if it fits."""
-            y = max(end + water, under)
-            y += CALENDAR_ROWS if calendar else 0
-            y += (gap if calendar else 0) + models_rows(n) if n else 0
-            return y if y <= foot else None
-
-        n, gap = next(((n, 1) for n in range(MODELS_MOST, MODELS_LEAST - 1, -1) if fits(n, 0)), (0, 1))
-        if not n:
-            n, gap = next(((1, gap) for gap in (1, 0) if fits(1, 0, gap)), (0, 1))
-        water = max(w for w in range(WATER_ROWS + 1) if fits(n, w, gap)) if fits(n, 0, gap) else 0
-        y = max(end + water, under)
-        if calendar and y + CALENDAR_ROWS <= foot:
-            out["calendar"] = (lx, y, width, CALENDAR_ROWS)
-            y += CALENDAR_ROWS
-        if n:
-            y += gap if calendar else 0
-            out["models"] = (lx, y, width, models_rows(n))
-            y += models_rows(n)
-        end = min(y, foot)
+    y = TOP + hero_h + water
+    y = max(y, TOP + 1 + RING_H) if ring else y
+    if calendar:
+        out["calendar"] = (lx, y, width, CALENDAR_ROWS)
+        y += CALENDAR_ROWS
+    if n:
+        y += 1 if calendar else 0
+        out["models"] = (lx, y, width, models_rows(n))
+        y += models_rows(n)
+    end = min(y, foot)
 
     if cols >= SIDE_MIN_COLS:
         out["side"] = (cols - SIDE_W, TOP - 1, SIDE_W, end - (TOP - 1))

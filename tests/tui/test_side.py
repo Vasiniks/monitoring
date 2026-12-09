@@ -349,7 +349,7 @@ def key_bar(w=180, tab=0, rate=318_000.0, line=None, hint="", **kw):
 @pytest.mark.parametrize("name", names("keys"))
 def test_key_bar_starts_and_ends_as_the_mockups(name):
     c, g, b = case(name)
-    draw_key_bar(b, c["cols"], 0, c["tab"], c["rpm"])
+    draw_key_bar(b, c["cols"], 0, c["tab"], c["rpm"] or None)        # the mockup's rate of 0 is no live session
     row = g["rows"][0]["text"]
     head = len("  1-6 tabs    h harness    t range    ")
     tail = len(row) - (len(row.split("    ")[-1]) if c["rpm"] else len("nothing running"))
@@ -389,10 +389,30 @@ def test_key_bar_rate():
     b = key_bar(rate=12_400_000)
     assert text(b, 2).rstrip().endswith("12.4M tokens/min") and text(b, 2).endswith("min  ")
     assert inks(b, 2, "12.4M") == {"fg1"} and inks(b, 2, " tokens/min") == {"fg2"}
-    for quiet in (0, 0.4, -3, None):
-        b = key_bar(rate=quiet)
-        assert find(b, 2, "nothing running") == 180 - 2 - len("nothing running") and "tokens/min" not in text(b, 2)
-        assert inks(b, 2, "nothing running") == {"fg2"}
+    for idle in (0, 0.4, -3):                                       # live sessions that do nothing: still a rate
+        b = key_bar(rate=idle)
+        assert text(b, 2).rstrip().endswith("   0 tokens/min") and "nothing running" not in text(b, 2)
+        assert b.get(find(b, 2, "0 tokens/min"), 2).fg == C["fg1"] and inks(b, 2, " tokens/min") == {"fg2"}
+    assert text(key_bar(rate=1), 2).rstrip().endswith("   1 tokens/min")
+    assert text(key_bar(rate=999.6), 2).rstrip().endswith("   999 tokens/min")
+    b = key_bar(rate=None)                                          # no live session at all
+    assert find(b, 2, "nothing running") == 180 - 2 - len("nothing running") and "tokens/min" not in text(b, 2)
+    assert inks(b, 2, "nothing running") == {"fg2"}
+
+
+def test_key_bar_lists_inspect_a_day_only_with_a_calendar():
+    assert "← → ↑ ↓ inspect a day" in text(key_bar(), 2)
+    row = text(key_bar(calendar=False), 2)
+    assert "inspect a day" not in row and "←" not in row
+    assert row.startswith("  1-6 tabs    h harness    t range    m metric    d daily/hourly    enter details    ? help    q quit ")
+    assert ("← → ↑ ↓", "inspect a day") not in key_items(0, calendar=False)
+    assert ("← → ↑ ↓", "inspect a day") in key_items(0) and key_items(0, calendar=True) == key_items(0)
+    for tab in range(1, 6):                                         # the other tabs' arrows select rows, calendar or not
+        assert key_items(tab, calendar=False) == key_items(tab)
+        assert text(key_bar(tab=tab, calendar=False), 2) == text(key_bar(tab=tab), 2)
+    for w in range(120, 27, -1):                                    # and it still fits every width
+        row = text(key_bar(w=w, calendar=False), 2)
+        assert "inspect a day" not in row and "? help" in row and row.endswith("  ")
 
 
 @pytest.mark.parametrize("tab", range(6))

@@ -94,7 +94,7 @@ def test_ring_hides_under_100_and_legend_under_128():
     assert check(136, 52)["legend"] == (112, 6, 20, 9) and check(135, 52)["legend"] is None
 
 
-def test_rows_go_in_order_tank_water_models_calendar():
+def test_rows_go_in_order_tank_water_models_ring_blocks_calendar():
     def rows_of(rows, cols=180):
         L = check(cols, rows)
         return {k: (v[1], v[3]) if v else None for k, v in L.items()}
@@ -112,10 +112,18 @@ def test_rows_go_in_order_tank_water_models_calendar():
     assert got["calendar"] == (17, 9) and got["models"] == (27, 17)
     got = rows_of(44)                                       # 3. the models, from five to two
     assert got["calendar"] == (19, 9) and got["models"] == (29, 14)     # the rows a chart freed go to the water
-    assert rows_of(36)["models"] == (27, 8) and rows_of(36)["calendar"] == (17, 9)
-    got = rows_of(29)                                       # 4. the calendar, under 30 rows
-    assert got["calendar"] is None and got["models"][1] == 11
-    assert rows_of(30)["calendar"] is not None
+    got = rows_of(36)                                       # two charts are the least beside the calendar
+    assert got["models"] == (27, 8) and got["calendar"] == (17, 9) and got["ring"] == (4, 13)
+    for rows, calendar in ((35, 16), (34, 15)):             # 4. the ring, and its legend with it
+        got = rows_of(rows)
+        assert got["ring"] is None and got["legend"] is None and got["hero"] == (3, 12)
+        assert got["calendar"] == (calendar, 9) and got["models"] == (calendar + 10, 8)
+    got = rows_of(33)                                       # 5. the block digits: the rows they free go to the charts
+    assert got["hero"] == (3, 6) and got["ring"] is None and got["calendar"] == (11, 9) and got["models"] == (21, 11)
+    got = rows_of(30)
+    assert got["hero"] == (3, 6) and got["calendar"] == (11, 9) and got["models"] == (21, 8) and got["tank"] is None
+    got = rows_of(29)                                       # 6. the calendar, under 30 rows
+    assert got["calendar"] is None and got["models"][1] == 11 and got["ring"] == (4, 13) and got["hero"] == (3, 12)
 
     # without the ring the number ends on row 14, so the water can go to nothing
     got = rows_of(43, cols=100)
@@ -129,8 +137,9 @@ def test_degraded_sizes():
     L = check(120, 40)
     assert L["side"] is None and L["ring"] == (91, 4, 25, 13) and L["legend"] is None
     assert L["calendar"] == (4, 18, 112, 9) and L["models"] == (4, 28, 112, 11)
-    L = check(100, 30)                                      # one chart, and no row between it and the calendar
-    assert L["ring"] is None and L["calendar"] == (4, 15, 92, 9) and L["models"] == (4, 24, 92, 5)
+    L = check(100, 30)                                      # the number in line digits, so that two charts fit
+    assert L["hero"] == (4, 3, 92, 6) and L["ring"] is None
+    assert L["calendar"] == (4, 11, 92, 9) and L["models"] == (4, 21, 92, 8)
     L = check(80, 24)                                       # narrower margins under 100 columns
     assert L["hero"] == (2, 3, 76, 12) and L["calendar"] is None and L["models"] == (2, 15, 76, 8)
     assert L["tank"] is None and L["side"] is None
@@ -143,7 +152,45 @@ def test_every_size_is_safe():
     assert not any(dashboard_layout(20, 52).values())       # too narrow for anything but the bars
     assert not any(dashboard_layout(180, 7).values())
     L = check(180, 12)                                      # room for the number in the line font only
-    assert L["hero"] == (4, 3, 128, 8) and L["ring"] is None and L["models"] is None
+    assert L["hero"] == (4, 3, 128, 6) and L["ring"] is None and L["models"] is None
+    assert L["side"] == (134, 2, 46, 9) and L["tank"] is None       # the two rows left are water under the number
+
+
+def charts(L):
+    return (L["models"][3] - 2) // 3 if L["models"] else 0
+
+
+@pytest.mark.parametrize("cols,rows,want", [
+    # size, then: hero height, ring, calendar row, models row, charts
+    (120, 30, (6, False, 11, 21, 2)),
+    (180, 30, (6, False, 11, 21, 2)),
+    (180, 32, (6, False, 10, 20, 3)),
+    (180, 34, (12, False, 15, 25, 2)),
+    (140, 35, (12, False, 16, 26, 2)),
+    (120, 35, (12, False, 16, 26, 2)),
+    (120, 36, (12, True, 17, 27, 2)),
+])
+def test_short_terminals_keep_two_charts_beside_the_calendar(cols, rows, want):
+    L = check(cols, rows)
+    got = (L["hero"][3], L["ring"] is not None, L["calendar"][1], L["models"][1], charts(L))
+    assert got == want
+    assert L["legend"] is None or L["ring"] is not None      # the legend goes with the ring
+
+
+def test_two_charts_at_least_while_the_calendar_shows():
+    for cols in (28, 60, 80, 99, 100, 120, 139, 140, 180, 260):
+        for rows in range(9, 81):
+            L = check(cols, rows)
+            assert L["hero"] is not None, (cols, rows)                          # the number never goes
+            assert (L["calendar"] is not None) == (rows >= 30), (cols, rows)
+            if L["calendar"]:
+                assert charts(L) >= 2, (cols, rows)
+            if rows >= 18:
+                assert charts(L) >= 2, (cols, rows)                             # line digits make room for two
+            if L["ring"] is None and L["hero"][3] == 12 and cols in (120, 139, 180, 260):   # wide enough for the ring
+                assert charts(L) <= 2, (cols, rows)                             # it went only after the charts did
+            if L["hero"][3] < 12 and rows >= 16:
+                assert L["ring"] is None and charts(L) >= 1, (cols, rows)       # the blocks went only after the ring
 
 
 # ── drawing into the layout ──
@@ -191,7 +238,8 @@ def test_demo_frame_follows_the_notes_table(demo_vm):
     assert not any(mask[y][x] for y in range(4, 19) for x in range(82, 109))             # the ring keeps its column
 
 
-@pytest.mark.parametrize("cols,rows", SIZES + [(240, 70), (180, 12), (150, 20), (60, 20), (30, 8), (12, 3), (1, 1)])
+@pytest.mark.parametrize("cols,rows", SIZES + [(240, 70), (180, 34), (180, 32), (180, 30), (120, 30), (140, 35), (120, 18),
+                                               (180, 12), (150, 20), (60, 20), (30, 8), (12, 3), (1, 1)])
 @pytest.mark.parametrize("font", ["blocks", "lines"])
 def test_text_stays_inside_its_section(demo_vm, cols, rows, font):
     """Nothing is written between the sections, so no section runs into another."""
@@ -211,7 +259,7 @@ def test_text_stays_inside_its_section(demo_vm, cols, rows, font):
         assert not buf.row_text(title_row)[:lx].strip() and not buf.row_text(title_row)[lx + w:lx + w + 2].strip()
 
 
-@pytest.mark.parametrize("cols,rows", SIZES)
+@pytest.mark.parametrize("cols,rows", SIZES + [(180, 34), (180, 32), (180, 30), (120, 30), (140, 35)])
 def test_sections_shown_at_each_size(demo_vm, cols, rows):
     buf = Buffer(cols, rows)
     draw_screen(buf, demo_vm, UiState(), "octant", "blocks")
@@ -222,8 +270,16 @@ def test_sections_shown_at_each_size(demo_vm, cols, rows):
     assert (find_row(text, "── live") is not None) == (L["side"] is not None)
     shown = sum("peak " in row and "──" not in row for row in text)
     assert shown == ((L["models"][3] - 2) // 3 if L["models"] else 0)
-    hx, _, hw, _ = L["hero"]
-    assert any(buf.get(x, 5).ch in "▀▄█" for x in range(hx, hx + hw))                                          # the demo's number fits in blocks at all five
+    hx, _, hw, hh = L["hero"]
+    marks = "▀▄█" if hh == 12 else "┏┓┃━╺"                  # the demo's number fits in blocks wherever its rows do
+    assert any(buf.get(x, 5).ch in marks for x in range(hx, hx + hw))
+    if hh < 12:                                             # line digits: three rows, then an empty one
+        main = [row[hx:hx + hw] for row in text]
+        assert main[7].strip() and not main[8].strip() and not any(ch in "".join(main[4:9]) for ch in "▀▄█")
+    ring = any(buf.get(x, 10).ch.strip() for x in range(L["ring"][0], L["ring"][0] + 25)) if L["ring"] else None
+    assert ring in (None, True)
+    key_bar = text[rows - 1]
+    assert ("inspect a day" in key_bar) == (L["calendar"] is not None and cols >= 100), key_bar
 
 
 def test_hero_falls_back_to_lines_when_blocks_do_not_fit(demo_vm):

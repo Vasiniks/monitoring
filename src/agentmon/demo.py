@@ -40,6 +40,68 @@ MODELS = {
 HARNESS_WEIGHT = {"claude": 0.62, "opencode": 0.2, "codex": 0.06, "muse": 0.08, "gemini": 0.04}
 
 
+def _cost(harness: str, model: str, inp: int, out: int, cr: int, cw: int) -> float:
+    """What a made-up request costs: the price list, or a flat rate for opencode's other models."""
+    if harness == "opencode" and "claude" not in model:
+        return (inp + out) * 0.6 / 1e6 + cr * 0.05 / 1e6
+    return pricing.cost(model, input=inp, output=out, cache_read=cr, cache_write_5m=cw) or 0.0
+
+
+class DemoLive:
+    """The demo's live sessions at work: every few seconds one of them gets a made-up batch of tokens.
+
+    ``step(now)`` is told the time and the batches come from a seeded generator, so the same
+    calls write the same batches. Only the demo store is written to.
+    """
+
+    GAP = (2.0, 5.0)            # seconds from one batch to the next
+    BATCH = (20_000, 400_000)   # tokens in a batch
+    CATCH_UP = 30.0             # after a longer pause than this, one batch and not all that were missed
+
+    def __init__(self, store: Store, live: dict, start: float, seed: int = 11) -> None:
+        self.store = store
+        self.uids = list(live)
+        self.rng = random.Random(seed)
+        self.next_at = start + self.rng.uniform(*self.GAP)
+
+    @property
+    def typical_rate(self) -> float:
+        """Tokens per minute these batches come to on average."""
+        return sum(self.BATCH) / sum(self.GAP) * 60
+
+    def step(self, now: float) -> dict[str, int]:
+        """Write the batches due by ``now`` and return the tokens each session got: ``{uid: tokens}``."""
+        if not self.uids:
+            return {}
+        if now - self.next_at > self.CATCH_UP:
+            self.next_at = now
+        out: dict[str, int] = {}
+        while now >= self.next_at:
+            uid = self.rng.choice(self.uids)
+            tokens = self.rng.randint(*self.BATCH)
+            self._add(uid, tokens, self.next_at)
+            out[uid] = out.get(uid, 0) + tokens
+            self.next_at += self.rng.uniform(*self.GAP)
+        if out:
+            self.store.recompute_sessions(out)
+            self.store.commit()
+        return out
+
+    def _add(self, uid: str, tokens: int, ts: float) -> None:
+        """One request of ``tokens`` in all, most of them read from the cache, as a long session's are."""
+        s = self.store.get_session(uid)
+        if s is None:
+            return
+        out = tokens // 50
+        inp = tokens // 200
+        cw = tokens // 20
+        cr = tokens - out - inp - cw
+        cost = _cost(s["harness"], s["model"], inp, out, cr, cw)
+        self.store.add_usage(uid, s["harness"], s["account"], s["model"], ts, input=inp, output=out, cache_read=cr,
+                             cache_write=cw, reasoning=out // 3, cost=cost)
+        self.store.upsert_session(uid, updated=ts)
+
+
 def _pick(rng: random.Random, items):
     r = rng.random() * sum(w for *_, w in items)
     for it in items:
@@ -90,9 +152,7 @@ def build_demo_store(days: int = 400, seed: int = 7) -> tuple[Store, dict]:
                 out = int(rng.expovariate(1 / 900)) + 20
                 cr = int(ctx * rng.uniform(0.85, 0.98))
                 cw = int(ctx * rng.uniform(0.0, 0.08))
-                c = pricing.cost(model, input=inp, output=out, cache_read=cr, cache_write_5m=cw) or 0.0
-                if harness in ("opencode",) and "claude" not in model:
-                    c = (inp + out) * 0.6 / 1e6 + cr * 0.05 / 1e6
+                c = _cost(harness, model, inp, out, cr, cw)
                 store.add_usage(uid, harness, acct, model, t, input=inp, output=out, cache_read=cr,
                                 cache_write=cw, reasoning=out // 3, cost=c)
                 t += (end - start) / reqs

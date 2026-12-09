@@ -46,9 +46,10 @@ TABS = ("dashboard", "sessions", "accounts", "devices", "models", "projects")
 RANGES = ("24h", "7d", "30d", "90d", "all")
 METRICS = ("tokens", "cost", "output", "sessions")
 
+_DAY_KEY = ("← → ↑ ↓", "inspect a day")      # the dashboard's, listed only while the calendar is on screen
 # The keys each tab adds to the key bar, between the general ones and help.
 TAB_KEYS: dict[int, tuple[tuple[str, str], ...]] = {
-    0: (("d", "daily/hourly"), ("← → ↑ ↓", "inspect a day"), ("enter", "details")),
+    0: (("d", "daily/hourly"), _DAY_KEY, ("enter", "details")),
     1: (("↑ ↓", "select"), ("enter", "details"), ("y", "copy resume"), ("/", "search")),
     2: (("↑ ↓", "select"), ("enter", "filter"), ("e", "rename")),
     3: (("↑ ↓", "select"), ("enter", "filter"), ("v", "device"), ("p", "pull now")),
@@ -298,18 +299,22 @@ def draw_filter_bar(buf: Buffer, w: int, harnesses: list[str], selected: str, ra
 
 # ── key bar ──
 
-def key_items(tab: int, filtered: bool = False) -> list[tuple[str, str]]:
-    """The keys the key bar lists on ``tab`` (from 0), as ``(key, what it does)``, in order."""
-    return [*_GENERAL_KEYS, *TAB_KEYS.get(tab, ()), *((_CLEAR_KEY,) if filtered else ()), _HELP_KEY, _QUIT_KEY]
+def key_items(tab: int, filtered: bool = False, calendar: bool = True) -> list[tuple[str, str]]:
+    """The keys the key bar lists on ``tab`` (from 0), as ``(key, what it does)``, in order.
+
+    ``calendar`` says whether the dashboard shows its calendar; without it there is no day to inspect.
+    """
+    own = [it for it in TAB_KEYS.get(tab, ()) if calendar or it != _DAY_KEY]
+    return [*_GENERAL_KEYS, *own, *((_CLEAR_KEY,) if filtered else ()), _HELP_KEY, _QUIT_KEY]
 
 
-def _fit_keys(tab: int, filtered: bool, room: int) -> tuple[list[tuple[str, str]], int, bool]:
+def _fit_keys(tab: int, filtered: bool, room: int, calendar: bool = True) -> tuple[list[tuple[str, str]], int, bool]:
     """The keys to list in ``room`` cells, the cells between them, and whether they fit.
 
     The space between keys goes first, from four cells down to two. Then keys go, as help
     lists them all: the general ones, the tab's own from the last, ``c``, ``q``. Help stays.
     """
-    items = key_items(tab, filtered)
+    items = key_items(tab, filtered, calendar)
 
     def width(gap: int) -> int:
         return sum(cell_len(k) + 1 + cell_len(label) for k, label in items) + gap * (len(items) - 1)
@@ -325,10 +330,14 @@ def _fit_keys(tab: int, filtered: bool, room: int) -> tuple[list[tuple[str, str]
 
 
 def draw_key_bar(buf: Buffer, w: int, y: int, tab: int, tokens_per_min: float | None,
-                 input_line: InputLine | None = None, hint: str = "", *, filtered: bool = False) -> None:
+                 input_line: InputLine | None = None, hint: str = "", *, filtered: bool = False,
+                 calendar: bool = True) -> None:
     """Row ``y``: the keys of ``tab`` and tokens per minute, or the open ``input_line`` and its ``hint``.
 
-    ``filtered`` adds ``c clear filters``, for when a chip or a search is on. With an input
+    ``tokens_per_min`` is the rate of the live sessions, ``0 tokens/min`` when they are idle, or
+    ``None`` when there are none: ``nothing running``. ``filtered`` adds ``c clear filters``,
+    for when a chip or a search is on; ``calendar=False`` leaves out ``inspect a day``, for a
+    dashboard with no calendar on screen. With an input
     open the row shows its prompt, its text and the cursor as one reversed cell, and ``hint``
     at the right; a part of the hint (they are split by `` · ``) that starts with ``enter``,
     ``esc`` or ``tab`` gets that word drawn as a key.
@@ -338,13 +347,12 @@ def draw_key_bar(buf: Buffer, w: int, y: int, tab: int, tokens_per_min: float | 
     if input_line is not None:
         _draw_input(buf, w, y, input_line, hint)
         return
-    rate = tokens_per_min or 0
-    tail: list[Seg] = ([(fmt_tokens(rate), C["fg1"]), (" tokens/min", C["fg2"])] if rate >= 1
-                       else [("nothing running", C["fg2"])])
-    items, gap, fits = _fit_keys(tab, filtered, w - 7 - _seg_len(tail))     # 2 before, 3 between, 2 after
+    tail: list[Seg] = ([("nothing running", C["fg2"])] if tokens_per_min is None
+                       else [(fmt_tokens(max(0.0, tokens_per_min)), C["fg1"]), (" tokens/min", C["fg2"])])
+    items, gap, fits = _fit_keys(tab, filtered, w - 7 - _seg_len(tail), calendar)   # 2 before, 3 between, 2 after
     if not fits:                                                           # not even help beside the rate
         tail = []
-        items, gap, _ = _fit_keys(tab, filtered, w - 4)
+        items, gap, _ = _fit_keys(tab, filtered, w - 4, calendar)
     x = 2
     for key, label in items:
         x = buf.put(x, y, key, C["fg0"], bg, bold=True)
