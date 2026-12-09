@@ -8,9 +8,9 @@ cell as runs of token names, the bold cells, the span claimed, and the click tar
 each one does.
 
 Where the app differs from the mockup on purpose, the test says so and checks the rest:
-the tool name of a live session is fg0 (the mockup has fg1), the sync footer names the tailnet,
-the key bar lists more keys, the range's click target also covers its label, a section claims
-only the rows it uses, and the live rule says ``3 of 4 running`` when it cannot list them all.
+the sync footer names the tailnet, the key bar lists more keys, the range's click target also
+covers its label, a section claims only the rows it uses, and the live rule says
+``3 of 4 running`` when it cannot list them all.
 """
 
 from __future__ import annotations
@@ -75,7 +75,7 @@ def hits(buf: Buffer) -> list[list]:
     return [list(h) for h in buf._hits]
 
 
-def assert_rows(buf: Buffer, rows, *, skip_text=(), fg_override=None, columns=None):
+def assert_rows(buf: Buffer, rows, *, skip_text=(), columns=None):
     """Every row as the mockup drew it: text, ink of the cells that hold a character, background, bold."""
     for y, row in enumerate(rows):
         xs = range(buf.cols) if columns is None else columns
@@ -86,7 +86,7 @@ def assert_rows(buf: Buffer, rows, *, skip_text=(), fg_override=None, columns=No
             if y not in skip_text:
                 assert cell.ch == want_text[x], f"row {y}: {text(buf, y)!r} is not {row['text']!r}"
                 if cell.ch != " ":
-                    fg = (fg_override or {}).get((x, y), want_fg[x])
+                    fg = want_fg[x]
                     assert cell.fg == fg, f"ink at ({x}, {y}) {cell.ch!r}: {NAME.get(cell.fg)} is not {NAME[fg]}"
                     assert cell.bold == (x in row["bold"]), f"weight at ({x}, {y}) {cell.ch!r}"
             assert cell.bg == want_bg[x], f"background at ({x}, {y})"
@@ -509,13 +509,8 @@ def test_live_is_the_mockups(name):
     last = c.get("last")
     used = draw_live(b, c["x"], c["y"], c["w"], live_rows(c), harness=c.get("harness"), last=last[1] if last else None,
                      now=NOW)
-    tools = {}
-    for i, s in enumerate(c["lives"][:3]):                    # the brief asks for fg0; the mockup has fg1
-        if s["tool"] != "←":
-            for k in range(len(s["tool"])):
-                tools[(c["x"] + 4 + k, c["y"] + 4 + i * 4)] = C["fg0"]
     partial = len(c["lives"]) > 3
-    assert_rows(b, g["rows"], fg_override=tools, skip_text={c["y"]} if partial else ())
+    assert_rows(b, g["rows"], skip_text={c["y"]} if partial else ())
     if partial:
         assert text(b, c["y"], c["x"]).rstrip() == "── live " + "─" * 20 + " 3 of 4 running ──"
     assert hits(b) == []
@@ -545,7 +540,7 @@ def test_live_without_a_step_shows_the_model_and_the_size():
     assert b.get(0, 2).fg == HARNESS["claude"]
     assert inks(b, 2, "payments") == {"fg0"} and all(c.bold for c in cells(b, 2, "payments"))
     assert inks(b, 2, "claude") == {"fg2"} and inks(b, 3, "Fix flaky") == {"fg1"}
-    assert inks(b, 4, "└") == {"rule"} and inks(b, 4, "opus-5-5") == {"fg0"} and all(c.bold for c in cells(b, 4, "opus-5-5"))
+    assert inks(b, 4, "└") == {"rule"} and inks(b, 4, "opus-5-5") == {"fg1"} and all(c.bold for c in cells(b, 4, "opus-5-5"))
     assert inks(b, 4, "12.4M tokens · 40s ago") == {"fg2"}
     used = {b.get(x, y).fg for x in range(46) for y in range(1, 6) if b.get(x, y).ch != " "}
     assert used == {HARNESS["claude"], C["fg0"], C["fg1"], C["fg2"], C["rule"]}  # harness colour: the swatch only
@@ -569,7 +564,7 @@ def test_live_copes_with_a_session_the_store_has_not_seen():
 def test_live_step_from_the_collector():
     b = Buffer(46, 6)
     draw_live(b, 0, 0, 46, [session(live={"tool": "Bash", "arg": "npm test"})], now=NOW)
-    assert text(b, 4).rstrip() == "  └ Bash npm test" and inks(b, 4, "Bash") == {"fg0"} and inks(b, 4, "npm test") == {"fg2"}
+    assert text(b, 4).rstrip() == "  └ Bash npm test" and inks(b, 4, "Bash") == {"fg1"} and inks(b, 4, "npm test") == {"fg2"}
     b = Buffer(46, 6)
     draw_live(b, 0, 0, 46, [session(live={"tool": "Read"})], now=NOW)
     assert text(b, 4).rstrip() == "  └ Read"
