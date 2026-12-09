@@ -6,6 +6,11 @@
 
 Look for gaps between the rows of the big number and the chart, box edges that
 do not meet, and boxes or question marks where a symbol should be.
+
+The octant and sextant rows are the sub-cell pixels of the ring, the activity squares
+and the water. Every character should be small blocks on one grid shared with its
+neighbours. Boxes, question marks, blanks, or characters narrower or shifted against the
+rest mean this terminal needs a coarser set: AGENTMON_GLYPHS=sextant, quadrant or half.
 Standard library only, so it runs anywhere Python 3.8+ does.
 """
 import os
@@ -33,6 +38,13 @@ LINES = {
     "8": ["┏━┓", "┣━┫", "┗━┛"], "9": ["┏━┓", "┗━┫", "╺━┛"], ".": [" ", " ", "•"], "B": ["┳━┓", "┣━┫", "┻━┛"],
 }
 
+# The sub-cell characters. Octants are Unicode 16: the block U+1CD00..U+1CDE5, and eight patterns
+# encoded outside it that a terminal can get wrong while the block itself is right.
+OCTANTS = [chr(c) for c in range(0x1CD00, 0x1CDE6)] + [
+    chr(c) for c in (0x1CEA8, 0x1CEAB, 0x1CEA3, 0x1CEA0, 0x1FB82, 0x1FB85, 0x1FBE6, 0x1FBE7)]
+SEXTANTS = [chr(c) for c in range(0x1FB00, 0x1FB3C)]  # Unicode 13
+GLYPH_SETS = ("octant", "sextant", "quadrant", "half")
+
 UNICODE = {"bar": "━", "track": "─", "spark": "▁▂▃▄▅▆▇█"}
 BASIC = {"bar": "█", "track": "░", "spark": " ░░▒▒▓▓█"}  # only characters every Windows console font has
 
@@ -55,12 +67,46 @@ def big_lines(text):
     return [" ".join(LINES[ch][r] for ch in text) for r in range(3)]
 
 
+def legacy_console(env, platform):
+    """The old Windows console (conhost)."""
+    return platform == "win32" and not any(env.get(k) for k in ("WT_SESSION", "TERM_PROGRAM", "TERM", "ConEmuANSI"))
+
+
+def detect_glyphs(env, platform, encoding, cfg_value="auto"):
+    """The sub-cell set agentmon would draw with. A copy of the rules in src/agentmon/tui/glyphs.py."""
+    for choice in (cfg_value, env.get("AGENTMON_GLYPHS")):
+        choice = str(choice or "").strip().lower()
+        if choice in GLYPH_SETS:
+            return choice
+    term = env.get("TERM") or ""
+    program = env.get("TERM_PROGRAM") or ""
+    if (legacy_console(env, platform) or "utf" not in (encoding or "").lower()
+            or program == "Apple_Terminal" or term.startswith("rxvt")):
+        return "half"
+    try:
+        vte = int(env.get("VTE_VERSION") or 0)
+    except ValueError:
+        vte = 0
+    if (program in ("ghostty", "WezTerm", "rio") or term == "xterm-kitty" or env.get("KITTY_WINDOW_ID")
+            or term.startswith("foot") or vte >= 7800):
+        return "octant"
+    if term.startswith("xterm") and not program:
+        return "half"
+    return "sextant"
+
+
+def detect_hero_font(env, platform):
+    """How agentmon would draw the big number. A copy of the rule in src/agentmon/tui/glyphs.py."""
+    if (env.get("TERM_PROGRAM") == "Apple_Terminal" or env.get("AGENTMON_HERO") == "lines"
+            or legacy_console(env, platform)):
+        return "lines"
+    return "blocks"
+
+
 def auto_choice(env, platform, encoding):
     """What agentmon would pick on its own: (number style, character set)."""
-    legacy_console = platform == "win32" and not any(env.get(k) for k in ("WT_SESSION", "TERM_PROGRAM", "TERM", "ConEmuANSI"))
-    glyphs = env.get("AGENTMON_GLYPHS") or ("basic" if legacy_console or "utf" not in (encoding or "").lower() else "unicode")
-    number = "lines" if env.get("TERM_PROGRAM") == "Apple_Terminal" else "blocks"
-    return number, glyphs
+    plain = legacy_console(env, platform) or "utf" not in (encoding or "").lower()
+    return detect_hero_font(env, platform), "basic" if plain else "unicode"
 
 
 def main():
@@ -117,12 +163,24 @@ def main():
     out.append(row(f"30 days    {c(75)}{spark}{X}", f"30 days    {spark}"))
     sym = "● ■ ▲ ▼ ↑ ↓ · × …  ─ │ ┌ ┐ └ ┘ ├ ┤ ┼"
     out.append(row(f"symbols    {sym}", f"symbols    {sym}"))
+    out.append(title("Octants · U+1CD00-U+1CDE5, Unicode 16"))
+    block, extra = "".join(OCTANTS[:230]), "".join(OCTANTS[230:])
+    for i in range(0, 230, 58):
+        line = block[i:i + 58]
+        out.append(row(f" {c(75)}{line}{X}", " " + line))
+    out.append(row(f" {c(75)}{extra}{X}  {MUTED}the eight octants outside that block{X}",
+                   f" {extra}  the eight octants outside that block"))
+    out.append(title("Sextants · U+1FB00-U+1FB3B, Unicode 13"))
+    for i in range(0, 60, 30):
+        line = "".join(SEXTANTS[i:i + 30])
+        out.append(row(f" {c(75)}{line}{X}", " " + line))
     out.append(f"{DIM}└{'─' * (W - 2)}┘{X}")
 
     env = {k: os.environ.get(k, "") for k in ("TERM_PROGRAM", "TERM", "WT_SESSION")}
-    number, glyphs = auto_choice(os.environ, sys.platform, sys.stdout.encoding)
+    number, chars = auto_choice(os.environ, sys.platform, sys.stdout.encoding)
+    glyphs = detect_glyphs(os.environ, sys.platform, sys.stdout.encoding)
     print("\n".join(out))
-    print(f"{MUTED}agentmon would use here: {number} number, {glyphs} characters{X}")
+    print(f"{MUTED}agentmon would use here: {glyphs} glyphs, {number} number, {chars} characters{X}")
     print(f"{MUTED}set: {'basic' if basic else 'unicode'} · encoding: {sys.stdout.encoding} · "
           f"TERM_PROGRAM={env['TERM_PROGRAM'] or '-'} TERM={env['TERM'] or '-'} "
           f"WT_SESSION={'yes' if env['WT_SESSION'] else '-'}{X}")

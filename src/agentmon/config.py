@@ -22,6 +22,16 @@ disabled = []
 # Extra Claude Code config dirs (one per account), in addition to ~/.claude and ~/.claude-*
 claude_dirs = []
 
+# The characters the ring, the activity squares and the water are drawn with:
+# "auto" picks the finest set the terminal is known to draw, or name one of
+# "octant", "sextant", "quadrant", "half" (finest to coarsest).
+# While this is "auto", the AGENTMON_GLYPHS environment variable can name one too.
+# glyphs = "auto"
+
+# The water: "full" keeps it moving, "still" lets it settle and then freezes it.
+# AGENTMON_MOTION=still does the same.
+# motion = "full"
+
 # Friendly names for accounts. Keys are shown in the Accounts tab (press `e` there to rename).
 [labels]
 # "claude:00000000-0000-0000-0000-000000000000" = "personal max"
@@ -42,6 +52,8 @@ class Config:
     claude_dirs: list[Path] = field(default_factory=list)
     labels: dict[str, str] = field(default_factory=dict)
     pricing: dict[str, dict] = field(default_factory=dict)
+    glyphs: str = "auto"    # "auto" or a glyph set; tui.glyphs.detect_glyphs reads it
+    motion: str = "full"    # "full" or "still"
 
     @property
     def config_path(self) -> Path:
@@ -90,6 +102,8 @@ def load() -> Config:
     except (OSError, ValueError):
         pass
     cfg.pricing = data.get("pricing") or {}
+    cfg.glyphs = str(data.get("glyphs") or "auto").strip().lower()
+    cfg.motion = str(data.get("motion") or "full").strip().lower()
     pricing.set_overrides(cfg.pricing)
     return cfg
 
