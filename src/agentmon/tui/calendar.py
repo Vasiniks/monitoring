@@ -1,0 +1,154 @@
+"""Activity squares: one square per day, weeks as columns, Monday on top.
+
+A day is two cells wide and one row tall, which is square on a 1:2 cell. The square is drawn a
+little smaller than its box, so every day has a gap on its right and above it: in octants the
+left cell is ``▆`` (the lower three quarters) and the right cell is the left column at the same
+height. Sextants come close with two of their own; without either a day is ``■`` and a space.
+
+Five steps of one hue, bg2 toward fg1 (or toward the harness colour under a filter), by
+quintile of the days shown that have any usage. A day with none is a plain bg2 square, so it
+still reads as a day. The selected day is the accent, and the rule then names it and its total
+where the key was.
+
+The grid is nine rows: the rule, the month labels and seven rows of squares. It ends with the
+week of the last day given and goes back as many weeks as the width has room for, 55 at most
+(a year and three weeks). Days it has room for but was not given stay blank.
+
+Ported from mockups/v4/r6-fish/index.html: SQ, RAMP, calColor, calData, calLevel, calMove and
+drawCalendar (lines 999-1042), fmtDayLong (481).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable
+from datetime import date, timedelta
+
+from ..query import fmt_tokens
+from .cells import Buffer, rule
+from .glyphs import mosaic_char
+from .palette import C, harness_color, mix
+
+WEEKS = 55                          # columns at full width
+GUTTER = 18                         # cells left of the squares, shared with the model charts
+RAMP = [0.2, 0.38, 0.57, 0.78, 1]   # how far each step goes from bg2 toward the hue
+
+_QUINTILES = (0.2, 0.4, 0.6, 0.8)
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_LABELLED = ((0, "Mon"), (2, "Wed"), (4, "Fri"))
+_STEPS = {"left": -7, "right": 7, "up": -1, "down": 1}
+
+# The two cells of a square. Pattern bits run row by row from the top left.
+_BLOCK = ("■", " ")
+_SQUARES: dict[str, tuple[str, str]] = {
+    "octant": (mosaic_char("octant", 0b11111100), mosaic_char("octant", 0b01010100)),
+    "sextant": (mosaic_char("sextant", 0b111100), mosaic_char("sextant", 0b010100)),
+    "quadrant": _BLOCK,
+    "half": _BLOCK,
+}
+
+
+def levels(values: Iterable[float | None]) -> list[int]:
+    """A step for each value: 0 for no usage, otherwise 1 to 5 by the quintiles of the values above zero.
+
+    The thresholds are the values a fifth, two, three and four fifths of the way through the
+    sorted non-zero values; a value's step is one more than the thresholds it reaches.
+    """
+    amounts = [v if v and v > 0 else 0 for v in values]
+    used = sorted(v for v in amounts if v)
+    n = len(used)
+    thresholds = [used[min(n - 1, int(p * n))] for p in _QUINTILES] if n else []
+    return [1 + sum(v >= t for t in thresholds) if v else 0 for v in amounts]
+
+
+def weeks_fit(width: int) -> int:
+    """How many week columns a calendar ``width`` cells wide shows: two cells each after the gutter."""
+    return max(0, min(WEEKS, (width - GUTTER) // 2))
+
+
+def _grid_start(last: date, weeks: int) -> date:
+    """The Monday on top of the first column, when the last column holds ``last``."""
+    return last - timedelta(days=last.weekday() + (weeks - 1) * 7)
+
+
+def day_span(days: list[tuple[date, float]], width: int) -> tuple[date, date] | None:
+    """The first and the last day a calendar of this width shows, for ``move_day``; ``None`` if it shows none."""
+    weeks = weeks_fit(width)
+    if not days or not weeks:
+        return None
+    last = days[-1][0]
+    return max(days[0][0], _grid_start(last, weeks)), last
+
+
+def move_day(selected: date | None, key: str, first: date, last: date) -> date:
+    """The selected day after an arrow key: ``left``/``right`` a week, ``up``/``down`` a day.
+
+    It stays between ``first`` and ``last``. With no day selected the key only brings up the
+    cursor, on ``last``.
+    """
+    if selected is None:
+        return last
+    return min(last, max(first, selected + timedelta(days=_STEPS.get(key, 0))))
+
+
+def _day_long(d: date) -> str:
+    return f"{_WEEKDAYS[d.weekday()]} {d.day} {_MONTHS[d.month - 1]} {d.year}"
+
+
+def draw_calendar(buf: Buffer, x: int, y: int, w: int, days: list[tuple[date, float]], harness: str | None,
+                  gs: str, selected: date | None, *, fmt: Callable[[float], str] = fmt_tokens) -> None:
+    """Draw the calendar of ``days`` (oldest first, the last one today) in nine rows from (x, y), ``w`` cells wide.
+
+    ``harness`` picks the hue: fg1 for ``None`` or ``"all"``, else that harness's colour.
+    ``selected`` is drawn in the accent when the grid shows it, and the rule then reads its
+    date and ``fmt`` of its value; otherwise the rule ends in the key of the five steps.
+    Every square answers a click with ``day:YYYY-MM-DD``. The block is claimed, so the water
+    stays out of the gaps and the blank days.
+    """
+    weeks = weeks_fit(w)
+    left, right = _SQUARES.get(gs, _BLOCK)
+    hue = harness_color(harness)
+    steps = [C["bg2"]] + [mix(C["bg2"], hue, t) for t in RAMP]
+
+    shown: dict[date, float] = {}
+    start = None
+    if days and weeks:
+        start = _grid_start(days[-1][0], weeks)
+        shown = {d: v for d, v in days if d >= start}
+    level = dict(zip(shown, levels(shown.values())))
+
+    if selected in shown:
+        note = [(_day_long(selected), C["fg1"]), ("   ", None), (fmt(shown[selected]), C["fg0"], True)]
+    else:
+        note = [("less ", C["fg2"])]
+        for colour in steps[1:]:
+            note += [(left, colour), (right, colour)]
+        note.append((" more", C["fg2"]))
+    rule(buf, x, y, w, "activity", note)
+    if not weeks:
+        return
+
+    x0, y0, xr = x + GUTTER, y + 2, x + w - 1
+    for row, name in _LABELLED:
+        buf.put(x0 - 4, y0 + row, name, C["fg2"])
+
+    labels: list[tuple[int, str]] = []      # a month over the week that holds its 1st; January carries the year
+    for i in range(weeks * 7 if start else 0):
+        d = start + timedelta(days=i)
+        if d not in shown:
+            continue
+        col, row = divmod(i, 7)
+        if d.day == 1:
+            labels.append((col, str(d.year) if d.month == 1 else _MONTHS[d.month - 1]))
+        cx, cy = x0 + col * 2, y0 + row
+        colour = C["accent"] if d == selected else steps[level[d]]
+        buf.set(cx, cy, left, colour)
+        if right != " ":
+            buf.set(cx + 1, cy, right, colour)
+        buf.hit(cx, cy, 2, 1, "day:" + d.isoformat())
+    if start in shown and (not labels or labels[0][0] >= 2):    # room to name the month the grid starts in
+        labels.insert(0, (0, _MONTHS[start.month - 1]))
+    for col, name in labels:
+        if x0 + col * 2 + len(name) - 1 <= xr:
+            buf.put(x0 + col * 2, y0 - 1, name, C["fg2"])
+    buf.claim(x0 - 5, y0 - 1, xr - x0 + 6, 8)
