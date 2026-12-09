@@ -37,7 +37,7 @@ MODELS = {
     "muse": [("muse-spark-1.3", 1.0)],
     "gemini": [("gemini-3-pro", 0.7), ("gemini-3-flash", 0.3)],
 }
-HARNESS_WEIGHT = {"claude": 0.5, "opencode": 0.28, "codex": 0.08, "muse": 0.08, "gemini": 0.06}
+HARNESS_WEIGHT = {"claude": 0.62, "opencode": 0.2, "codex": 0.06, "muse": 0.08, "gemini": 0.04}
 
 
 def _pick(rng: random.Random, items):
@@ -98,7 +98,7 @@ def build_demo_store(days: int = 400, seed: int = 7) -> tuple[Store, dict]:
                 t += (end - start) / reqs
             title = rng.choice(TITLES)
             store.upsert_session(
-                uid, harness=harness, sid=f"demo-{n:05d}", account=acct, project=project.replace("~", str(Path.home())),
+                uid, harness=harness, sid=f"demo-{n:05d}", account=acct, project=project,
                 title=title, first_prompt=f"{title}. Please look at the failing tests first and explain the root cause.",
                 branch=rng.choice(["main", "dev", f"feat/{title.split()[0].lower()}"]), started=start, updated=end,
                 prompts=max(1, reqs // 6), cost_source="estimated" if harness != "opencode" else "reported",
@@ -135,8 +135,7 @@ def _tag_peers(store: Store, rng: random.Random, uids: list[str], now: float) ->
         peer = rng.choice(PEERS)[0]
         new = f"{peer}/{uid}"
         c.execute("UPDATE usage SET uid=?, device=?, rev=0 WHERE uid=?", (new, peer, uid))
-        c.execute("UPDATE sessions SET uid=?, device=?, rev=0, project=replace(project, rtrim(project, replace(project, '/', '')), '') "
-                  "WHERE uid=?", (new, peer, uid))
+        c.execute("UPDATE sessions SET uid=?, device=?, rev=0 WHERE uid=?", (new, peer, uid))
     for i, (peer, state, ago) in enumerate(PEERS):
         c.execute(
             "INSERT INTO devices(id,name,os,ip,last_seen,last_pull,cursor,state,epoch) VALUES(?,?,?,?,?,?,?,?,?)",

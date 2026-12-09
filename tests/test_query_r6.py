@@ -116,7 +116,7 @@ def test_empty_store_is_safe(empty_q, now):
     assert empty_q.alltime(Filters())["tokens"] == 0
     assert empty_q.alltime(Filters())["first"] is None
     assert empty_q.model_series(Filters.for_range("30d"), "daily", now=now)["rows"] == []
-    assert len(empty_q.model_series(Filters.for_range("all"), "daily", now=now)["bins"]) >= 0
+    assert len(empty_q.model_series(Filters.for_range("all"), "daily", now=now)["bins"]) == 1
     assert len(empty_q.daily(Filters(), days=5, now=now)) == 5
 
 
@@ -185,3 +185,27 @@ def test_demo_devices_quota_and_keys():
         if a["harness"] == "antigravity":
             assert "@" not in a["key"]
             assert a["key"] == "antigravity:" + hashlib.sha256(a["email"].strip().lower().encode()).hexdigest()[:12]
+
+
+def test_demo_harness_mix_near_weights():
+    from agentmon.demo import HARNESS_WEIGHT
+    store, _ = build_demo_store()
+    rows = dict(store.conn.execute("SELECT harness, count(*) FROM sessions GROUP BY harness").fetchall())
+    total = sum(rows.values())
+    for h, w in HARNESS_WEIGHT.items():
+        assert abs(rows.get(h, 0) / total - w) < 0.06, (h, rows)
+    assert abs(HARNESS_WEIGHT["claude"] - 0.62) < 1e-9
+
+
+def test_demo_has_no_real_paths_and_one_project_key():
+    import getpass
+    from pathlib import Path
+    store, _ = build_demo_store()
+    q = Query(store.reader())
+    home, user = str(Path.home()), getpass.getuser()
+    projects = [r[0] for r in store.conn.execute("SELECT DISTINCT project FROM sessions")]
+    assert projects and all(p.startswith("~/") for p in projects)
+    for v in projects + [t["key"] for t in q.top(Filters.for_range("all"), "project")]:
+        assert home not in v and (len(user) < 4 or user not in v)
+    from agentmon.demo import PROJECTS
+    assert set(projects) <= set(PROJECTS)
