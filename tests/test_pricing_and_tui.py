@@ -36,8 +36,15 @@ def test_overrides():
 
 
 def test_formatters():
-    assert fmt_tokens(1234) == "1.2k"
+    # as the mockup's fmtTokens (mockups/v4/shared/data.js): B, M, K; one decimal below 100, none from 100 up
+    assert fmt_tokens(1234) == "1.2K"
+    assert fmt_tokens(99_940) == "99.9K"
+    assert fmt_tokens(100_000) == "100K"
+    assert fmt_tokens(812_400) == "812K"
+    assert fmt_tokens(244_300_000) == "244M"
     assert fmt_tokens(12_500_000_000) == "12.5B"
+    assert fmt_tokens(999) == "999"
+    assert fmt_tokens(0) == "0" and fmt_tokens(None) == "0"
     assert fmt_cost(0) == "–"
     assert fmt_cost(1234.5) == "$1,234"
 

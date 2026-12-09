@@ -66,8 +66,9 @@ class Filters:
 
 
 def fmt_tokens(n: float | int | None) -> str:
+    """A token count as the r6 design writes it: ``1.2K``, ``99.9M``, ``244M``, ``12.5B``."""
     n = float(n or 0)
-    for unit, div in (("B", 1e9), ("M", 1e6), ("k", 1e3)):
+    for unit, div in (("B", 1e9), ("M", 1e6), ("K", 1e3)):
         if abs(n) >= div:
             v = n / div
             return f"{v:.1f}{unit}" if v < 100 else f"{v:.0f}{unit}"
