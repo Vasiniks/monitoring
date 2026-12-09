@@ -1,0 +1,273 @@
+"""What the user has chosen, and what a key or a click changes about it.
+
+``UiState`` is a value: the tab, the filters, the cursor, what is open. ``apply_key`` and
+``apply_action`` give back the state after a key (by its Textual name) or after a click on a
+target a draw function registered, and with it a side effect for the app to carry out:
+``"quit"``, ``"copy"``, ``"rescan"``, ``"pull"`` or ``("rename", account key, label)``.
+
+What the state cannot know comes in ``ctx``:
+
+- ``harnesses``: the harnesses the data has, in the filter bar's order
+- ``devices``: the device ids, this device (``""``) first
+- ``row``: the selected row of the tab as ``(kind, key)``, with ``label`` for its name
+- ``rows``: how many rows the tab lists
+- ``span``: the first and the last day the calendar shows, or ``None`` when it is not on screen
+
+Filters are the harness, the device, the search and the chips. A chip is ``(kind, key)`` with a
+kind of ``account``, ``model``, ``project`` or ``day`` (an ISO date); there is one chip of a
+kind. The filter bar draws the device and the search as chips too.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from datetime import date, datetime
+
+from ..query import Filters
+from .calendar import move_day
+from .inputline import InputLine
+from .side import METRICS, RANGES, TABS
+
+VIEWS = ("daily", "hourly")
+DASHBOARD, SESSIONS, ACCOUNTS = 0, 1, 2
+SEARCH_PROMPT = "/"
+
+_CHIP_FILTER = {"account": "accounts", "model": "models", "project": "projects"}
+_ARROWS = {"left": "left", "right": "right", "up": "up", "down": "down", "k": "up", "j": "down"}
+
+Effect = str | tuple | None
+
+
+@dataclass(frozen=True)
+class UiState:
+    tab: int = 0                    # 0 dashboard, 1 sessions, 2 accounts, 3 devices, 4 models, 5 projects
+    harness: str = "all"
+    range: str = "30d"
+    view: str = "daily"             # the bins of the model charts: daily or hourly
+    metric: str = "tokens"
+    day: date | None = None         # the day the calendar's cursor is on
+    sel: int = 0                    # the selected row of a tab that lists rows
+    help: bool = False
+    detail: str | None = None       # the uid of the session whose details are open
+    device: str = "all"             # "all" or a device id; "" is this device
+    chips: tuple[tuple[str, str], ...] = ()
+    search: str = ""
+    input: InputLine | None = None  # the open one-line input: a search, or a rename
+    rename: str | None = None       # the account key the open input renames; None while it searches
+
+    @property
+    def searching(self) -> bool:
+        """The open input is the search."""
+        return self.input is not None and self.rename is None
+
+    @property
+    def filtered(self) -> bool:
+        """A filter is on that ``c`` would clear."""
+        return bool(self.harness != "all" or self.device != "all" or self.search or self.chips)
+
+    def filters(self) -> Filters:
+        """The query filters: harness, range, metric, device, search and chips. A day chip is that day alone."""
+        f = Filters.for_range(self.range if self.range in RANGES else "30d", metric=self.metric, search=self.search)
+        sets: dict[str, frozenset[str]] = {}
+        if self.harness != "all":
+            sets["harnesses"] = frozenset({self.harness})
+        if self.device != "all":
+            sets["devices"] = frozenset({self.device})
+        for kind, value in self.chips:
+            if kind in _CHIP_FILTER:
+                sets[_CHIP_FILTER[kind]] = sets.get(_CHIP_FILTER[kind], frozenset()) | {value}
+            elif kind == "day":
+                day = _day(value)
+                if day is not None:
+                    f = f.with_day(datetime.combine(day, datetime.min.time()).timestamp())
+        return replace(f, **sets)
+
+    def data_key(self) -> tuple:
+        """Everything the queries read. While it stays the same, a new state needs no new data."""
+        return self.harness, self.range, self.view, self.metric, self.device, self.search, self.chips
+
+
+# ── helpers ──
+
+def _day(text: str) -> date | None:
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def _step(values, current, by: int = 1):
+    """The value ``by`` places after ``current``, going round; the first one when ``current`` is not there."""
+    values = list(values)
+    return values[(values.index(current) + by) % len(values)] if current in values else values[0]
+
+
+def _to_tab(st: UiState, tab: int) -> UiState:
+    """Another tab starts at its top, with nothing open."""
+    return st if tab == st.tab else replace(st, tab=tab, sel=0, detail=None)
+
+
+def _with_chip(st: UiState, kind: str, value: str) -> UiState:
+    """Put the chip on; if it is on already, take it off. One chip of a kind."""
+    rest = tuple(c for c in st.chips if c[0] != kind)
+    return replace(st, chips=rest if (kind, value) in st.chips else (*rest, (kind, value)))
+
+
+def _without_chip(st: UiState, kind: str) -> UiState:
+    if kind == "device":
+        return replace(st, device="all")
+    if kind == "search":
+        return replace(st, search="")
+    return replace(st, chips=tuple(c for c in st.chips if c[0] != kind))
+
+
+def _pick_row(st: UiState, row) -> UiState:
+    """Enter on a row: a session opens its details, anything else becomes a filter."""
+    if not row:
+        return st
+    kind, value = row[0], row[1]
+    if kind == "session":
+        return replace(st, detail=None if st.detail == value else value)
+    if kind == "device":
+        return replace(st, device="all" if st.device == value else value)
+    return _with_chip(st, kind, value) if kind in _CHIP_FILTER else st
+
+
+# ── the open input ──
+
+def _input_key(st: UiState, key: str) -> tuple[UiState, Effect]:
+    out = st.input.key(key)
+    if out == "submit":
+        closed = replace(st, input=None, rename=None)
+        return (closed, None) if st.rename is None else (closed, ("rename", st.rename, st.input.text.strip()))
+    if out == "cancel":                                     # a search is cleared; a rename is left alone
+        return replace(st, input=None, rename=None, search="" if st.rename is None else st.search), None
+    if out is st.input:
+        return st, None
+    if st.rename is None:                                   # the sessions filter as you type
+        return replace(st, input=out, search=out.text, sel=0), None
+    return replace(st, input=out), None
+
+
+# ── keys ──
+
+def apply_key(st: UiState, key: str, ctx: dict) -> tuple[UiState, Effect]:
+    """The state after ``key`` (a Textual key name) and the side effect to carry out, if any.
+
+    An open input takes every key. Open help takes them too and closes on ``?``, ``esc`` or
+    ``q``. Otherwise ``esc`` closes one thing at a time: the details, the day the calendar has
+    selected (on the dashboard), then the chips with the device and the search; with nothing
+    left it quits.
+    """
+    if st.input is not None:
+        return _input_key(st, key)
+    if st.help:
+        return (replace(st, help=False), None) if key in ("question_mark", "escape", "q") else (st, None)
+
+    if len(key) == 1 and "1" <= key <= str(len(TABS)):
+        return _to_tab(st, int(key) - 1), None
+    if key in ("tab", "shift+tab"):
+        return _to_tab(st, (st.tab + (1 if key == "tab" else -1)) % len(TABS)), None
+
+    if key in ("h", "H"):
+        return replace(st, harness=_step(["all", *ctx.get("harnesses", ())], st.harness, 1 if key == "h" else -1)), None
+    if key == "a":
+        return replace(st, harness="all"), None
+    if key in ("t", "T"):
+        return replace(st, range=_step(RANGES, st.range, 1 if key == "t" else -1)), None
+    if key == "d":
+        return replace(st, view=_step(VIEWS, st.view)), None
+    if key == "m":
+        return replace(st, metric=_step(METRICS, st.metric)), None
+    if key == "v":
+        return replace(st, device=_step(["all", *ctx.get("devices", ())], st.device)), None
+    if key == "c":
+        return replace(st, harness="all", device="all", search="", chips=()), None
+
+    if key in _ARROWS:
+        return _arrow(st, _ARROWS[key], ctx), None
+    if key == "enter":
+        if st.tab != DASHBOARD:
+            return _pick_row(st, ctx.get("row")), None
+        if st.day is None:
+            return st, None
+        chips = (*(c for c in st.chips if c[0] != "day"), ("day", st.day.isoformat()))
+        return replace(st, tab=SESSIONS, sel=0, detail=None, chips=chips), None     # that day's sessions
+
+    if key == "slash":
+        line = InputLine(SEARCH_PROMPT, st.search, len(st.search))
+        return replace(st, tab=SESSIONS, sel=0, detail=None, input=line, rename=None), None
+    if key == "e":
+        row = ctx.get("row")
+        if st.tab != ACCOUNTS or not row or row[0] != "account":
+            return st, None
+        label = str(ctx.get("label") or "")
+        return replace(st, input=InputLine(f"rename {label} ▸", label, len(label)), rename=row[1]), None
+    if key == "y":
+        return st, ("copy" if st.tab == SESSIONS else None)
+    if key == "question_mark":
+        return replace(st, help=True), None
+    if key == "p":
+        return st, "pull"
+    if key == "r":
+        return st, "rescan"
+    if key == "q":
+        return st, "quit"
+    if key == "escape":
+        if st.detail is not None:
+            return replace(st, detail=None), None
+        if st.day is not None and st.tab == DASHBOARD:
+            return replace(st, day=None), None
+        if st.chips or st.device != "all" or st.search:
+            return replace(st, chips=(), device="all", search=""), None
+        return st, "quit"
+    return st, None
+
+
+def _arrow(st: UiState, way: str, ctx: dict) -> UiState:
+    """On the dashboard the arrows move the calendar's day; on the other tabs up and down select a row."""
+    if st.tab == DASHBOARD:
+        span = ctx.get("span")
+        return replace(st, day=move_day(st.day, way, span[0], span[1])) if span else st
+    if way not in ("up", "down"):
+        return st
+    sel = max(0, st.sel + (1 if way == "down" else -1))
+    rows = ctx.get("rows")
+    if rows is not None:
+        sel = min(sel, max(0, rows - 1))
+    return replace(st, sel=sel)
+
+
+# ── clicks ──
+
+def apply_action(st: UiState, action: str, ctx: dict) -> tuple[UiState, Effect]:
+    """The state after a click on a target registered as ``action``, and a side effect, like ``apply_key``.
+
+    ``tab:N``, ``harness:H``, ``view:V``, ``range:R``, ``metric:M`` and ``day:YYYY-MM-DD`` set
+    that value; ``device:ID`` sets the device filter, or clears it when it is that device;
+    ``chip:KIND`` takes that filter off. A click closes help, and does nothing while an input
+    is open. An action that names nothing known changes nothing.
+    """
+    if st.input is not None:
+        return st, None
+    if st.help:
+        return replace(st, help=False), None
+    kind, sep, value = action.partition(":")
+    if kind == "tab":
+        return (_to_tab(st, int(value)), None) if value.isdigit() and int(value) < len(TABS) else (st, None)
+    if kind == "harness":
+        return (replace(st, harness=value), None) if value else (st, None)
+    if kind == "view":
+        return (replace(st, view=value), None) if value in VIEWS else (st, None)
+    if kind == "range":
+        return (replace(st, range=value), None) if value in RANGES else (st, None)
+    if kind == "metric":
+        return (replace(st, metric=value), None) if value in METRICS else (st, None)
+    if kind == "day":
+        day = _day(value)
+        return (replace(st, day=day), None) if day is not None else (st, None)
+    if kind == "device" and sep:
+        return replace(st, device="all" if st.device == value else value), None
+    if kind == "chip" and value:
+        return _without_chip(st, value), None
+    return st, None

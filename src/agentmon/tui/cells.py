@@ -253,6 +253,28 @@ class Buffer:
             return False
         return bool(self._claim[y * self.cols + x])
 
+    def row_text(self, y: int) -> str:
+        """The characters of row ``y`` as one string; a wide character counts once."""
+        if not 0 <= y < self.rows:
+            return ""
+        return "".join(self._ch[y * self.cols:(y + 1) * self.cols])
+
+    def changed_rows(self, old: Buffer | None) -> set[int]:
+        """The rows that do not look the same as in ``old``: every row, when it is another size or ``None``.
+
+        A row has changed when a character, a colour, a weight or a claim in it has.
+        """
+        cols, rows = self.cols, self.rows
+        if old is None or old.cols != cols or old.rows != rows:
+            return set(range(rows))
+        out = set()
+        for y in range(rows):
+            a, b = y * cols, (y + 1) * cols
+            if (self._ch[a:b] != old._ch[a:b] or self._fg[a:b] != old._fg[a:b] or self._bg[a:b] != old._bg[a:b]
+                    or self._bold[a:b] != old._bold[a:b] or self._claim[a:b] != old._claim[a:b]):
+                out.add(y)
+        return out
+
     def open_mask(self) -> list[list[bool]]:
         """``mask[y][x]`` is true where the water may draw.
 
@@ -291,8 +313,12 @@ class Buffer:
 
     # ── rendering ──
 
-    def strip(self, y: int) -> Strip:
-        """Row ``y`` as a Strip: one Segment per run of cells with the same colours and weight."""
+    def strip(self, y: int, under: Buffer | None = None) -> Strip:
+        """Row ``y`` as a Strip: one Segment per run of cells with the same colours and weight.
+
+        With ``under`` (a buffer of the same width), a cell that nothing claimed shows that
+        buffer's cell instead: the water behind the data.
+        """
         if not 0 <= y < self.rows:
             raise IndexError(f"row {y} is outside a buffer of {self.rows} rows")
         cols = self.cols
@@ -301,6 +327,14 @@ class Buffer:
         a = y * cols
         b = a + cols
         chs, fgs, bgs, bolds = self._ch[a:b], self._fg[a:b], self._bg[a:b], self._bold[a:b]
+        if under is not None and under.cols == cols and y < under.rows:
+            claims = self._claim[a:b]
+            if 0 in claims:
+                uch, ufg, ubg, ubold = under._ch, under._fg, under._bg, under._bold
+                for i, taken in enumerate(claims):
+                    if not taken:
+                        k = a + i
+                        chs[i], fgs[i], bgs[i], bolds[i] = uch[k], ufg[k], ubg[k], ubold[k]
         segments = []
         start = 0
         fg, bg, bold = fgs[0], bgs[0], bolds[0]

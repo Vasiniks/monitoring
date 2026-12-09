@@ -33,6 +33,28 @@ def test_demo_view_model():
     assert {d["os"] for d in vm.devices[1:]} == {"Windows"}
     assert {d["state"] for d in vm.devices[1:]} == {"synced", "asleep"}
     assert vm.tokens_per_min == 0
+    assert vm.harnesses == ["claude", "opencode", "codex", "muse", "gemini"]        # the palette's order
+
+
+def test_harnesses_ignore_the_filters(tmp_path):
+    store, live = build_demo_store()
+    q = Query(store.reader())
+
+    @dataclass
+    class OnlyCodex(St):
+        def filters(self):
+            return Filters.for_range("24h", harnesses=frozenset({"codex"}))
+
+    vm = build_view_model(q, OnlyCodex(), live, LiveTracker(), True)
+    assert set(vm.alltime["by_harness"]) == {"codex"} and len(vm.harnesses) == 5
+    st = Store(tmp_path / "t.sqlite", device_id="me")
+    st.add_usage("qwen:1", "qwen", "qwen:default", "qwen3-coder", time.time(), input=5)
+    st.add_usage("codex:1", "codex", "codex:default", "gpt-5.5", time.time(), input=5)
+    st.add_usage("aider:1", "aider", "aider:default", "gpt-5.5", time.time(), input=5)
+    st.commit()
+    assert build_view_model(Query(st.reader()), St(), {}, LiveTracker(), False).harnesses == ["codex", "aider", "qwen"]
+    empty = Store(tmp_path / "e.sqlite", device_id="me")
+    assert build_view_model(Query(empty.reader()), St(), {}, LiveTracker(), False).harnesses == []
 
 
 def test_device_filter_search_metric(tmp_path):

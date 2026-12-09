@@ -314,3 +314,45 @@ def test_strip_wide_chars_keep_the_row_width():
     assert "".join(s.text for s in segs) == " 日本語x  "
     assert sum(cell_len(s.text) for s in segs) == 10 and b.strip(0).cell_length == 10
     assert all(s.text for s in segs)
+
+
+def test_row_text():
+    b = Buffer(8, 2)
+    b.put(1, 0, "日本x")
+    assert b.row_text(0) == " 日本x  " and b.row_text(1) == " " * 8        # a wide character counts once
+    assert b.row_text(2) == "" and b.row_text(-1) == ""
+
+
+def test_changed_rows():
+    def frame():
+        b = Buffer(6, 4)
+        b.put(0, 0, "abc", C["fg0"])
+        b.put(0, 2, "xyz", C["fg1"])
+        return b
+
+    a = frame()
+    assert a.changed_rows(None) == {0, 1, 2, 3} and a.changed_rows(frame()) == set()
+    assert a.changed_rows(Buffer(6, 3)) == {0, 1, 2, 3} and a.changed_rows(Buffer(5, 4)) == {0, 1, 2, 3}
+    b = frame()
+    b.put(1, 0, "B", C["fg0"])                      # a character
+    b.put(0, 2, "xyz", C["accent"])                 # a colour
+    assert b.changed_rows(a) == {0, 2}
+    c = frame()
+    c.put(0, 0, "abc", C["fg0"], bold=True)         # a weight
+    c.fill(0, 1, 6, 1, C["bg1"])                    # a ground
+    c.claim(0, 3, 2, 1)                             # a claim, with nothing to see
+    assert c.changed_rows(a) == {0, 1, 3}
+
+
+def test_strip_shows_the_buffer_under_it_where_nothing_is_claimed():
+    b = Buffer(6, 2)
+    b.put(2, 0, "ab", C["fg0"])
+    b.claim(5, 0, 1, 1)
+    under = Buffer(6, 1)
+    for x in range(6):
+        under.set(x, 0, "~", C["fish"], C["water"])
+    assert "".join(s.text for s in b.strip(0, under)) == "~~ab~ "
+    assert next(iter(b.strip(0, under))).style.bgcolor.name == C["water"].lower()
+    assert "".join(s.text for s in b.strip(0)) == "  ab  "                 # the buffer itself is as it was
+    assert "".join(s.text for s in b.strip(1, under)) == " " * 6           # no row under this one
+    assert "".join(s.text for s in b.strip(0, Buffer(5, 1))) == "  ab  "   # another width: left out

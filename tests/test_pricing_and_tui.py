@@ -48,31 +48,3 @@ def test_formatters():
     assert fmt_cost(0) == "–"
     assert fmt_cost(1234.5) == "$1,234"
 
-
-async def test_tui_demo_smoke():
-    """Every tab renders, filters apply and the detail modal opens."""
-    from agentmon.tui.app import AgentMon
-    from agentmon.tui.screens import SessionDetail
-
-    app = AgentMon(demo=True)
-    async with app.run_test(size=(160, 48)) as pilot:
-        await pilot.pause(0.2)
-        for key in "123456":
-            await pilot.press(key)
-            await pilot.pause(0.05)
-        await pilot.press("1")
-        await pilot.press("t")  # 30d -> 90d
-        assert app.filters.range == "90d"
-        await pilot.press("m")
-        assert app.metric == "cost"
-        await pilot.click("#top-models", offset=(6, 1))
-        await pilot.pause(0.1)
-        assert app.filters.models and len(app.filters.models) == 1
-        await pilot.press("c")
-        assert app.filters.models is None
-        await pilot.press("2")
-        await pilot.pause(0.1)
-        await pilot.press("enter")
-        await pilot.pause(0.2)
-        assert isinstance(app.screen, SessionDetail)
-        await pilot.press("escape")
