@@ -785,3 +785,111 @@ def test_cli_still_launches_the_app(monkeypatch):
     assert cli.main(["--demo"]) == 0 and cli.main(["--demo", "tui"]) == 0
     app_module.run(demo=True)
     assert started == [True, True, True]
+
+
+# ── the water ──
+
+async def test_still_mode_has_no_timer(monkeypatch):
+    monkeypatch.setenv("AGENTMON_MOTION", "still")
+    app = AgentMon(demo=True)
+    async with app.run_test(size=(180, 52)) as pilot:
+        await pilot.pause(); a = app.query_one(Canvas).water_text_dump()
+        await pilot.pause(0.5); assert app.query_one(Canvas).water_text_dump() == a
+        assert app._water_timer is None and app._anim is None and a.strip()      # drawn once, and something swims
+        world = app.world
+        assert world.t == pytest.approx(6.0) and len(world.fish) == 3            # six seconds in, the fish in place
+        uid = app.vm.live[0]["uid"]
+        app._draw({uid: 80_000})                                                 # a batch: no bubbles without motion
+        app._tick()
+        assert app.world is world and world.t == pytest.approx(6.0) and not world.bubbles
+        assert app.query_one(Canvas).water_text_dump() == a
+        await pilot.press("2")                                                   # another tab: another still frame
+        assert app.world is not world and app.world.t == pytest.approx(6.0) and app.world.quiet == 0.55
+
+
+async def test_the_water_swims_behind_the_data(monkeypatch):
+    monkeypatch.delenv("AGENTMON_MOTION", raising=False)
+    app = AgentMon(demo=True)
+    async with app.run_test(size=(180, 52)) as pilot:
+        await pilot.pause()
+        canvas, world = app.query_one(Canvas), app.world
+        assert app._water_timer is not None and world is not None and world.gs == app.gs
+        assert (world.cols, world.rows) == (180, 52) and {f.live for f in world.fish} == {s["uid"] for s in app.vm.live}
+        assert world.rate == app.vm.tokens_per_min > 0 and world.quiet == 1.0
+        a, t = canvas.water_text_dump(), world.t
+        await pilot.pause(0.5)
+        assert canvas.water_text_dump() != a and world.t > t + 0.2               # it moves, in real time
+        mask, water = canvas.frame.open_mask(), canvas.water
+        assert all(water.get(x, y).ch == " " for y in range(52) for x in range(180) if not mask[y][x])
+        wet = [(x, y) for y in range(52) for x in range(180) if water.get(x, y).ch != " "]
+        assert wet and all(2 <= y < 51 for _, y in wet)
+        x, y = wet[0]
+        assert canvas.render_line(y).text[x] == water.get(x, y).ch               # and it is on show
+        assert app.world is world                                                # one water all along
+
+
+async def test_the_water_is_painted_a_row_at_a_time(monkeypatch):
+    monkeypatch.delenv("AGENTMON_MOTION", raising=False)
+    app = AgentMon(demo=True)
+    async with app.run_test(size=(180, 52)) as pilot:
+        await pilot.pause()
+        canvas = app.query_one(Canvas)
+        app._water_timer.stop()                                                  # the frames are stepped by hand
+        before = [canvas.render_line(y) for y in range(52)]
+        marked: list[Region] = []
+        canvas.refresh = lambda *regions, **kw: marked.extend(regions)
+        app._paint_water()                                                       # nothing swam: nothing to repaint
+        assert marked == [] and all(canvas.render_line(y) is before[y] for y in range(52))
+        app.world.step(1 / 15)
+        app._paint_water()
+        after = [canvas.render_line(y) for y in range(52)]
+        changed = {y for y in range(52) if after[y] is not before[y]}
+        assert changed and changed == {y for r in marked for y in range(r.y, r.y + r.height)}
+        assert len(changed) < 30 and not changed & {0, 1, 51}                    # where something swims, not the bars
+        assert all(r.x == 0 and r.width == 180 for r in marked)
+
+
+async def test_data_on_the_ground_colour_stands_in_the_water(monkeypatch):
+    from agentmon.tui.views.tabs import HELP_DIM
+    from agentmon.tui.water import ground_colors
+
+    monkeypatch.setenv("AGENTMON_MOTION", "still")
+    app = AgentMon(demo=True)
+    async with app.run_test(size=(180, 52)) as pilot:
+        await pilot.pause()
+        canvas, ground = app.query_one(Canvas), ground_colors(52)
+        assert canvas.ground == ground and canvas.water.get(0, 3).bg == ground[3] != C["bg0"]
+        backgrounds = lambda y: {seg.style.bgcolor.name for seg in canvas.render_line(y)}
+        assert backgrounds(3) == {ground[3].lower()}                             # the title rule: no box around the text
+        assert C["bg0"].lower() not in backgrounds(8) and C["bg1"].lower() in backgrounds(0)
+        await pilot.press("question_mark")                                       # help sinks the water with the rest
+        dim = ground_colors(52, HELP_DIM)
+        assert app.st.help and canvas.ground == dim and canvas.water.get(0, 3).bg == dim[3]
+        assert dim[3].lower() in backgrounds(3) and ground[3].lower() not in backgrounds(3)
+        swims = lambda: {(x, y) for y in range(52) for x in range(180) if canvas.water.get(x, y).ch != " "}
+        mask = canvas.frame.open_mask()
+        assert all(mask[y][x] for x, y in swims())                               # nothing swims where help closed the water
+        await pilot.press("question_mark")
+        assert canvas.ground == ground and backgrounds(3) == {ground[3].lower()} and swims()
+
+
+async def test_the_water_follows_the_terminal_the_tab_and_the_batches(monkeypatch):
+    monkeypatch.delenv("AGENTMON_MOTION", raising=False)
+    app = AgentMon(demo=True)
+    async with app.run_test(size=(180, 52)) as pilot:
+        await pilot.pause()
+        canvas, world = app.query_one(Canvas), app.world
+        app._water_timer.stop()
+        await pilot.press("2")
+        assert app.world is world and world.quiet == 0.55                        # a thinner school off the dashboard
+        await pilot.press("1")
+        assert world.quiet == 1.0
+        uid = max(app.vm.live, key=lambda s: s["tokens"])["uid"]
+        app._draw({uid: 80_000})                                                 # a read of the data with a big batch
+        app._swim()
+        assert len(world.bubbles) == 3                                           # bubbles at that session's fish
+        await pilot.resize_terminal(120, 40)
+        await pilot.pause()
+        assert app.world is not world and (app.world.cols, app.world.rows) == (120, 40)
+        assert (canvas.water.cols, canvas.water.rows) == (120, 40) and len(canvas.ground) == 40
+        assert canvas.render_line(39).cell_length == 120

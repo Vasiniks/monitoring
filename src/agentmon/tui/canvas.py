@@ -1,9 +1,13 @@
 """The one widget of the app: it shows the data frame over the water, a row at a time.
 
 Two layers of cells, each a ``Buffer`` the size of the screen. The data layer is the frame the
-views drew. The water layer is what swims behind it (the aquarium fills it in; until then there
-is none). A cell shows the data where a section claimed it and the water everywhere else; with
-no water layer an open cell is a space on the ground colour.
+views drew. The water layer is what swims behind it (``water.draw_water`` fills it in; until
+then there is none). A cell shows the data where a section claimed it and the water everywhere
+else; with no water layer an open cell is a space on the ground colour.
+
+The water has a colour of its own in every row (``ground``). Data drawn on the ground colour
+stands in the water, so such a cell takes its row's water colour as its background, as in the
+mockup: text and squares have no darker box around them.
 
 Textual asks for one row at a time (``render_line``). Each row's ``Strip`` is built once and
 kept until that row changes in either layer, and only the rows that changed are repainted: a
@@ -12,6 +16,7 @@ clock tick is one row.
 
 from __future__ import annotations
 
+from rich.segment import Segment
 from rich.style import Style
 from textual import events
 from textual.geometry import Region
@@ -21,6 +26,35 @@ from textual.widget import Widget
 
 from .cells import Buffer
 from .palette import C
+
+_GROUND = C["bg0"].lower()      # the ground colour, as rich names it
+_TINTS: dict[tuple[Style, str], Style] = {}
+_TINTS_MAX = 20000
+
+
+def _on_water(strip: Strip, color: str) -> Strip:
+    """``strip`` with every background of the ground colour turned into ``color``."""
+    segments = []
+    swapped = False
+    for seg in strip:
+        style = seg.style
+        if style is None:
+            segments.append(seg)
+            continue
+        key = (style, color)
+        tint = _TINTS.get(key)
+        if tint is None:
+            bg = style.bgcolor
+            tint = style + Style(bgcolor=color) if bg is not None and bg.name == _GROUND else style
+            if len(_TINTS) >= _TINTS_MAX:
+                _TINTS.clear()
+            _TINTS[key] = tint
+        if tint is style:
+            segments.append(seg)
+        else:
+            segments.append(Segment(seg.text, tint))
+            swapped = True
+    return Strip(segments, strip.cell_length) if swapped else strip
 
 
 class Canvas(Widget):
@@ -49,6 +83,9 @@ class Canvas(Widget):
         self._blank = Style(bgcolor=C["bg0"])
         self.water: Buffer | None = None
         """The water layer, or ``None``. After writing into it, call ``water_rows_changed``."""
+        self.ground: list[str] | None = None
+        """The water's colour per row, or ``None``: the background of a data cell on the ground colour.
+        After changing it, call ``water_rows_changed`` with the rows it changed in."""
 
     # ── the two layers ──
 
@@ -94,6 +131,9 @@ class Canvas(Widget):
         strip = self._strips[y]
         if strip is None:
             strip = data.strip(y, self.water)
+            ground = self.ground
+            if ground is not None and y < len(ground) and ground[y].lower() != _GROUND:
+                strip = _on_water(strip, ground[y])
             self._strips[y] = strip
         if width and strip.cell_length != width:        # a frame from before a resize
             return strip.adjust_cell_length(width, self._blank)
@@ -105,6 +145,11 @@ class Canvas(Widget):
         """The data layer as plain text, one line per row."""
         data = self._data
         return "" if data is None else "\n".join(data.row_text(y) for y in range(data.rows))
+
+    def water_text_dump(self) -> str:
+        """The water layer as plain text, one line per row; empty with no water layer."""
+        water = self.water
+        return "" if water is None else "\n".join(water.row_text(y) for y in range(water.rows))
 
     def hit_at(self, x: int, y: int) -> str | None:
         """The action of the click target under (x, y), if there is one."""

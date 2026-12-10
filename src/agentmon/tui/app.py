@@ -6,9 +6,18 @@ and a rename build a new view model; everything else only draws the frame again,
 clock once a second. The frame is drawn into a ``Buffer`` by ``views.draw_screen`` and handed
 to the canvas, which repaints the rows that changed.
 
+Behind the data is the water (``water.World``, drawn by ``water.draw_water`` into the canvas's
+water layer). After every data frame it is told where the open cells are, and after every read
+of the data which sessions are live, what they just used and the tokens per minute. A timer
+moves it on ``WATER_FPS`` times a second and repaints the rows that changed. A terminal of
+another size gets a new water.
+
 Two things move outside the water: a changed digit of the big number brightens, and today's
-end of the model charts grows. A short timer runs only while one of them does, and never
-with ``motion = "still"`` (or ``AGENTMON_MOTION=still``).
+end of the model charts grows. A short timer runs only while one of them does.
+
+With ``motion = "still"`` (or ``AGENTMON_MOTION=still``) nothing moves and no timer of either
+kind runs: the water is run for six seconds and drawn once, and again only when the tab or the
+set of live sessions changes.
 
 On demo data the live sessions work: ``demo.DemoLive`` writes a made-up batch of tokens to
 one of them every few seconds, off the same one-second tick as the clock.
@@ -43,11 +52,15 @@ from .layout import dashboard_layout
 from .model import LiveTracker, ViewModel, build_view_model
 from .modelchart import TodayGrow
 from .palette import C
-from .state import SESSIONS, UiState, apply_action, apply_key, apply_paste
+from .state import DASHBOARD, SESSIONS, UiState, apply_action, apply_key, apply_paste
 from .views import draw_screen, tab_rows
-from .views.tabs import device_name
+from .views.tabs import HELP_DIM, device_name
+from .water import World, draw_water, ground_colors
 
 MOTION_FPS = 30
+WATER_FPS = 15
+WATER_WARM = 6.0        # seconds the water has swum before its first frame, so the fish are in place
+QUIET_SCHOOL = 0.55     # the share of the school on show off the dashboard
 TOAST_SECONDS = 2.6
 
 
@@ -96,6 +109,11 @@ class AgentMon(App):
         self._grow = TodayGrow()
         self._anim: Timer | None = None
         self._canvas: Canvas | None = None
+        self.world: World | None = None                 # the water, once the canvas has a size
+        self._water_key: tuple | None = None            # what the water was made for
+        self._water_timer: Timer | None = None
+        self._water_at = 0.0                            # when it was last moved on
+        self._open: list[list[bool]] | None = None      # the open cells of the data frame on show
         self.toast = ""
         self._toast_timer: Timer | None = None
 
@@ -109,6 +127,8 @@ class AgentMon(App):
         if self.collectors:
             self.set_interval(self.cfg.refresh_seconds, self.action_rescan)
         self._rebuild()
+        if not self.still:
+            self._water_timer = self.set_interval(1 / WATER_FPS, self._swim)
         if self.collectors:
             self.action_rescan()
 
@@ -168,10 +188,10 @@ class AgentMon(App):
         """Read the data for the current state again, then draw."""
         self.vm = build_view_model(self.q, self.st, self.live_map, self.tracker, self.demo)
         self.vm.now = self.clock()
-        self.tracker.update({s["uid"]: s.get("tokens") or 0 for s in self.vm.live}, self.vm.now)
+        batches = self.tracker.update({s["uid"]: s.get("tokens") or 0 for s in self.vm.live}, self.vm.now)
         self.vm.tokens_per_min = self.tracker.per_min
         self._keep_details()
-        self._draw()
+        self._draw(batches)
 
     def _keep_details(self) -> None:
         """Open details stay with their session when the list changes under them, and close when it has left the list."""
@@ -195,8 +215,12 @@ class AgentMon(App):
         self.vm.now = now
         self._draw()
 
-    def _draw(self) -> None:
-        """Draw the frame for the state and the view model and hand it to the canvas."""
+    def _draw(self, batches: dict[str, int] | None = None) -> None:
+        """Draw the frame for the state and the view model and hand it to the canvas.
+
+        ``batches`` is given when the data was just read again: the tokens each live session
+        got since the read before, for the water.
+        """
         vm, canvas = self.vm, self._canvas
         if vm is None or canvas is None:
             return
@@ -211,11 +235,63 @@ class AgentMon(App):
         draw_screen(buf, vm, self.st, self.gs, self.hero_font, flash=flash, grow=grow, status=self._status(),
                     toast=self.toast)
         canvas.set_frame(buf)
+        self._water_frame(buf, batches)
         if moving and self._anim is None:
             self._anim = self.set_interval(1 / MOTION_FPS, self._draw)
         elif not moving and self._anim is not None:
             self._anim.stop()
             self._anim = None
+
+    # ------------------------------------------------------------------ the water
+    def _water_frame(self, buf: Buffer, batches: dict[str, int] | None) -> None:
+        """After a data frame: tell the water where it may be and, after a read of the data, who is
+        live and how busy it is. Then draw it. The first frame, a terminal of another size and
+        another glyph set start a new water."""
+        canvas, vm = self._canvas, self.vm
+        cols, rows = buf.cols, buf.rows
+        if canvas is None or vm is None or cols <= 0 or rows <= 0:
+            return
+        key: tuple = (cols, rows, self.gs)
+        if self.still:      # no fish can swim in or out: another tab or other sessions are another still frame
+            key += (self.st.tab, tuple(sorted(s["uid"] for s in vm.live)))
+        world = self.world
+        fresh = world is None or key != self._water_key
+        if fresh:
+            world = self.world = World(cols, rows, self.gs)
+            self._water_key = key
+            if canvas.water is None or (canvas.water.cols, canvas.water.rows) != (cols, rows):
+                canvas.water = Buffer(cols, rows)
+        world.quiet = 1.0 if self.st.tab == DASHBOARD else QUIET_SCHOOL
+        self._open = buf.open_mask()
+        world.set_open(self._open)
+        if fresh or batches is not None:
+            world.sync_sessions(vm.live, {} if fresh or self.still or batches is None else batches)
+            world.set_rate(vm.tokens_per_min)
+        if fresh:
+            world.warm(WATER_WARM)
+            self._water_at = time.monotonic()
+        self._paint_water()
+
+    def _swim(self) -> None:
+        """A frame of the water: move it on by the time that passed and repaint the rows that changed."""
+        if self.world is None or self.still:
+            return
+        now = time.monotonic()
+        self.world.step(now - self._water_at)
+        self._water_at = now
+        self._paint_water()
+
+    def _paint_water(self) -> None:
+        """Draw the water into its layer. Open help sinks it toward the ground with everything else."""
+        canvas, world = self._canvas, self.world
+        if canvas is None or world is None or canvas.water is None or self._open is None:
+            return
+        water = canvas.water
+        dim = HELP_DIM if self.st.help else 0.0
+        ground = ground_colors(water.rows, dim)
+        if canvas.ground != ground:
+            canvas.ground = ground
+        canvas.water_rows_changed(draw_water(water, world, self._open, self.gs, dim))
 
     # ------------------------------------------------------------------ keys and clicks
     def _ctx(self) -> dict:

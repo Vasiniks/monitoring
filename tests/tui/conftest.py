@@ -34,3 +34,13 @@ def vm_with(st: UiState) -> ViewModel:
 def vm_fixture() -> ViewModel:
     """The demo data as the app first shows it: ``UiState()`` and a fresh ``LiveTracker``."""
     return vm_with(UiState())
+
+
+def demo_frame_180x52():
+    """The demo dashboard as the app first draws it, in a 180 x 52 ``Buffer``: the data layer the water swims behind."""
+    from agentmon.tui.cells import Buffer
+    from agentmon.tui.views import draw_screen
+
+    buf = Buffer(180, 52)
+    draw_screen(buf, vm_with(UiState()), UiState(), "octant", "blocks")
+    return buf
