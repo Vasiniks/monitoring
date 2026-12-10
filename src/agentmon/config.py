@@ -32,6 +32,9 @@ claude_dirs = []
 # AGENTMON_MOTION=still does the same.
 # motion = "full"
 
+# The port `mntr serve` listens on (on this device's Tailscale address only).
+# sync_port = 47100
+
 # Friendly names for accounts. Keys are shown in the Accounts tab (press `e` there to rename).
 [labels]
 # "claude:00000000-0000-0000-0000-000000000000" = "personal max"
@@ -54,6 +57,7 @@ class Config:
     pricing: dict[str, dict] = field(default_factory=dict)
     glyphs: str = "auto"    # "auto" or a glyph set; tui.glyphs.detect_glyphs reads it
     motion: str = "full"    # "full" or "still"
+    sync_port: int = 47100  # the port `mntr serve` listens on, on this device's Tailscale address
 
     @property
     def config_path(self) -> Path:
@@ -104,6 +108,11 @@ def load() -> Config:
     cfg.pricing = data.get("pricing") or {}
     cfg.glyphs = str(data.get("glyphs") or "auto").strip().lower()
     cfg.motion = str(data.get("motion") or "full").strip().lower()
+    try:
+        port = int(data.get("sync_port", 47100) or 47100)
+        cfg.sync_port = port if 0 < port < 65536 else 47100
+    except (TypeError, ValueError):
+        cfg.sync_port = 47100
     pricing.set_overrides(cfg.pricing)
     return cfg
 

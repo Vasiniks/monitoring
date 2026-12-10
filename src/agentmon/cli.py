@@ -7,7 +7,7 @@ import sys
 import time
 
 from . import __version__, config, paths
-from .collectors import HARNESS_LABELS, build, scan_all
+from .collectors import HARNESS_LABELS, build, live_sessions, scan_all
 from .store import Store
 
 
@@ -104,6 +104,66 @@ def cmd_tui(args) -> int:
     return 0
 
 
+def cmd_serve(args) -> int:
+    import signal
+    import threading
+
+    from .sync import LinkConfig
+    from .sync.server import live_payload, make_server
+    from .sync.tailscale import tailscale_ip
+
+    cfg = config.load()
+    key = LinkConfig.load().key
+    if not key:
+        print("mntr serve: no link key yet; run `mntr link` first", file=sys.stderr)
+        return 1
+    host = args.host or tailscale_ip()
+    if not host:
+        print("mntr serve: no Tailscale address found; start Tailscale or pass --host", file=sys.stderr)
+        return 1
+    port = args.port if args.port is not None else cfg.sync_port
+    store = Store()
+    collectors = build(cfg)
+    live: dict[str, dict] = {}
+    stop = threading.Event()
+    try:
+        server = make_server(store.path, key, host, port, lambda: live_payload(live))
+    except OSError as e:
+        print(f"mntr serve: cannot listen on {host}:{port}: {e.strerror or e}", file=sys.stderr)
+        return 1
+
+    def scan_loop() -> None:
+        while not stop.is_set():
+            try:
+                scan_all(store, collectors)
+                live.clear()
+                live.update(live_sessions(collectors))
+            except Exception as e:  # noqa: BLE001 - keep serving whatever happens
+                print(f"mntr serve: scan failed: {type(e).__name__}", file=sys.stderr)
+            stop.wait(cfg.refresh_seconds)
+
+    # Background workers: each is a callable taking the stop Event. Task 16 appends the
+    # 30 s peer puller here.
+    workers = [scan_loop]
+    threads = [threading.Thread(target=w, name=getattr(w, "__name__", "worker"), daemon=True) for w in workers]
+
+    def shutdown(*_a) -> None:
+        stop.set()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGINT, shutdown)
+    signal.signal(signal.SIGTERM, shutdown)
+    for t in threads:
+        t.start()
+    print(f"mntr serve: listening on {host}:{server.server_address[1]}", file=sys.stderr)
+    try:
+        server.serve_forever()
+    finally:
+        stop.set()
+        server.server_close()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="agentmon", description="Monitor AI coding harnesses across accounts.")
     p.add_argument("--version", action="version", version=f"agentmon {__version__}")
@@ -119,6 +179,10 @@ def main(argv: list[str] | None = None) -> int:
     s.set_defaults(func=cmd_stats)
     sub.add_parser("doctor", help="show which harnesses were found and where").set_defaults(func=cmd_doctor)
     sub.add_parser("config", help="create config.toml and print its path").set_defaults(func=cmd_config)
+    s = sub.add_parser("serve", help="serve this device's usage read-only to peers on the tailnet")
+    s.add_argument("--port", type=int, default=None, help="port (default: sync_port, 47100)")
+    s.add_argument("--host", default=None, help="address to bind (default: this device's Tailscale IPv4)")
+    s.set_defaults(func=cmd_serve)
     sub.add_parser("tui", help="open the dashboard (default)").set_defaults(func=cmd_tui)
     args = p.parse_args(argv)
     if not getattr(args, "func", None):
