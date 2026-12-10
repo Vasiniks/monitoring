@@ -41,7 +41,11 @@ class ViewModel:
 
 
 class LiveTracker:
-    """Token batches per live session between updates, plus an EMA of tokens per minute."""
+    """Token batches per live session between updates, plus an EMA of tokens per minute.
+
+    A session seen for the first time only sets its baseline: what it used before it turned live
+    (a resumed session's history) is not a batch and not activity per minute.
+    """
 
     TAU = 60.0
 
@@ -55,7 +59,7 @@ class LiveTracker:
         self._prev, self._t = dict(totals), now
         if prev is None or t0 is None:
             return {}
-        batches = {u: n - prev.get(u, 0) for u, n in totals.items() if n - prev.get(u, 0) > 0}
+        batches = {u: n - prev[u] for u, n in totals.items() if u in prev and n > prev[u]}
         dt = now - t0
         if dt > 0:
             alpha = 1 - math.exp(-dt / self.TAU)

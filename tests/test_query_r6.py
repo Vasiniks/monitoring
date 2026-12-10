@@ -150,7 +150,8 @@ def test_peer_account_quota_must_be_object(store):
 
 def test_live_tracker():
     t = LiveTracker(); assert t.update({"a": 100}, 0.0) == {}
-    assert t.update({"a": 700, "b": 50}, 30.0) == {"a": 600, "b": 50}
+    assert t.update({"a": 700, "b": 50}, 30.0) == {"a": 600}       # b is new: its total is a baseline, not a batch
+    assert t.update({"a": 700, "b": 80}, 60.0) == {"b": 30}
     assert t.per_min > 0
     assert t.update({"a": 700}, 40.0) == {}
 

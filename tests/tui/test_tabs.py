@@ -529,7 +529,7 @@ def test_details_alone_where_the_table_has_no_room(vm_fixture):
 
 
 def test_details_give_up_the_chart_first_and_the_resume_command_last(vm_fixture):
-    vm, _ = detail_state(vm_fixture, lambda s: not s["device"] and s["uid"] not in {x["uid"] for x in vm_fixture.live})
+    vm, _ = detail_state(vm_fixture, lambda s: not s["device"] and s["harness"] == "claude" and s["uid"] not in {x["uid"] for x in vm_fixture.live})
     s = vm.detail
     for h in range(1, 50):
         b = Buffer(50, 50)
