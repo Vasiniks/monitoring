@@ -51,6 +51,14 @@ def tailscale_ip(run=subprocess.run) -> str | None:
     return _v4(me.get("TailscaleIPs")) if isinstance(me, dict) else None
 
 
+def tailscale_self_user(run=subprocess.run):
+    """The Tailscale UserID of this device (``Self.UserID``), or None."""
+    data = _status(run)
+    me = data.get("Self") if data else None
+    uid = me.get("UserID") if isinstance(me, dict) else None
+    return uid if isinstance(uid, int) and not isinstance(uid, bool) else None
+
+
 def tailscale_hostname(run=subprocess.run) -> str | None:
     """This device's name on the tailnet (``Self.HostName``)."""
     data = _status(run)
@@ -60,7 +68,7 @@ def tailscale_hostname(run=subprocess.run) -> str | None:
 
 
 def tailscale_peers(run=subprocess.run) -> list[dict]:
-    """``[{name, dns, ip, os, online}]`` for every peer on the tailnet."""
+    """``[{name, dns, ip, os, online, user, sharee}]`` for every peer on the tailnet."""
     data = _status(run)
     peers = data.get("Peer") if data else None
     if not isinstance(peers, dict):
@@ -78,5 +86,7 @@ def tailscale_peers(run=subprocess.run) -> list[dict]:
             "ip": ip,
             "os": str(p.get("OS") or ""),
             "online": bool(p.get("Online")),
+            "user": p.get("UserID") if isinstance(p.get("UserID"), int) and not isinstance(p.get("UserID"), bool) else None,
+            "sharee": bool(p.get("ShareeNode")),
         })
     return out

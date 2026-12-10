@@ -20,8 +20,9 @@ def link_path() -> Path:
 class LinkConfig:
     """``config_dir()/link.json``: this device's pull key and the peers it pulls from."""
 
-    key: str | None = None
+    key: str | None = field(default=None, repr=False)   # never in repr
     peers: dict[str, dict] = field(default_factory=dict)
+    ignored: list[str] = field(default_factory=list)       # unlinked ids: discovery skips them
 
     @staticmethod
     def new_key() -> str:
@@ -37,8 +38,10 @@ class LinkConfig:
             return cls()
         key = data.get("key")
         peers = data.get("peers")
+        ign = data.get("ignored")
         return cls(key=key if isinstance(key, str) and key else None,
-                   peers=peers if isinstance(peers, dict) else {})
+                   peers=peers if isinstance(peers, dict) else {},
+                   ignored=[i for i in ign if isinstance(i, str)] if isinstance(ign, list) else [])
 
     def save(self) -> None:
         path = link_path()
@@ -46,7 +49,7 @@ class LinkConfig:
         fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".link-", suffix=".tmp")  # mkstemp is 0600
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump({"key": self.key, "peers": self.peers}, f, indent=2, sort_keys=True)
+                json.dump({"key": self.key, "peers": self.peers, "ignored": sorted(set(self.ignored))}, f, indent=2, sort_keys=True)
             if os.name == "posix":
                 os.chmod(tmp, 0o600)
             os.replace(tmp, path)

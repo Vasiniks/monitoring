@@ -53,3 +53,37 @@ def test_ensure_stdio_points_none_streams_at_serve_log(tmp_path, monkeypatch):
     sys.stderr.write("hello\n")
     assert sys.stdout is sys.stderr
     assert (tmp_path / "serve.log").read_text() == "hello\n"
+
+
+def test_puller_worker_follows_link_json(monkeypatch, tmp_path):
+    """Each loop re-reads link.json: unlinked means no pull and no save; a new key is used."""
+    import threading
+
+    from agentmon.store import Store
+    from agentmon.sync import link_path
+    from agentmon.sync import puller as pl
+    LinkConfig(key="first-key-0001", peers={}).save()
+    seen, waits = [], []
+
+    def fake_pull_all(store, link, key, **k):
+        seen.append(key)
+        if len(seen) == 1:
+            link_path().unlink()                       # unlinked while serve runs
+        return {}
+
+    monkeypatch.setattr(pl, "pull_all", fake_pull_all)
+
+    class Stop(threading.Event):
+        def wait(self, t=None):
+            waits.append(1)
+            if len(waits) == 2:
+                assert not link_path().exists()        # the unlinked loop pulled nothing and saved nothing
+            if len(waits) == 3:
+                LinkConfig(key="second-key-02", peers={}).save()
+            if len(waits) >= 4:
+                self.set()
+            return self.is_set()
+
+    s = Store(tmp_path / "x.sqlite", device_id="deva")
+    pl.pull_loop(Stop(), s.path, s.device_id, interval=0)
+    assert seen == ["first-key-0001", "second-key-02"]

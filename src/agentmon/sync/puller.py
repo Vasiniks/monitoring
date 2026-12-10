@@ -11,6 +11,7 @@ import gzip
 import io
 import ipaddress
 import json
+import math
 import re
 import threading
 import time
@@ -19,13 +20,16 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable
 
+from .. import config
 from ..store import Store, _load_device_id, valid_device_id
-from .tailscale import tailscale_peers
+from . import tailscale as _ts
+from .tailscale import tailscale_peers  # noqa: F401 - re-exported
 
-DEFAULT_PORT = 47100
 PAGE_LIMIT = 5000
 PULL_TIMEOUT = 10.0
 HELLO_TIMEOUT = 1.5
+PEER_BUDGET = 60.0           # overall seconds for one pull_peer
+CHUNK = 64 * 1024
 MAX_RAW = 32 * 1024 * 1024     # bytes on the wire
 MAX_BODY = 64 * 1024 * 1024    # bytes after gunzip
 MAX_PAGES = 1000
@@ -40,10 +44,18 @@ _UNSAFE = re.compile(r"[^\x20-\x7e]")
 def is_tailnet(ip) -> bool:
     """True for 100.64.0.0/10 and fd7a:115c:a1e0::/48 only."""
     try:
+        if not isinstance(ip, str) or "%" in ip:      # no scope ids
+            return False
         a = ipaddress.ip_address(ip)
+        if str(a) != ip:                              # canonical form only
+            return False
     except (ValueError, TypeError):
         return False
     return a in (_TAILNET_V4 if a.version == 4 else _TAILNET_V6)
+
+
+def _ts_peers():
+    return tailscale_peers()    # looked up at call time, so a test can stub it
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -74,14 +86,25 @@ def _url(ip: str, port: int, path: str) -> str:
 def _get_json(url: str, key: str, timeout: float, opener) -> dict:
     req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}", "Accept-Encoding": "gzip",
                                                "Accept": "application/json"})
+    deadline = time.monotonic() + timeout     # the socket timeout is per operation; this is overall
     r = opener(req, timeout=timeout)
     try:
         status = getattr(r, "status", 200)
         if status != 200:
             raise PullError(f"http {status}")
-        raw = r.read(MAX_RAW + 1)
-        if len(raw) > MAX_RAW:
-            raise PullError("response too large")
+        read = getattr(r, "read1", None) or r.read
+        parts, total = [], 0
+        while True:
+            if time.monotonic() > deadline:
+                raise PullError("too slow")
+            chunk = read(CHUNK)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_RAW:
+                raise PullError("response too large")
+            parts.append(chunk)
+        raw = b"".join(parts)
         enc = str(getattr(r, "headers", {}).get("Content-Encoding") or "").lower()
         if enc == "gzip":
             with gzip.GzipFile(fileobj=io.BytesIO(raw)) as g:
@@ -126,8 +149,10 @@ def _clean_live(v) -> list[dict]:
                 continue
             uid, h, since = r.get("uid"), r.get("harness"), r.get("since")
             if isinstance(uid, str) and isinstance(h, str) and (since is None or (
-                    isinstance(since, (int, float)) and not isinstance(since, bool) and since == since)):
-                out.append({"uid": uid[:200], "harness": h[:32], "since": since})
+                    isinstance(since, (int, float)) and not isinstance(since, bool) and math.isfinite(since))):
+                uid, h = _UNSAFE.sub("", uid)[:200], _UNSAFE.sub("", h)[:32]
+                if uid and h:
+                    out.append({"uid": uid, "harness": h, "since": since})
     return out
 
 
@@ -147,7 +172,7 @@ def _set_live(pid: str, rows: list[dict]) -> None:
 
 
 def _set_device(store: Store, pid: str, **fields) -> None:
-    cols = [c for c in ("name", "os", "ip", "last_seen", "state") if c in fields]
+    cols = [c for c in ("name", "os", "last_seen", "state") if c in fields]
     with store._lock:
         store.commit()
         store.conn.execute(
@@ -171,7 +196,7 @@ def pull_peer(store: Store, peer: dict, key: str, opener=None, *, allow: Callabl
     if not valid_device_id(pid) or pid == store.device_id:
         return 0
     ip = peer.get("ip")
-    meta = {"name": _label(peer.get("name")), "os": _label(peer.get("os"), 32), "ip": str(ip or "")[:64]}
+    meta = {"name": _label(peer.get("name")), "os": _label(peer.get("os"), 32)}
     _set_device(store, pid, **meta)
     if peer.get("online") is False:
         _set_device(store, pid, state="asleep")
@@ -181,12 +206,17 @@ def pull_peer(store: Store, peer: dict, key: str, opener=None, *, allow: Callabl
         _set_device(store, pid, state="unreachable")
         _set_live(pid, [])
         return 0
-    base_port = peer.get("port") or port or DEFAULT_PORT
+    base_port = peer.get("port") or port or config.load().sync_port
+    t_end = time.monotonic() + PEER_BUDGET
     cursor, epoch = _stored(store, pid)
     applied, reset, live = 0, False, None
     try:
         for _ in range(MAX_PAGES):
-            page = _get_json(_url(ip, base_port, f"/v1/pull?since={cursor}&limit={PAGE_LIMIT}"), key, PULL_TIMEOUT, opener)
+            left = t_end - time.monotonic()
+            if left <= 0:
+                raise PullError("peer budget spent")
+            page = _get_json(_url(ip, base_port, f"/v1/pull?since={cursor}&limit={PAGE_LIMIT}"), key,
+                             min(PULL_TIMEOUT, left), opener)
             _check_page(page, pid)
             if epoch is not None and page["epoch"] != epoch:
                 if reset:
@@ -233,36 +263,84 @@ def _hello(peer: dict, key: str, opener, allow, port: int) -> dict | None:
             "os": _label(h.get("os") or peer.get("os"), 32), "ip": ip, "dns": _label(peer.get("dns"), 128)}
 
 
-def discover(link, key: str, peers=tailscale_peers, opener=None, *, store: Store | None = None,
-             allow: Callable[[str], bool] = is_tailnet, port: int = DEFAULT_PORT) -> list[dict]:
-    """Say hello to every online peer; those that answer join ``link.peers`` (and the devices table)."""
+def discover(link, key: str, peers=None, opener=None, *, store: Store | None = None,
+             allow: Callable[[str], bool] = is_tailnet, port: int | None = None, self_user=None) -> list[dict]:
+    """Say hello to every online peer of this Tailscale user (never a node shared in from another
+    user); those that answer join ``link.peers`` (and the devices table). Without a known
+    ``Self.UserID`` nobody is contacted."""
     opener = opener or _open
+    peers = peers or _ts_peers
+    port = port or config.load().sync_port
+    me_user = (self_user or _ts.tailscale_self_user)()
     me = store.device_id if store is not None else _load_device_id()
-    cands = [p for p in peers() if p.get("online")]
+    cands = [p for p in peers() if p.get("online") and me_user is not None
+             and p.get("user") == me_user and not p.get("sharee")]
     with ThreadPoolExecutor(8) as ex:
-        found = [f for f in ex.map(lambda p: _hello(p, key, opener, allow, port), cands) if f and f["id"] != me]
+        found = [f for f in ex.map(lambda p: _hello(p, key, opener, allow, port), cands) if f and f["id"] != me and f["id"] not in link.ignored]
     for f in found:
         link.peers[f["id"]] = {k: f[k] for k in ("name", "os", "ip", "dns")}
         if store is not None:
-            _set_device(store, f["id"], name=f["name"], os=f["os"], ip=f["ip"])
+            _set_device(store, f["id"], name=f["name"], os=f["os"])
     if store is not None:
         store.set_meta("discovered", time.time())
         store.commit()
     return found
 
 
-def pull_all(store: Store, link, key: str, peers=tailscale_peers, opener=None, *,
-             allow: Callable[[str], bool] = is_tailnet, port: int = DEFAULT_PORT) -> dict[str, int]:
+def _save_if_still_linked(link, key: str) -> None:
+    """Merge discovered peers into link.json only while it still holds this key: a concurrent
+    `mntr unlink` (or a new key) must not be undone by a puller that started earlier."""
+    from . import LinkConfig
+    cur = LinkConfig.load()
+    if cur.key != key:
+        return
+    for pid, info in link.peers.items():
+        if pid not in cur.ignored:
+            cur.peers[pid] = info
+    cur.save()
+
+
+def pull_all(store: Store, link, key: str, peers=None, opener=None, *,
+             allow: Callable[[str], bool] = is_tailnet, port: int | None = None, self_user=None) -> dict[str, int]:
     """Discover when the peer list is older than 10 minutes, then pull every known peer."""
+    peers = peers or _ts_peers
     last = float(store.get_meta("discovered", "0") or 0)
     if not link.peers or time.time() - last > REDISCOVER_SECONDS:
-        discover(link, key, peers, opener, store=store, allow=allow, port=port)
-        link.save()
+        discover(link, key, peers, opener, store=store, allow=allow, port=port, self_user=self_user)
+        _save_if_still_linked(link, key)
     online = {p["ip"]: p["online"] for p in peers()}
     out = {}
     for pid, info in list(link.peers.items()):
+        if pid in link.ignored:
+            continue
         peer = dict(info if isinstance(info, dict) else {}, id=pid)
         if peer.get("ip") in online:
             peer["online"] = online[peer["ip"]]
         out[pid] = pull_peer(store, peer, key, opener, allow=allow, port=port)
     return out
+
+
+def pull_loop(stop, store_path, device_id: str, interval: float = 30) -> None:
+    """The ``mntr serve`` worker: pull every ``interval`` seconds until ``stop`` is set.
+
+    link.json is re-read each loop, so `mntr unlink` stops pulling and a new key from
+    `mntr link <key>` takes effect; nothing is saved while unlinked. It uses its own Store
+    (connection) so the scanner's half-done writes are never committed or rolled back here."""
+    import sys
+
+    from . import LinkConfig, link_path
+    pstore = Store(store_path, device_id=device_id)
+    try:
+        while not stop.is_set():
+            try:
+                link = LinkConfig.load()
+                if link.key and link_path().exists():
+                    pull_all(pstore, link, link.key)
+            except Exception as e:  # noqa: BLE001 - never log detail; it could hold peer data
+                print(f"mntr serve: pull failed: {type(e).__name__}", file=sys.stderr)
+            stop.wait(interval)
+    finally:
+        try:
+            pstore.conn.close()
+        except Exception:  # noqa: BLE001
+            pass

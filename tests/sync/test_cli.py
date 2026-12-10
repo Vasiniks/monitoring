@@ -132,3 +132,41 @@ def test_link_install_oserror_is_one_line(monkeypatch, capsys):
     assert main(["link"]) == 0
     out = capsys.readouterr().out
     assert "could not set up start at login: Permission denied" in out
+
+
+def test_unlink_device_sticks_and_link_key_clears_it(monkeypatch):
+    from agentmon.sync import puller
+    LinkConfig(key="kkkkkkkk", peers={"deva": {"name": "win-desk"}}).save()
+    assert main(["unlink", "win-desk"]) == 0
+    assert LinkConfig.load().ignored == ["deva"]
+    link = LinkConfig.load()
+    ts = lambda: [{"name": "w", "dns": "", "ip": "127.0.0.1", "os": "windows", "online": True, "user": 1, "sharee": False}]  # noqa: E731
+    monkeypatch.setattr(puller, "_hello", lambda *a, **k: {"id": "deva", "name": "w", "os": "w", "ip": "127.0.0.1", "dns": ""})
+    assert puller.discover(link, "kkkkkkkk", peers=ts, self_user=lambda: 1) == []
+    main(["devices"])
+    monkeypatch.setattr(puller, "discover", lambda *a, **k: [])
+    main(["link", "K" * 43])
+    assert LinkConfig.load().ignored == []
+
+
+def test_unlink_bad_ids_do_not_crash(capsys):
+    LinkConfig(key="kkkkkkkk", peers={"abc\n": {"name": 5}, "devb": {"name": None}}).save()
+    assert main(["unlink", "abc\n"]) == 1
+    assert main(["unlink", "nobody"]) == 1
+    assert "Traceback" not in capsys.readouterr().err
+
+
+def test_link_repr_hides_the_key():
+    assert "secretkey" not in repr(LinkConfig(key="secretkey"))
+
+
+def test_pull_shows_unreachable(monkeypatch, capsys):
+    from agentmon.sync import puller
+    LinkConfig(key="kkkkkkkk", peers={"deva": {"name": "win-desk"}}).save()
+    def fake(store, link, key, **k):
+        store.conn.execute("INSERT INTO devices(id,name,state) VALUES('deva','win-desk','unreachable')")
+        store.conn.commit()
+        return {"deva": 0}
+    monkeypatch.setattr(puller, "pull_all", fake)
+    main(["pull"])
+    assert "unreachable" in capsys.readouterr().out and "0 rows" not in capsys.readouterr().out

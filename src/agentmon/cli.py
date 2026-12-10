@@ -194,12 +194,7 @@ def cmd_serve(args) -> int:
     # soon after `stop` is set.
     def puller(stop: threading.Event) -> None:
         from .sync import puller as sync_puller
-        while not stop.is_set():
-            try:
-                sync_puller.pull_all(store, LinkConfig.load(), key)   
-            except Exception as e:  # noqa: BLE001 - never log detail; it could hold peer data
-                print(f"mntr serve: pull failed: {type(e).__name__}", file=sys.stderr)
-            stop.wait(30)
+        sync_puller.pull_loop(stop, store.path, store.device_id)
 
     workers = [scan_loop, puller]
     threads = [threading.Thread(target=w, args=(stop,), name=getattr(w, "__name__", "worker"), daemon=True)
@@ -280,12 +275,18 @@ def cmd_link(args) -> int:
         print("mntr link: that does not look like a link key", file=sys.stderr)
         return 1
     link.key = key
+    link.ignored = []          # linking again is explicit: previously unlinked devices may return
     link.save()
     store = Store()
     found = puller.discover(link, key, store=store)
     link.save()
     if not found:
-        print("No other devices found on your tailnet yet. Run `mntr serve` there and try again.")
+        from .sync.tailscale import tailscale_self_user
+        if tailscale_self_user() is None:
+            print("Could not tell which Tailscale user this device belongs to, so no other device was contacted. "
+                  "Is Tailscale running?")
+        else:
+            print("No other devices found on your tailnet yet. Run `mntr serve` there and try again.")
         return 0
     rows = sum(puller.pull_all(store, link, key).values())
     names = ", ".join(f"{d['name']} ({_os_name(d['os'])})" for d in found)
@@ -311,7 +312,10 @@ def cmd_pull(args) -> int:
     if not out:
         print("No linked devices yet.")
     for pid, n in out.items():
-        print(f"  {_peer_name(store, link, pid):16} {n:,} rows")
+        r = store.conn.execute("SELECT state FROM devices WHERE id=?", (pid,)).fetchone()
+        st = r[0] if r else None
+        what = st if st in ("unreachable", "asleep") else f"{n:,} rows"
+        print(f"  {_peer_name(store, link, pid):16} {what}")
     return 0
 
 
@@ -324,13 +328,20 @@ def cmd_unlink(args) -> int:
         want = args.device.lower()
         ids = {r[0]: (r[1] or "") for r in store.conn.execute("SELECT id, name FROM devices")}
         for pid, info in link.peers.items():
-            ids[pid] = ids.get(pid) or (info.get("name") if isinstance(info, dict) else "") or ""
-        hit = [pid for pid, name in ids.items() if want in (pid.lower(), name.lower())]
+            nm = info.get("name") if isinstance(info, dict) else ""
+            ids[pid] = ids.get(pid) or (nm if isinstance(nm, str) else "")
+        hit = [pid for pid, name in ids.items() if isinstance(pid, str) and want in (pid.lower(), str(name).lower())]
         if len(hit) != 1:
             print(f"mntr unlink: no single linked device matches {args.device!r}", file=sys.stderr)
             return 1
-        store.forget_device(hit[0])
+        try:
+            store.forget_device(hit[0])
+        except ValueError:
+            print(f"mntr unlink: {args.device!r} cannot be unlinked", file=sys.stderr)
+            return 1
         link.peers.pop(hit[0], None)
+        if hit[0] not in link.ignored:
+            link.ignored.append(hit[0])      # discovery must not bring it back
         link.save()
         print(f"Unlinked {ids[hit[0]] or hit[0]}.")
         return 0
@@ -370,6 +381,8 @@ def cmd_devices(args) -> int:
              _os_name(platform.system()), "this device", "–", tok.get("", 0))]
     known = {r["id"]: r for r in store.conn.execute("SELECT * FROM devices")}
     for pid in dict.fromkeys([*link.peers, *known]):
+        if pid in link.ignored:
+            continue
         r = known.get(pid)
         info = link.peers.get(pid) if isinstance(link.peers.get(pid), dict) else {}
         last = r["last_pull"] if r else None

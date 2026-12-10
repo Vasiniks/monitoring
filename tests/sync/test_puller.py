@@ -1,7 +1,9 @@
 import gzip
 import io
 import json
+import socket
 import threading
+import time
 from functools import partial
 
 import pytest
@@ -36,10 +38,10 @@ def state(b, pid):
 
 class Resp:
     def __init__(self, status, body, headers=None):
-        self.status, self._body, self.headers = status, body, headers or {}
+        self.status, self._io, self.headers = status, io.BytesIO(body), headers or {}
 
     def read(self, n=-1):
-        return self._body if n is None or n < 0 else self._body[:n]
+        return self._io.read(n)
 
     def close(self):
         pass
@@ -191,12 +193,109 @@ def test_live_sessions_of_peers(two_served_stores):
 
 def test_discover_and_pull_all(two_served_stores):
     a, b, peer = two_served_stores
-    ts = lambda: [{"name": "a", "dns": "a.ts.net", "ip": "127.0.0.1", "os": "linux", "online": True},  # noqa: E731
-                  {"name": "off", "dns": "", "ip": "100.64.0.9", "os": "windows", "online": False}]
+    ts = lambda: [{"name": "a", "dns": "a.ts.net", "ip": "127.0.0.1", "os": "linux", "online": True, "user": 1, "sharee": False},  # noqa: E731
+                  {"name": "off", "dns": "", "ip": "100.64.0.9", "os": "windows", "online": False, "user": 1, "sharee": False}]
     link = LinkConfig(key=KEY)
     # the fake peer answers hello on its own port
-    found = discover(link, KEY, peers=ts, store=b, allow=ok, port=peer["port"])
+    found = discover(link, KEY, peers=ts, store=b, allow=ok, port=peer["port"], self_user=lambda: 1)
     assert [d["id"] for d in found] == ["deva"] and "deva" in link.peers
     assert "KEY" not in json.dumps(link.peers)
-    out = pull_all(b, link, KEY, peers=ts, allow=ok, port=peer["port"])
+    out = pull_all(b, link, KEY, peers=ts, allow=ok, port=peer["port"], self_user=lambda: 1)
     assert out["deva"] > 0 and tokens(b) == tokens(a)
+
+
+def _ts(user=1, sharee=False, ip="127.0.0.1"):
+    return lambda: [{"name": "a", "dns": "", "ip": ip, "os": "linux", "online": True, "user": user, "sharee": sharee}]
+
+
+def test_discover_skips_other_users_and_sharees_and_unknown_self(two_served_stores):
+    a, b, peer = two_served_stores
+    kw = dict(store=b, allow=ok, port=peer["port"])
+    assert discover(LinkConfig(key=KEY), KEY, peers=_ts(user=2), self_user=lambda: 1, **kw) == []
+    assert discover(LinkConfig(key=KEY), KEY, peers=_ts(sharee=True), self_user=lambda: 1, **kw) == []
+    assert discover(LinkConfig(key=KEY), KEY, peers=_ts(), self_user=lambda: None, **kw) == []
+    assert len(discover(LinkConfig(key=KEY), KEY, peers=_ts(), self_user=lambda: 1, **kw)) == 1
+
+
+def test_ignored_devices_are_not_rediscovered(two_served_stores):
+    a, b, peer = two_served_stores
+    link = LinkConfig(key=KEY, ignored=["deva"])
+    kw = dict(store=b, allow=ok, port=peer["port"], self_user=lambda: 1)
+    assert discover(link, KEY, peers=_ts(), **kw) == [] and link.peers == {}
+    assert pull_all(b, link, KEY, peers=_ts(), allow=ok, port=peer["port"], self_user=lambda: 1) == {}
+
+
+def test_peer_ip_is_not_stored(two_served_stores):
+    a, b, peer = two_served_stores
+    pull(b, peer, KEY)
+    assert b.conn.execute("SELECT ip FROM devices WHERE id='deva'").fetchone()[0] is None
+
+
+def test_scope_ids_and_noncanonical_addresses_are_not_tailnet():
+    assert not is_tailnet("fd7a:115c:a1e0::1%eth0") and not is_tailnet("fd7a:115c:a1e0:0:0:0:0:1")
+    assert not is_tailnet("100.064.0.1") and not is_tailnet(None) and not is_tailnet(5)
+
+
+def test_live_rows_are_cleaned():
+    from agentmon.sync.puller import _clean_live
+    rows = _clean_live([{"uid": "a\x1b[31mb", "harness": "cl\naude", "since": 1.0},
+                        {"uid": "x", "harness": "claude", "since": float("nan")},
+                        {"uid": "y" * 500, "harness": "h" * 99, "since": None}, {"uid": 1, "harness": "c"}, "junk"])
+    assert rows[0] == {"uid": "a[31mb", "harness": "claude", "since": 1.0}
+    assert len(rows) == 2 and len(rows[1]["uid"]) == 200 and len(rows[1]["harness"]) == 32
+
+
+def test_redirects_are_not_followed_and_proxies_ignored(monkeypatch):
+    from agentmon.sync import puller as pl
+    seen = []
+
+    class Target(threading.Thread):
+        pass
+
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(5)
+
+    def serve():
+        c, _ = srv.accept()
+        seen.append(c.recv(4096))
+        c.sendall(b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/x\r\nContent-Length: 0\r\n\r\n")
+        c.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+    with pytest.raises(Exception):
+        pl._get_json(f"http://127.0.0.1:{srv.getsockname()[1]}/v1/hello", KEY, 2, pl._open)
+    assert seen and seen[0].startswith(b"GET /v1/hello")     # reached the target directly, not the proxy
+    srv.close()
+
+
+def test_slow_drip_hits_the_deadline(two_served_stores, monkeypatch):
+    a, b, peer = two_served_stores
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(5)
+
+    def serve():
+        while True:
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                return
+            c.recv(4096)
+            c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n")
+            try:
+                for _ in range(200):
+                    c.sendall(b"x")
+                    time.sleep(0.1)
+            except OSError:
+                pass
+
+    threading.Thread(target=serve, daemon=True).start()
+    monkeypatch.setattr("agentmon.sync.puller.PULL_TIMEOUT", 1.0)
+    t = time.monotonic()
+    assert pull(b, dict(peer, port=srv.getsockname()[1]), KEY) == 0
+    assert time.monotonic() - t < 4
+    assert state(b, "deva")[0] == "unreachable"
+    srv.close()
