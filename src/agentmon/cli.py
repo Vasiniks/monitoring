@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 import time
 
@@ -145,8 +146,17 @@ def cmd_serve(args) -> int:
             stop.wait(cfg.refresh_seconds)
 
     # Background workers: each is called as worker(stop) in its own thread and must return
-    # soon after `stop` is set. Task 16 appends the 30 s peer puller here.
-    workers = [scan_loop]
+    # soon after `stop` is set.
+    def puller(stop: threading.Event) -> None:
+        from .sync import puller as sync_puller
+        while not stop.is_set():
+            try:
+                sync_puller.pull_all(store, LinkConfig.load(), key)   
+            except Exception as e:  # noqa: BLE001 - never log detail; it could hold peer data
+                print(f"mntr serve: pull failed: {type(e).__name__}", file=sys.stderr)
+            stop.wait(30)
+
+    workers = [scan_loop, puller]
     threads = [threading.Thread(target=w, args=(stop,), name=getattr(w, "__name__", "worker"), daemon=True)
                for w in workers]
 
@@ -169,6 +179,158 @@ def cmd_serve(args) -> int:
     return 0
 
 
+_OS_NAMES = {"darwin": "macOS", "macos": "macOS", "windows": "Windows", "linux": "Linux"}
+
+
+def _os_name(v) -> str:
+    return _OS_NAMES.get(str(v or "").lower(), str(v or "") or "?")
+
+
+def _remove_login_service() -> None:
+    """Hook for Task 17: `mntr unlink` (no device) calls this after removing link.json and the
+    peer rows. Task 17 replaces the body with removing the start-at-login service."""
+
+
+def _ago(ts) -> str:
+    if not ts:
+        return "–"
+    d = max(0, time.time() - float(ts))
+    if d < 60:
+        return "now"
+    for unit, div in (("d", 86400), ("h", 3600), ("m", 60)):
+        if d >= div:
+            return f"{int(d // div)}{unit} ago"
+    return "now"
+
+
+def cmd_link(args) -> int:
+    from .sync import LinkConfig, puller
+
+    link = LinkConfig.load()
+    if not args.key:
+        # Prints the key and the instructions only. It asks nothing, even on a TTY: Task 17 adds
+        # the "Start mntr in the background at login? [Y/n]" question and the install here.
+        if not link.key:
+            link.key = LinkConfig.new_key()
+            link.save()
+        print("Linked. On each other device, run:")
+        print(f"  mntr link {link.key}")
+        return 0
+    key = args.key.strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", key):
+        print("mntr link: that does not look like a link key", file=sys.stderr)
+        return 1
+    link.key = key
+    link.save()
+    store = Store()
+    found = puller.discover(link, key, store=store)
+    link.save()
+    if not found:
+        print("No other devices found on your tailnet yet. Run `mntr serve` there and try again.")
+        return 0
+    rows = sum(puller.pull_all(store, link, key).values())
+    names = ", ".join(f"{d['name']} ({_os_name(d['os'])})" for d in found)
+    n = len(found)
+    print(f"Found {n} device{'s' if n != 1 else ''} on your tailnet: {names}. Pulled {rows:,} rows.")
+    return 0
+
+
+def _peer_name(store: Store, link, pid: str) -> str:
+    r = store.conn.execute("SELECT name FROM devices WHERE id=?", (pid,)).fetchone()
+    return (link.peers.get(pid, {}).get("name") if isinstance(link.peers.get(pid), dict) else None) or (r[0] if r else None) or pid
+
+
+def cmd_pull(args) -> int:
+    from .sync import LinkConfig, puller
+
+    link = LinkConfig.load()
+    if not link.key:
+        print("Not linked. Run `mntr link` first.", file=sys.stderr)
+        return 1
+    store = Store()
+    out = puller.pull_all(store, link, link.key)
+    if not out:
+        print("No linked devices yet.")
+    for pid, n in out.items():
+        print(f"  {_peer_name(store, link, pid):16} {n:,} rows")
+    return 0
+
+
+def cmd_unlink(args) -> int:
+    from .sync import LinkConfig, link_path
+
+    link = LinkConfig.load()
+    store = Store()
+    if args.device:
+        want = args.device.lower()
+        ids = {r[0]: (r[1] or "") for r in store.conn.execute("SELECT id, name FROM devices")}
+        for pid, info in link.peers.items():
+            ids[pid] = ids.get(pid) or (info.get("name") if isinstance(info, dict) else "") or ""
+        hit = [pid for pid, name in ids.items() if want in (pid.lower(), name.lower())]
+        if len(hit) != 1:
+            print(f"mntr unlink: no single linked device matches {args.device!r}", file=sys.stderr)
+            return 1
+        store.forget_device(hit[0])
+        link.peers.pop(hit[0], None)
+        link.save()
+        print(f"Unlinked {ids[hit[0]] or hit[0]}.")
+        return 0
+    try:
+        ans = input("Remove the key and the data pulled from other devices? [y/N] ")
+    except EOFError:
+        ans = ""
+    if ans.strip().lower() not in ("y", "yes"):
+        print("Nothing removed.")
+        return 0
+    for (pid,) in store.conn.execute("SELECT id FROM devices").fetchall():
+        try:
+            store.forget_device(pid)
+        except ValueError:
+            pass
+    try:
+        link_path().unlink()
+    except FileNotFoundError:
+        pass
+    _remove_login_service()
+    print("Unlinked. The key and the data pulled from other devices are gone.")
+    return 0
+
+
+def cmd_devices(args) -> int:
+    import platform
+
+    from .sync import LinkConfig
+    from .sync.tailscale import tailscale_hostname
+
+    cfg = config.load()
+    link = LinkConfig.load()
+    store = Store()
+    tok = {d: t for d, t in store.conn.execute(
+        "SELECT device, sum(input+output+cache_read+cache_write) FROM usage GROUP BY device")}
+    rows = [(cfg.device_name or tailscale_hostname() or platform.node().split(".")[0],
+             _os_name(platform.system()), "this device", "–", tok.get("", 0))]
+    known = {r["id"]: r for r in store.conn.execute("SELECT * FROM devices")}
+    for pid in dict.fromkeys([*link.peers, *known]):
+        r = known.get(pid)
+        info = link.peers.get(pid) if isinstance(link.peers.get(pid), dict) else {}
+        last = r["last_pull"] if r else None
+        st = (r["state"] if r else None) or ""
+        if st == "asleep":
+            state = "asleep"
+        elif st == "synced" and last and time.time() - last <= 600:
+            state = "synced"
+        else:
+            state = "unreachable"
+        rows.append(((r["name"] if r and r["name"] else info.get("name")) or pid,
+                     _os_name((r["os"] if r and r["os"] else info.get("os"))), state, _ago(last), tok.get(pid, 0)))
+    print(f"{'device':11} {'system':9} {'state':16} {'last pull':11} tokens")
+    for name, osn, state, last, t in rows:
+        print(f"{name[:11]:11} {osn[:9]:9} {state:16} {last:11} {_fmt_tokens(t or 0)}")
+    if not link.peers:
+        print("\nnot linked · run mntr link to add devices")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="agentmon", description="Monitor AI coding harnesses across accounts.")
     p.add_argument("--version", action="version", version=f"agentmon {__version__}")
@@ -188,6 +350,14 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--port", type=int, default=None, help="port (default: sync_port, 47100)")
     s.add_argument("--host", default=None, help="address to bind (default: this device's Tailscale IPv4)")
     s.set_defaults(func=cmd_serve)
+    s = sub.add_parser("link", help="create a link key and print it, or pass a key to link to another device")
+    s.add_argument("key", nargs="?", default=None)
+    s.set_defaults(func=cmd_link)
+    s = sub.add_parser("unlink", help="forget one device, or remove the key and all pulled data")
+    s.add_argument("device", nargs="?", default=None)
+    s.set_defaults(func=cmd_unlink)
+    sub.add_parser("pull", help="pull from linked devices now").set_defaults(func=cmd_pull)
+    sub.add_parser("devices", help="list this device and the linked ones").set_defaults(func=cmd_devices)
     sub.add_parser("tui", help="open the dashboard (default)").set_defaults(func=cmd_tui)
     args = p.parse_args(argv)
     if not getattr(args, "func", None):

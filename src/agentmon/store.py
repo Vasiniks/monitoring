@@ -124,7 +124,12 @@ _U_INT = ("input", "output", "cache_read", "cache_write", "reasoning", "requests
 EXPORT_USAGE_COLUMNS = ("uid", "model", "hour", "harness", "account") + _U_INT + ("cost",)
 EXPORT_ACCOUNT_COLUMNS = ("key", "harness", "plan", "quota", "updated")
 _QUOTA_MAX = 16 * 1024
-_DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_DEVICE_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,64}\Z")   # \Z, not $: "abc\n" must not match
+
+
+def valid_device_id(v: Any) -> bool:
+    """True only for a str of 1-64 safe characters; ids also arrive from the network."""
+    return isinstance(v, str) and _DEVICE_ID_RE.match(v) is not None
 
 
 def default_db_path() -> Path:
@@ -142,7 +147,7 @@ class Store:
         self._lock = threading.RLock()
         # The device id lives outside the cache DB: _migrate drops every table, and a
         # new id would make every peer keep a duplicate copy of this device's rows.
-        if device_id is not None and not _DEVICE_ID_RE.match(str(device_id)):
+        if device_id is not None and not valid_device_id(device_id):
             raise ValueError("bad device id")
         self._device_id = device_id or _load_device_id()
         self._rev = 0
@@ -487,7 +492,7 @@ class Store:
         Validates everything first. Raises ValueError (nothing committed) on a bad
         payload or a SQLite error. Unknown keys are dropped.
         """
-        if not isinstance(device_id, str) or not _DEVICE_ID_RE.match(device_id):
+        if not valid_device_id(device_id):
             raise ValueError("bad device id")
         if device_id == self.device_id:
             raise ValueError("refusing to apply this device's own rows")
@@ -563,7 +568,7 @@ class Store:
         return applied
 
     def forget_device(self, device_id: str) -> None:
-        if not isinstance(device_id, str) or not _DEVICE_ID_RE.match(device_id) or device_id == self.device_id:
+        if not valid_device_id(device_id) or device_id == self.device_id:
             raise ValueError("bad device id")
         with self._lock:
             self.commit()
@@ -577,7 +582,7 @@ def _load_device_id() -> str:
     f = paths.config_dir() / "device-id"
     try:
         v = f.read_text().strip()
-        if _DEVICE_ID_RE.match(v):
+        if valid_device_id(v):
             return v
     except OSError:
         pass
