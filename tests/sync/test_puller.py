@@ -299,3 +299,65 @@ def test_slow_drip_hits_the_deadline(two_served_stores, monkeypatch):
     assert time.monotonic() - t < 4
     assert state(b, "deva")[0] == "unreachable"
     srv.close()
+
+
+def _drip_server(payload, delay=0.1, n=400):
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(5)
+
+    def serve():
+        while True:
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                return
+            try:
+                c.recv(4096)
+                for i in range(n):
+                    c.sendall(payload[i:i + 1] if i < len(payload) else b"x")   # status line, then header bytes
+                    time.sleep(delay)
+            except OSError:
+                pass
+
+    threading.Thread(target=serve, daemon=True).start()
+    return srv
+
+
+def test_header_drip_hits_the_deadline():
+    from agentmon.sync import puller as pl
+    srv = _drip_server(b"HTTP/1.1 200 OK\r\nX-Slow: " + b"a" * 5000)
+    t = time.monotonic()
+    with pytest.raises(Exception):
+        pl._get_json(f"http://127.0.0.1:{srv.getsockname()[1]}/v1/hello", KEY, 1.0, pl._open)
+    assert time.monotonic() - t < 3
+    srv.close()
+
+
+def test_discover_is_bounded_by_a_dripping_hello(two_served_stores, monkeypatch):
+    a, b, peer = two_served_stores
+    srv = _drip_server(b"HTTP/1.1 200 OK\r\n")
+    monkeypatch.setattr("agentmon.sync.puller.HELLO_TIMEOUT", 1.0)
+    t = time.monotonic()
+    assert discover(LinkConfig(key=KEY), KEY, peers=_ts(), store=b, allow=ok, port=srv.getsockname()[1],
+                    self_user=lambda: 1) == []
+    assert time.monotonic() - t < 5
+    srv.close()
+
+
+def test_stale_link_entry_now_owned_by_another_user_gets_no_key(two_served_stores):
+    a, b, peer = two_served_stores
+    calls = []
+    link = LinkConfig(key=KEY, peers={"deva": {"name": "a", "ip": "127.0.0.1"}})
+    b.set_meta("discovered", time.time())
+    for kw in (dict(user=2), dict(sharee=True)):
+        out = pull_all(b, link, KEY, peers=_ts(**kw), opener=fake_opener(200, b"{}", calls=calls), allow=ok,
+                       port=peer["port"], self_user=lambda: 1)
+        assert out == {"deva": 0} and calls == []
+        assert state(b, "deva")[0] == "unreachable"
+    # unknown IP, unknown Self.UserID or an unqueryable Tailscale: nobody is pulled either
+    for peers, su in ((lambda: [], lambda: 1), (_ts(), lambda: None)):
+        pull_all(b, link, KEY, peers=peers, opener=fake_opener(200, b"{}", calls=calls), allow=ok,
+                 port=peer["port"], self_user=su)
+        assert calls == []
+    assert pull_all(b, link, KEY, peers=_ts(), allow=ok, port=peer["port"], self_user=lambda: 1)["deva"] > 0

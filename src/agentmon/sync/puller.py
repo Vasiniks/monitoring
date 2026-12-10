@@ -8,16 +8,19 @@ Every response is size-capped and shape-checked; each page is applied in one tra
 from __future__ import annotations
 
 import gzip
+import http.client
 import io
 import ipaddress
 import json
 import math
 import re
+import socket
 import threading
 import time
 import urllib.error
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from urllib.parse import urlsplit
 from typing import Callable
 
 from .. import config
@@ -58,16 +61,69 @@ def _ts_peers():
     return tailscale_peers()    # looked up at call time, so a test can stub it
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *a, **k):   # a redirect would carry the key to another host
-        return None
+class _Response:
+    """Wraps an http.client response so closing it also stops the deadline timer."""
 
+    def __init__(self, resp, conn, timer):
+        self._resp, self._conn, self._timer = resp, conn, timer
+        self.status, self.headers = resp.status, resp.msg
 
-_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+    def read(self, n=-1):
+        return self._resp.read(n)
+
+    def read1(self, n=-1):
+        return self._resp.read1(n)
+
+    def close(self):
+        self._timer.cancel()
+        try:
+            self._conn.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _open(req, timeout=None):
-    return _OPENER.open(req, timeout=timeout)
+    """GET ``req`` with ONE monotonic deadline over connect, status line, headers and body.
+
+    The socket timeout alone resets on every received byte, so a peer dripping its status line
+    or headers could hold a request open for minutes. A timer therefore shuts the socket down at
+    the deadline, which unblocks whatever read is in progress. Direct ``http.client``: no proxy
+    (environment proxies are never consulted) and no redirect following (3xx is just a non-200)."""
+    u = urlsplit(req.full_url)
+    path = (u.path or "/") + (f"?{u.query}" if u.query else "")
+    conn = http.client.HTTPConnection(u.hostname, u.port, timeout=timeout)
+    lock = threading.Lock()
+    expired = []
+
+    def abort():
+        with lock:
+            expired.append(1)
+            sock = conn.sock
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+    timer = threading.Timer(timeout, abort)
+    timer.daemon = True
+    timer.start()
+    try:
+        conn.connect()                       # bounded by `timeout` on its own
+        with lock:
+            if expired:
+                raise TimeoutError("deadline")
+        conn.request("GET", path, headers=dict(req.header_items()))
+        resp = conn.getresponse()
+        return _Response(resp, conn, timer)
+    except BaseException:
+        timer.cancel()
+        conn.close()
+        raise
 
 
 class PullError(Exception):
@@ -275,8 +331,22 @@ def discover(link, key: str, peers=None, opener=None, *, store: Store | None = N
     me = store.device_id if store is not None else _load_device_id()
     cands = [p for p in peers() if p.get("online") and me_user is not None
              and p.get("user") == me_user and not p.get("sharee")]
-    with ThreadPoolExecutor(8) as ex:
-        found = [f for f in ex.map(lambda p: _hello(p, key, opener, allow, port), cands) if f and f["id"] != me and f["id"] not in link.ignored]
+    # Each hello is bounded by its own deadline; as_completed adds an outer bound so that one
+    # stuck peer can never hold up the others (or the caller).
+    ex = ThreadPoolExecutor(8)
+    futs = [ex.submit(_hello, p, key, opener, allow, port) for p in cands]
+    got = []
+    try:
+        for fu in as_completed(futs, timeout=HELLO_TIMEOUT + 2):
+            try:
+                got.append(fu.result())
+            except Exception:  # noqa: BLE001
+                pass
+    except TimeoutError:
+        pass
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+    found = [f for f in got if f and f["id"] != me and f["id"] not in link.ignored]
     for f in found:
         link.peers[f["id"]] = {k: f[k] for k in ("name", "os", "ip", "dns")}
         if store is not None:
@@ -304,18 +374,28 @@ def pull_all(store: Store, link, key: str, peers=None, opener=None, *,
              allow: Callable[[str], bool] = is_tailnet, port: int | None = None, self_user=None) -> dict[str, int]:
     """Discover when the peer list is older than 10 minutes, then pull every known peer."""
     peers = peers or _ts_peers
+    me_user = (self_user or _ts.tailscale_self_user)()
     last = float(store.get_meta("discovered", "0") or 0)
     if not link.peers or time.time() - last > REDISCOVER_SECONDS:
-        discover(link, key, peers, opener, store=store, allow=allow, port=port, self_user=self_user)
+        discover(link, key, peers, opener, store=store, allow=allow, port=port, self_user=lambda: me_user)
         _save_if_still_linked(link, key)
-    online = {p["ip"]: p["online"] for p in peers()}
+    by_ip = {p["ip"]: p for p in peers()}
     out = {}
     for pid, info in list(link.peers.items()):
         if pid in link.ignored:
             continue
         peer = dict(info if isinstance(info, dict) else {}, id=pid)
-        if peer.get("ip") in online:
-            peer["online"] = online[peer["ip"]]
+        # R57: the key goes only to a node that Tailscale NOW says is online, belongs to this
+        # user and is not shared in. link.json can be stale or hand-edited, so it is not trusted.
+        # If Tailscale cannot be queried (no peers or no Self.UserID) nobody is pulled.
+        ts = by_ip.get(peer.get("ip"))
+        if me_user is None or not by_ip or ts is None or ts.get("user") != me_user or ts.get("sharee"):
+            if valid_device_id(pid) and pid != store.device_id:
+                _set_device(store, pid, state="unreachable")
+                _set_live(pid, [])
+            out[pid] = 0
+            continue
+        peer["online"] = bool(ts.get("online"))
         out[pid] = pull_peer(store, peer, key, opener, allow=allow, port=port)
     return out
 
