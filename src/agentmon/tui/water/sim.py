@@ -38,6 +38,7 @@ PLANS: dict[str, dict] = {
 HPLAN: dict[str, str] = {"claude": "round", "opencode": "dart", "codex": "sail", "muse": "veil", "gemini": "blunt"}
 
 MAX_FISH = 6        # the largest sessions by tokens
+MAX_PENDING = 64    # batches kept between two steps
 FPS = 15
 UC = 0.38           # the point of the spine a fish's position refers to, from the nose
 PI = math.pi
@@ -237,12 +238,14 @@ class World:
         self._mask = 0
         self._key: bytes | None = None
         self._pools: dict[tuple[int, int], list] = {}
-        self.cols = self.rows = 0
+        self.cols = self.rows = -1                      # no size yet, so the first one always counts
         self._size(cols, rows)
-        self._open: list[bytes] = [bytes(cols)] * rows
-        self._osum: list[int] = [0] * ((cols + 1) * (rows + 1))
+        self._open: list[bytes] = [bytes(self.cols)] * self.rows
+        self._osum: list[int] = [0] * ((self.cols + 1) * (self.rows + 1))
 
     def _size(self, cols: int, rows: int) -> None:
+        """A screen with no cells (0 x 0, before the terminal has a size) is a world with nothing in it."""
+        cols, rows = max(0, cols), max(0, rows)
         if (cols, rows) != (self.cols, self.rows):
             grow = cols != self.cols
             self.cols, self.rows = cols, rows
@@ -449,10 +452,15 @@ class World:
         for uid, add in (batches or {}).items():
             if add and add > 0:
                 self._pending.append((uid, add))
+        del self._pending[:-MAX_PENDING]                    # nothing steps in still mode: the list stays short
 
     def set_rate(self, tokens_per_min: float) -> None:
-        """Live tokens per minute. The school eases toward its size and speed for that rate."""
-        self.rate = tokens_per_min or 0.0
+        """Live tokens per minute. The school eases toward its size and speed for that rate.
+
+        A rate that is not a finite number (or is None) counts as no rate.
+        """
+        ok = isinstance(tokens_per_min, (int, float)) and math.isfinite(tokens_per_min)
+        self.rate = float(tokens_per_min) if ok else 0.0
         if not self._started:
             self.I = life_target(self.rate)
 
@@ -722,10 +730,17 @@ class World:
                 F.members.append(Minnow(r, x, y, face))
 
     def step(self, dt: float) -> None:
-        """Move the water on by ``dt`` seconds (at most 0.2 at a time)."""
+        """Move the water on by ``dt`` seconds.
+
+        A longer step than 0.2 s counts as 0.2 s: after a stall the water goes on from where it was
+        instead of jumping. A ``dt`` that is not a finite time above zero does nothing, and neither does
+        a step in a world with no cells; batches wait for the next step that counts.
+        """
+        if not (isinstance(dt, (int, float)) and math.isfinite(dt) and dt > 0) or not (self.cols and self.rows):
+            return
         if not self._started:
             self._begin()
-        dt = _clamp(dt, 0.0, 0.2)
+        dt = min(dt, 0.2)
         self.t += dt
         t = self.t
         self.I += (life_target(self.rate) - self.I) * (1 - _exp(-dt / 2.5))
@@ -770,5 +785,6 @@ class World:
 
     def warm(self, seconds: float = 6.0) -> None:
         """Let it settle: some seconds of swimming at once. Still mode draws the water after this and stops."""
-        for _ in range(_round(seconds * FPS)):
-            self.step(1 / FPS)
+        if isinstance(seconds, (int, float)) and math.isfinite(seconds) and seconds > 0:
+            for _ in range(_round(seconds * FPS)):
+                self.step(1 / FPS)

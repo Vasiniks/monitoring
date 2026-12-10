@@ -120,3 +120,68 @@ def test_rate_moves_the_school_between_quiet_and_busy():
     w.set_rate(0)                                                              # nothing running: a few stay
     w.warm(60)
     assert peak(30) == [6, 6]
+
+
+def _state(w: World) -> tuple:
+    return (w.t, w.I, [(f.x, f.y) for f in w.fish], [(a.x, a.y) for F in w.flocks for a in F.members],
+            [(b.x, b.y) for b in w.bubbles])
+
+
+def _running() -> World:
+    w = World(180, 52, "octant"); w.set_open(open_mask_fixture()); w.sync_sessions(LIVE3, {})
+    w.set_rate(3_000_000); w.warm(2)
+    return w
+
+
+def test_a_rate_that_is_not_a_number_counts_as_no_rate():
+    for bad in (float("nan"), float("inf"), float("-inf"), None):
+        w = _running()
+        w.set_rate(bad)
+        assert w.rate == 0.0
+        w.warm(30)                                                             # and the water goes on, down to quiet
+        assert w.I == w.I and w.school_size() == 6 and len(w.fish) == 3
+    w = World(180, 52, "octant"); w.set_rate(float("nan"))                     # before the first step as well
+    assert w.rate == 0.0 and w.school_size() == 6
+    w.set_open(open_mask_fixture()); w.warm(1)
+    assert school(w) == [6, 6]
+
+
+def test_a_step_that_is_not_a_time_does_nothing():
+    for bad in (float("nan"), float("inf"), float("-inf"), 0.0, -1.0):
+        w = _running()
+        w.sync_sessions(LIVE3, {LIVE3[0]["uid"]: 50_000})
+        before = _state(w)
+        w.step(bad)
+        assert _state(w) == before, bad
+        w.step(1 / 15)                                                         # the batch waited for a real step
+        assert w.t > before[0] and len(w.bubbles) == 2
+        assert all(v == v for xy in _state(w)[2] + _state(w)[3] for v in xy)
+    w = _running()
+    before = _state(w)
+    for bad in (float("nan"), float("inf"), 0.0, -3.0):
+        w.warm(bad)
+    assert _state(w) == before
+
+
+def test_a_long_step_counts_as_a_fifth_of_a_second():
+    a, b = _running(), _running()
+    a.step(5.0); b.step(0.2)
+    assert _state(a) == _state(b) and a.t == b.t
+
+
+def test_a_world_with_no_cells_is_empty_and_still():
+    for cols, rows, mask in ((0, 0, []), (0, 0, [[]]), (0, 5, [[]] * 5), (7, 0, []), (-3, -1, [])):
+        w = World(cols, rows, "octant")
+        assert (w.cols, w.rows, w.w, w.h) == (max(0, cols), max(0, rows), max(0, cols) * 2, max(0, rows) * 4)
+        w.sync_sessions(LIVE3, {LIVE3[0]["uid"]: 50_000}); w.set_rate(3_000_000)
+        w.set_open(mask)
+        w.step(1 / 15); w.warm(2)
+        assert w.t == 0.0 and w.flocks == [] and w.bubbles == []
+        assert w.grass == [] or cols > 0
+        assert not w.open_at(0, 0) and w.open_frac(0, 0, 3, 3) == 0.0
+        assert [f.live for f in w.fish] == [s["uid"] for s in LIVE3] and not any(f.resting for f in w.fish)
+    w.set_open(open_mask_fixture())                                            # the screen gets a size: the water wakes
+    w.sync_sessions(LIVE3, {})
+    w.warm(20)
+    assert (w.cols, w.rows) == (180, 52) and len(w.grass) > 5 and len(w.flocks) == 2 and sum(school(w)) > 0
+    assert len(w.fish) == 3 and sum(0 <= f.x <= w.w for f in w.fish) >= 2
