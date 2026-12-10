@@ -101,3 +101,34 @@ def test_devices_table(monkeypatch, capsys):
     assert "this device" in out[1]
     assert "win-desk" in out[2] and "Windows" in out[2] and "synced" in out[2] and "1m ago" in out[2] and "1.0k" in out[2]
     assert "100.64" not in "\n".join(out)
+
+
+def test_unlink_still_removes_everything_when_the_service_removal_raises(monkeypatch):
+    LinkConfig(key="kkkk", peers={}).save()
+    monkeypatch.setattr("agentmon.sync.service.current_spec", lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+    monkeypatch.setattr("builtins.input", lambda *a: "y")
+    assert main(["unlink"]) == 0
+    assert not link_path().exists()
+
+
+def test_unlink_is_quiet_when_no_service_was_installed(monkeypatch, capsys):
+    LinkConfig(key="kkkk", peers={}).save()
+    monkeypatch.setattr("agentmon.sync.service.current_spec", lambda: {"name": "fake", "files": [], "pre_uninstall": [],
+                                                                       "uninstall": [], "post_uninstall": []})
+    monkeypatch.setattr("builtins.input", lambda *a: "y")
+    main(["unlink"])
+    assert "start at login" not in capsys.readouterr().out
+
+
+def test_link_install_oserror_is_one_line(monkeypatch, capsys):
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda *a: "y")
+    monkeypatch.setattr("agentmon.sync.service.current_spec", lambda: {"name": "fake"})
+
+    def boom(spec, *a, **k):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr("agentmon.sync.service.install_service", boom)
+    assert main(["link"]) == 0
+    out = capsys.readouterr().out
+    assert "could not set up start at login: Permission denied" in out

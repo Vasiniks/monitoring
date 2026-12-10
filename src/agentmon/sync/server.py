@@ -31,6 +31,27 @@ def live_payload(live_map: dict[str, dict]) -> list[dict]:
     return [{"uid": uid, "harness": i.get("harness"), "since": i.get("since")} for uid, i in dict(live_map).items()]
 
 
+def _log(line: str) -> None:
+    """Write to stderr if there is one (pythonw.exe has none); never raise."""
+    err = sys.stderr
+    if err is None:
+        return
+    try:
+        err.write(line)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _quiet_ok(code) -> bool:
+    """A service (stderr not a terminal) skips 2xx lines so its log does not grow by every pull."""
+    err = sys.stderr
+    try:
+        tty = bool(err is not None and err.isatty())
+    except Exception:  # noqa: BLE001
+        tty = False
+    return not tty and str(code).startswith("2")
+
+
 def _printable(text: str, limit: int = _LOG_PATH_MAX) -> str:
     return str(text).translate(_CONTROL)[:limit]
 
@@ -66,7 +87,9 @@ def make_server(store_path: Path, key: str, host: str, port: int,
         def log_request(self, code="-", size="-"):
             path = (getattr(self, "path", "") or "").split("?", 1)[0]
             cmd = getattr(self, "command", "") or "-"
-            sys.stderr.write(f"{_printable(cmd, 16)} {_printable(path)} {code}\n")
+            if _quiet_ok(code):
+                return
+            _log(f"{_printable(cmd, 16)} {_printable(path)} {code}\n")
 
         def send_error(self, code, message=None, explain=None):  # empty body for every error
             self.close_connection = True
@@ -139,6 +162,6 @@ def make_server(store_path: Path, key: str, host: str, port: int,
 
         def handle_error(self, request, client_address):
             exc = sys.exc_info()[1]
-            sys.stderr.write(f"connection error: {type(exc).__name__}\n")
+            _log(f"connection error: {type(exc).__name__}\n")
 
     return Server((host, port), Handler)

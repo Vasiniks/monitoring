@@ -105,6 +105,27 @@ def cmd_tui(args) -> int:
     return 0
 
 
+_WAIT_SECONDS = 15
+
+
+def _ensure_stdio() -> None:
+    """pythonw.exe starts with sys.stdout and sys.stderr None. Point them at serve.log
+    (append, line buffered), or the null device if that cannot be opened."""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    import os
+    try:
+        log = paths.cache_dir()
+        log.mkdir(parents=True, exist_ok=True)
+        f = open(log / "serve.log", "a", buffering=1, encoding="utf-8")
+    except OSError:
+        f = open(os.devnull, "w", encoding="utf-8")
+    if sys.stdout is None:
+        sys.stdout = f
+    if sys.stderr is None:
+        sys.stderr = f
+
+
 def cmd_serve(args) -> int:
     if getattr(args, "install", False) or getattr(args, "uninstall", False):
         from .sync import service
@@ -112,6 +133,7 @@ def cmd_serve(args) -> int:
             return 0 if service.install_service(service.current_spec()) else 1
         service.uninstall_service(service.current_spec())
         return 0
+    _ensure_stdio()
     import platform
     import signal
     import threading
@@ -125,7 +147,25 @@ def cmd_serve(args) -> int:
     if not key:
         print("mntr serve: no link key yet; run `mntr link` first", file=sys.stderr)
         return 1
+    stop = threading.Event()
+    server_ref: list = []
+
+    def shutdown(*_a) -> None:
+        stop.set()
+        if server_ref:
+            threading.Thread(target=server_ref[0].shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGINT, shutdown)
+    signal.signal(signal.SIGTERM, shutdown)
     host = args.host or tailscale_ip()
+    if not host and getattr(args, "wait", False):
+        print("mntr serve: waiting for Tailscale", file=sys.stderr)
+        while not host and not stop.is_set():
+            stop.wait(_WAIT_SECONDS)
+            if not stop.is_set():
+                host = tailscale_ip()
+        if stop.is_set():
+            return 0
     if not host:
         print("mntr serve: no Tailscale address found; start Tailscale or pass --host", file=sys.stderr)
         return 1
@@ -133,7 +173,6 @@ def cmd_serve(args) -> int:
     store = Store()
     collectors = build(cfg)
     state: dict[str, dict] = {"live": {}}   # rebound whole, never mutated, so handlers see a complete map
-    stop = threading.Event()
     name = cfg.device_name or tailscale_hostname() or platform.node().split(".")[0]
     try:
         server = make_server(store.path, key, host, port, lambda: live_payload(state["live"]),
@@ -166,12 +205,10 @@ def cmd_serve(args) -> int:
     threads = [threading.Thread(target=w, args=(stop,), name=getattr(w, "__name__", "worker"), daemon=True)
                for w in workers]
 
-    def shutdown(*_a) -> None:
-        stop.set()
-        threading.Thread(target=server.shutdown, daemon=True).start()
-
-    signal.signal(signal.SIGINT, shutdown)
-    signal.signal(signal.SIGTERM, shutdown)
+    server_ref.append(server)
+    if stop.is_set():
+        server.server_close()
+        return 0
     for t in threads:
         t.start()
     print(f"mntr serve: listening on {host}:{server.server_address[1]}", file=sys.stderr)
@@ -182,6 +219,7 @@ def cmd_serve(args) -> int:
         server.server_close()
         for t in threads:
             t.join(timeout=5)
+        print("mntr serve: stopped", file=sys.stderr)
     return 0
 
 
@@ -196,7 +234,7 @@ def _remove_login_service() -> None:
     """`mntr unlink` (no device) calls this after removing link.json and the peer rows."""
     from .sync import service
     try:
-        service.uninstall_service(service.current_spec())   # "not installed" is fine
+        service.uninstall_service(service.current_spec(), quiet=True)   # "not installed" is fine
     except Exception:  # noqa: BLE001 - unlinking must not fail on a service problem
         pass
 
@@ -230,7 +268,10 @@ def cmd_link(args) -> int:
                 ans = "n"
             if ans.strip().lower() in ("", "y", "yes"):
                 from .sync import service
-                service.install_service(service.current_spec())
+                try:
+                    service.install_service(service.current_spec())
+                except OSError as e:
+                    print(f"mntr: could not set up start at login: {e.strerror or e}")
         else:
             print("To start mntr in the background at login, run `mntr serve --install`.")
         return 0
@@ -367,6 +408,7 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("serve", help="serve this device's usage read-only to peers on the tailnet")
     s.add_argument("--port", type=int, default=None, help="port (default: sync_port, 47100)")
     s.add_argument("--host", default=None, help="address to bind (default: this device's Tailscale IPv4)")
+    s.add_argument("--wait", action="store_true", help="wait for Tailscale to come up instead of exiting")
     s.add_argument("--install", action="store_true", help="start mntr serve at login")
     s.add_argument("--uninstall", action="store_true", help="stop starting mntr serve at login")
     s.set_defaults(func=cmd_serve)

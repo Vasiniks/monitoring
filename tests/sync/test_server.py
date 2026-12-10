@@ -109,10 +109,10 @@ def test_unknown_path_bad_args_and_methods(served):
 
 
 def test_log_has_no_key_or_query(served, capfd):
-    get(served, "/v1/pull?since=0&limit=5")
+    get(served, "/v1/pull?since=0&limit=5", key="other")      # 2xx lines are not logged off a terminal
     get(served, "/v1/hello", key="wrong")
     err = capfd.readouterr().err
-    assert "GET /v1/pull 200" in err and "GET /v1/hello 401" in err
+    assert "GET /v1/pull 401" in err and "GET /v1/hello 401" in err
     assert "since" not in err and KEY not in err and "wrong" not in err
 
 
@@ -202,3 +202,27 @@ def test_hello_name_is_the_given_name(tmp_path):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_requests_work_when_stderr_is_none(served, monkeypatch):
+    monkeypatch.setattr("sys.stderr", None)
+    assert get(served, "/v1/hello").status == 200
+    assert get(served, "/v1/hello", key="wrong").status == 401
+
+
+def test_service_logs_only_non_2xx_but_a_tty_logs_all(served, monkeypatch):
+    import io
+
+    class Tty(io.StringIO):
+        def isatty(self):
+            return True
+
+    srv = served
+    quiet = io.StringIO()
+    monkeypatch.setattr("sys.stderr", quiet)
+    get(srv, "/v1/hello"); get(srv, "/v1/hello", key="wrong")
+    assert quiet.getvalue() == "GET /v1/hello 401\n"
+    loud = Tty()
+    monkeypatch.setattr("sys.stderr", loud)
+    get(srv, "/v1/hello")
+    assert loud.getvalue() == "GET /v1/hello 200\n"
