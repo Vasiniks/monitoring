@@ -105,12 +105,13 @@ def cmd_tui(args) -> int:
 
 
 def cmd_serve(args) -> int:
+    import platform
     import signal
     import threading
 
     from .sync import LinkConfig
     from .sync.server import live_payload, make_server
-    from .sync.tailscale import tailscale_ip
+    from .sync.tailscale import tailscale_hostname, tailscale_ip
 
     cfg = config.load()
     key = LinkConfig.load().key
@@ -124,28 +125,30 @@ def cmd_serve(args) -> int:
     port = args.port if args.port is not None else cfg.sync_port
     store = Store()
     collectors = build(cfg)
-    live: dict[str, dict] = {}
+    state: dict[str, dict] = {"live": {}}   # rebound whole, never mutated, so handlers see a complete map
     stop = threading.Event()
+    name = cfg.device_name or tailscale_hostname() or platform.node().split(".")[0]
     try:
-        server = make_server(store.path, key, host, port, lambda: live_payload(live))
+        server = make_server(store.path, key, host, port, lambda: live_payload(state["live"]),
+                             store=store, name=name)
     except OSError as e:
         print(f"mntr serve: cannot listen on {host}:{port}: {e.strerror or e}", file=sys.stderr)
         return 1
 
-    def scan_loop() -> None:
+    def scan_loop(stop: threading.Event) -> None:
         while not stop.is_set():
             try:
                 scan_all(store, collectors)
-                live.clear()
-                live.update(live_sessions(collectors))
+                state["live"] = live_sessions(collectors)
             except Exception as e:  # noqa: BLE001 - keep serving whatever happens
                 print(f"mntr serve: scan failed: {type(e).__name__}", file=sys.stderr)
             stop.wait(cfg.refresh_seconds)
 
-    # Background workers: each is a callable taking the stop Event. Task 16 appends the
-    # 30 s peer puller here.
+    # Background workers: each is called as worker(stop) in its own thread and must return
+    # soon after `stop` is set. Task 16 appends the 30 s peer puller here.
     workers = [scan_loop]
-    threads = [threading.Thread(target=w, name=getattr(w, "__name__", "worker"), daemon=True) for w in workers]
+    threads = [threading.Thread(target=w, args=(stop,), name=getattr(w, "__name__", "worker"), daemon=True)
+               for w in workers]
 
     def shutdown(*_a) -> None:
         stop.set()
@@ -161,6 +164,8 @@ def cmd_serve(args) -> int:
     finally:
         stop.set()
         server.server_close()
+        for t in threads:
+            t.join(timeout=5)
     return 0
 
 

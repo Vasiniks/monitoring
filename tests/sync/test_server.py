@@ -119,3 +119,86 @@ def test_log_has_no_key_or_query(served, capfd):
 def test_make_server_needs_a_key(tmp_path):
     with pytest.raises(ValueError):
         make_server(tmp_path / "a.sqlite", "", "127.0.0.1", 0)
+
+
+def raw(srv, data: bytes, wait=1.0) -> bytes:
+    import socket
+
+    with socket.create_connection(("127.0.0.1", srv.server_address[1]), timeout=5) as s:
+        s.sendall(data)
+        s.settimeout(wait)
+        out = b""
+        try:
+            while chunk := s.recv(4096):
+                out += chunk
+        except (socket.timeout, OSError):
+            pass
+        return out
+
+
+def test_log_escapes_control_characters(served, capfd):
+    raw(served, b"GET /\x1b[31mRED\x1b]0;title\x07 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    err = capfd.readouterr().err
+    assert "\x1b" not in err and "\x07" not in err and "\\x1b" in err
+
+
+def test_malformed_requests_do_not_crash_or_trace(served, capfd):
+    for data in (b"garbage\r\n\r\n", b"GET / HTTP/9.9\r\n\r\n", b"GET http://[x/a HTTP/1.1\r\nConnection: close\r\n\r\n",
+                 b"GET /" + b"a" * 70000 + b" HTTP/1.1\r\n\r\n"):
+        raw(served, data)
+    err = capfd.readouterr().err
+    assert "Traceback" not in err and "AttributeError" not in err
+    assert get(served, "/v1/hello").status == 200      # still serving
+
+
+def test_bad_absolute_url_with_key_is_400(served):
+    out = raw(served, b"GET http://[x/a HTTP/1.1\r\nAuthorization: Bearer " + KEY.encode() + b"\r\nConnection: close\r\n\r\n")
+    assert out.startswith(b"HTTP/1.1 400")
+
+
+def test_connection_timeout_is_set(served):
+    assert served.RequestHandlerClass.timeout == 15
+
+
+def test_auth_before_method_for_every_method(served):
+    for m in ("HEAD", "OPTIONS", "POST", "PUT", "DELETE", "BREW"):
+        out = raw(served, f"{m} /v1/hello HTTP/1.1\r\nConnection: close\r\n\r\n".encode())
+        assert out.startswith(b"HTTP/1.1 401"), (m, out[:40])
+        assert out.endswith(b"\r\n\r\n")        # no body
+        out = raw(served, f"{m} /v1/hello HTTP/1.1\r\nAuthorization: Bearer {KEY}\r\nConnection: close\r\n\r\n".encode())
+        assert out.startswith(b"HTTP/1.1 405") and out.endswith(b"\r\n\r\n"), (m, out[:40])
+
+
+def test_errors_have_empty_bodies_and_close(served):
+    out = raw(served, b"GET / HTTP/1.1\r\nX: " + b"a" * 70000 + b"\r\n\r\n")
+    assert out.startswith(b"HTTP/1.1 431") and out.endswith(b"\r\n\r\n") and b"Content-Length: 0" in out
+    out = raw(served, b"GET /v1/hello HTTP/1.1\r\n\r\n")
+    assert b"Connection: close" in out
+
+
+def test_server_does_not_migrate_or_write_the_store(tmp_path):
+    import sqlite3
+
+    db = tmp_path / "x.sqlite"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE marker(x)")
+    con.execute("PRAGMA user_version=1")      # an old schema; a Store() would drop everything
+    con.commit()
+    con.close()
+    srv = make_server(db, KEY, "127.0.0.1", 0)
+    srv.server_close()
+    con = sqlite3.connect(db)
+    assert con.execute("PRAGMA user_version").fetchone()[0] == 1
+    assert con.execute("SELECT name FROM sqlite_master WHERE name='marker'").fetchone()
+    con.close()
+
+
+def test_hello_name_is_the_given_name(tmp_path):
+    Store(tmp_path / "a.sqlite")
+    srv = make_server(tmp_path / "a.sqlite", KEY, "127.0.0.1", 0, name="desk")
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        assert get(srv, "/v1/hello").json()["name"] == "desk"
+    finally:
+        srv.shutdown()
+        srv.server_close()

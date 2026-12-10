@@ -23,7 +23,7 @@ def _candidates() -> list[str]:
 def _status(run) -> dict | None:
     for exe in _candidates():
         try:
-            r = run([exe, "status", "--json"], capture_output=True, text=True, timeout=TIMEOUT, check=False)
+            r = run([exe, "status", "--json"], capture_output=True, encoding="utf-8", errors="replace", timeout=TIMEOUT, check=False)
         except (OSError, subprocess.SubprocessError):
             continue
         if getattr(r, "returncode", 1) != 0:
@@ -49,6 +49,14 @@ def tailscale_ip(run=subprocess.run) -> str | None:
     data = _status(run)
     me = data.get("Self") if data else None
     return _v4(me.get("TailscaleIPs")) if isinstance(me, dict) else None
+
+
+def tailscale_hostname(run=subprocess.run) -> str | None:
+    """This device's name on the tailnet (``Self.HostName``)."""
+    data = _status(run)
+    me = data.get("Self") if data else None
+    name = me.get("HostName") if isinstance(me, dict) else None
+    return name if isinstance(name, str) and name else None
 
 
 def tailscale_peers(run=subprocess.run) -> list[dict]:

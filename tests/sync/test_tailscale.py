@@ -53,6 +53,19 @@ def test_link_json_mode(tmp_path, monkeypatch):
     assert [p.name for p in tmp_path.iterdir()] == ["link.json"]
 
 
+def test_tailscale_decodes_utf8_never_text_mode():
+    seen = {}
+
+    def run(*a, **k):
+        seen.update(k)
+        return subprocess.CompletedProcess(
+            a, 0, stdout=json.dumps({"Self": {"HostName": "李", "TailscaleIPs": ["100.1.2.3"]}}), stderr="")
+
+    from agentmon.sync.tailscale import tailscale_hostname
+    assert tailscale_hostname(run) == "李"
+    assert seen["encoding"] == "utf-8" and seen["errors"] == "replace" and "text" not in seen
+
+
 def test_link_load_missing(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTMON_CONFIG_DIR", str(tmp_path))
     got = LinkConfig.load()
