@@ -171,11 +171,15 @@ def build_view_model(q: Query, st, live_map: dict, tracker: LiveTracker, demo: b
         rng = getattr(st, "range", f.range)
         base = f.with_range(rng) if rng in RANGES else f
         total = q.session_count(replace(base, search="", accounts=None, models=None, projects=None))
+    projects = q.top(f, "project", limit=50)
+    split = q.project_split(f, now)
+    for p in projects:                      # the projects tab's split bars and its trend
+        p.update(split.get(p["key"]) or {"by_harness": {}, "trend": []})
     uid = getattr(st, "detail", None)
     return ViewModel(
         now=now, alltime=alltime, ring_items=ring, daily=q.daily(f, 385, now),
         models=q.model_series(f, st.view, now), live=q.live(live_map), quotas=quotas, accounts=accounts,
-        sessions=sessions, projects=q.top(f, "project", limit=50), devices=devices,
+        sessions=sessions, projects=projects, devices=devices,
         tokens_per_min=tracker.per_min, demo=demo, harnesses=_harnesses(q),
         sessions_matched=matched, sessions_total=total,
         detail=_detail(q, uid, live_map, accounts, devices) if uid else None,

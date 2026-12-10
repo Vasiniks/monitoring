@@ -495,8 +495,9 @@ class Query:
             if not 0 <= i < len(bins):
                 continue
             a = acc.setdefault(r["m"], {"series": [0.0] * len(bins), "tokens": 0, "sets": [set() for _ in bins]
-                                        if metric == "sessions" else None, "hs": {}})
+                                        if metric == "sessions" else None, "hs": {}, "cost": 0.0})
             a["tokens"] += r["t"] or 0
+            a["cost"] += r["c"] or 0
             a["hs"][r["hs"]] = a["hs"].get(r["hs"], 0) + (r["t"] or 0)
             if metric == "sessions":
                 a["sets"][i].add(r["uid"])
@@ -509,13 +510,34 @@ class Query:
                 total = float(len(set().union(*a["sets"])))
             else:
                 total = float(sum(a["series"]))
-            out.append({"model": m, "harness": max(a["hs"], key=a["hs"].get), "tokens": a["tokens"],
+            out.append({"model": m, "harness": max(a["hs"], key=a["hs"].get), "tokens": a["tokens"], "cost": a["cost"],
                         "value": total, "peak": max(a["series"]), "series": a["series"]})
         out.sort(key=lambda r: (-r["value"], -r["tokens"], r["model"]))
         grand = sum(r["value"] for r in out) or 1.0
         for r in out:
             r["share"] = r["value"] / grand
         return {"bins": bins, "rows": out}
+
+    def project_split(self, f: Filters, now: float | None = None) -> dict[str, dict]:
+        """Per project: ``by_harness``, its tokens in the range by harness, and ``trend``, its tokens per
+        local day over the last 14 days, the oldest first. The trend ignores the range."""
+        out: dict[str, dict] = {}
+        frm = "usage u JOIN sessions s ON s.uid=u.uid"
+        w, p = self._usage_where(f)
+        for r in self.conn.execute(
+                f"SELECT s.project, u.harness, sum({TOKENS_SQL}) FROM {frm} WHERE {w} GROUP BY 1,2", p):
+            if r[2]:
+                out.setdefault(r[0] or "unknown", {"by_harness": {}, "trend": [0.0] * 14})["by_harness"][r[1]] = r[2]
+        today = datetime.fromtimestamp(now if now is not None else time.time()).date()
+        lo = datetime.combine(today - timedelta(days=13), datetime.min.time()).timestamp()
+        w, p = self._usage_where(replace(f, since=None, until=None))
+        for r in self.conn.execute(
+                f"SELECT s.project, u.hour, sum({TOKENS_SQL}) FROM {frm} WHERE {w} AND u.hour >= ? GROUP BY 1,2",
+                p + [hour_of(lo) - 3600]):
+            i = 13 - (today - datetime.fromtimestamp(r[1]).date()).days
+            if 0 <= i < 14 and (r[0] or "unknown") in out:
+                out[r[0] or "unknown"]["trend"][i] += r[2] or 0
+        return out
 
     def devices(self, f: Filters, this_name: str | None = None, this_os: str | None = None) -> list[dict]:
         """This device first, then every row of the devices table. ``tokens`` follows the range."""

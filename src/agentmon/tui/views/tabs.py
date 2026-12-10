@@ -1,5 +1,5 @@
 """The tabs that list things, and the two overlays: sessions with a session's details, accounts,
-help and the toast.
+devices, models, projects, help and the toast.
 
 Each tab draws into the body: the rectangle between the filter bar and the key bar. Its rule is
 on the body's first row. From 48 rows of body (a terminal of 52) a table leaves the last five
@@ -14,15 +14,23 @@ The accounts tab is a grid of sections, three across and two down at the mockup'
 in a smaller terminal. The selected account has its name in the accent. With more accounts
 than sections, the grid shows the page the selected one is on.
 
+The devices tab is a table of the devices and the tokens of thirty days stacked by device,
+each device in a texture of its own. The models tab ranks the models and charts the first
+five to one scale. The projects tab is a treemap of the ten largest projects and a table of
+all of them, split by harness. On the three, the selected row is on bg1.
+
 Help dims the whole screen by one even veil and lists every key. The toast is a small box at
 the bottom right; the app takes it away again after a moment.
 
-Click targets: ``row:N`` on a session's row and on an account's section, and ``help:close``
-on the whole screen while help is open.
+Click targets: ``row:N`` on a session's row, an account's section, a model's row and a
+project's row, ``device:ID`` on a device's row, and ``help:close`` on the whole screen while
+help is open.
 
 Ported from mockups/v4/r6-fish/index.html: brailleBlit (lines 181-195), lbar (207-213),
 drawSessionsTab and drawSessionDetail (1250-1317), drawAccountsTab (1320-1352), helpOverlay
-(1996-2022) and drawToast (2024-2029). Not in the mockup: a session's models where it lists
+(1996-2022), drawToast (2024-2029), and stackCol, stackRow, drawDevicesTab, drawModelsTab,
+squarify and drawProjectsTab (249-275, 1353-1493). Not in the mockup: the selected row of the
+devices, models and projects, the devices' states and their link, more than three devices, a session's models where it lists
 made-up files, the selected account, the pages of the grid, the keys the mockup does not have,
 and everything about smaller terminals.
 """
@@ -31,19 +39,22 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from rich.cells import cell_len
 
-from ...query import fmt_cost, fmt_tokens, short_project
+from ...query import fmt_cost, fmt_metric, fmt_tokens, short_project
 from ..cells import Buffer, rule, truncate
 from ..layout import Rect
 from ..model import ViewModel
-from ..modelchart import short_model
+from ..modelchart import _HOW_MANY as HOW_MANY
+from ..modelchart import _short as short_day
+from ..modelchart import draw_model_charts, short_model
 from ..palette import C, harness_color
 from ..side import _half_bar as half_bar
 from ..side import quota_color, window_words
 from ..state import UiState
+from .dashboard import model_steps, unit_words
 
 TANK_ROWS = 5           # the rows a table leaves open above the key bar
 TANK_FROM = 48          # the body height from which it does: the mockup's 52 rows
@@ -54,6 +65,14 @@ BESIDE_MIN = 48         # the narrowest table that keeps the details beside it: 
 HELP_DIM = 0.66         # how far help sinks everything under it toward the ground
 HELP_W = 84
 MODEL_ROWS = 6          # the rows a session's details have for its models
+DEVICE_TEXTURES = "█▒░▓▚"   # one a device, going round: the devices are told apart by texture, not colour
+DEVICES_LINKED = "tailnet · pulled every 30 s · v filters by device"
+DEVICES_ALONE = "not linked · run mntr link"
+DEVICE_PLOT_MIN = 4     # the fewest rows the stacked days are drawn in
+DAYS = 30               # the days the devices' chart covers
+MODEL_CHARTS = 5        # the models that get a chart
+TREEMAP_ROWS = 18       # the treemap's height at the mockup's size
+TREEMAP_MOST = 10       # the projects it shows
 
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 _BR_BITS = ((0x01, 0x08), (0x02, 0x10), (0x04, 0x20), (0x40, 0x80))     # a braille cell's dots, by row and column
@@ -632,6 +651,452 @@ def draw_accounts(buf: Buffer, rect: Rect, vm: ViewModel, st: UiState) -> None:
         shown = f"account {last}" if last == start + 1 else f"accounts {start + 1}–{last}"
         _segs(buf, x0 + g["margin"], y0 + g["note"], [(f"{shown} of {n} · ", C["fg2"]), ("↑ ↓", C["fg0"], True),
                                                      (" for the others", C["fg2"])], maxw=w - 2 * g["margin"])
+
+
+# ── devices ──
+
+def _select_row(buf: Buffer, x: int, y: int, w: int) -> None:
+    """The selected row of a table: on bg1, with the accent at its left."""
+    buf.fill(x, y, w, 1, C["bg1"])
+    buf.set(x, y, "▌", C["accent"], C["bg1"])
+
+
+def _window(n: int, vis: int, sel: int) -> int:
+    """The first of the ``vis`` rows shown of ``n``, so that row ``sel`` is among them."""
+    return max(0, min(sel - vis + 1, n - vis)) if sel >= vis else 0
+
+
+def device_texture(i: int) -> str:
+    """The texture of the ``i``-th device: the five go round."""
+    return DEVICE_TEXTURES[i % len(DEVICE_TEXTURES)]
+
+
+def _device_ink(st: UiState, ident: str) -> str:
+    """Every device is fg1 and told apart by its texture; with a device filter on, the others sink to bg3."""
+    return C["fg1"] if st.device in ("all", ident) else C["bg3"]
+
+
+def _stack_col(buf: Buffer, x: int, yb: int, rows: int, parts: Sequence[tuple[float, str, str]]) -> None:
+    """A stacked column up from row ``yb``: ``parts`` are ``(rows, texture, colour)``, the lowest first."""
+    if sum(v for v, _, _ in parts) <= 0:
+        return
+    acc, prev = 0.0, 0
+    for v, tex, colour in parts:
+        acc += v
+        b = min(rows, _round(acc))
+        for r in range(prev, b):
+            buf.set(x, yb - r, tex, colour)
+        prev = max(prev, b)
+    if prev == 0:                                       # too little for a row: a line on the floor
+        buf.set(x, yb, "▁", max(parts, key=lambda p: p[0])[2])
+
+
+def draw_devices(buf: Buffer, rect: Rect, vm: ViewModel, st: UiState) -> None:
+    """The devices as a table, then the tokens of the last thirty days stacked by device.
+
+    A row is the device's texture, its name, its system, its state, how long ago it was last
+    pulled, its tokens and a bar of them against the largest. No address and no path is ever
+    written. ``unreachable`` is in warn, the other states in fg1. The selected row is on bg1;
+    the device the filter is on has its name in the accent, and the others sink to bg3. The
+    rule says how the devices are linked, or how to link them when this is the only one. A
+    click on a row answers ``device:ID``.
+    """
+    x0, y0, w, h = rect
+    if w < 24 or h < 1:
+        return
+    devices = vm.devices
+    n = len(devices)
+    m = 2 if w >= 60 else 1
+    x, width = x0 + m, w - 2 * m
+    linked = any(d.get("id") for d in devices)
+    rule(buf, x, y0, width, "devices", DEVICES_LINKED if linked else DEVICES_ALONE)
+    last = y0 + body_rows(h) - 1
+    hy, first = y0 + 2, y0 + 4
+    if hy > last or not n:
+        return
+
+    # the table: two rows a device while that leaves the chart its room, else one
+    wide = width >= 110
+    pitch = 2 if first + 2 * n + 2 + DEVICE_PLOT_MIN <= last else 1
+    vis = max(1, min(n, (last - first) // pitch + 1))
+    sel = min(max(0, st.sel), n - 1)
+    top = _window(n, vis, sel)
+    name_x = x + 5
+    os_x = x + 20 if width >= 72 else 0
+    state_x = x + 38 if os_x else x + 20
+    right = x + width - 1
+    tok_r = x + 88 if wide else right - 1
+    last_r = x + 70 if wide else (tok_r - 9 if width >= 56 else 0)
+    bar_x, bar_w = (x + 92, right - 4 - (x + 92)) if wide else (0, 0)
+    state_w = (last_r - 9 if last_r else tok_r - 8) - state_x
+    dim = C["fg2"]
+    buf.put(name_x, hy, "device", dim)
+    if os_x:
+        buf.put(os_x, hy, "system", dim)
+    if state_w >= 5:
+        buf.put(state_x, hy, "state", dim)
+    if last_r:
+        buf.put_right(last_r, hy, "last pull", dim)
+    buf.put_right(tok_r, hy, "tokens", dim)
+    most = max((d.get("tokens") or 0 for d in devices), default=0) or 1
+    running = {s.get("device") or "" for s in vm.live}
+    for k, d in enumerate(devices[top:top + vis]):
+        i, ry = top + k, first + k * pitch
+        ident = d.get("id") or ""
+        on = i == sel
+        bg = C["bg1"] if on else None
+        if on:
+            _select_row(buf, x, ry, width)
+        ink = _device_ink(st, ident)
+        for c in range(2):
+            buf.set(x + 2 + c, ry, device_texture(i), ink, bg)
+        buf.put(name_x, ry, str(d.get("name") or ident or "this device"), C["accent"] if st.device == ident else C["fg0"],
+                bg, bold=True, maxw=(os_x or state_x) - 1 - name_x)
+        if os_x:
+            buf.put(os_x, ry, str(d.get("os") or ""), dim, bg, maxw=state_x - 1 - os_x)
+        state = str(d.get("state") or "unreachable")
+        words = state + (" · running" if ident in running and state in ("this device", "synced") else "")
+        if state_w >= 5:
+            buf.put(state_x, ry, words, C["warn"] if state == "unreachable" else C["fg1"], bg, maxw=state_w)
+        if last_r:
+            ago = d.get("ago") or ("now" if not ident else _ago(d.get("last_pull"), vm.now))
+            buf.put_right(last_r, ry, str(ago), dim, bg)
+        buf.put_right(tok_r, ry, fmt_tokens(d.get("tokens") or 0), C["fg0"], bg, bold=True)
+        if bar_w > 0:
+            _lbar(buf, bar_x, ry, bar_w, (d.get("tokens") or 0) / most, ink)
+        buf.hit(x, ry, width, 1, f"device:{ident}")
+    table_end = first + (vis - 1) * pitch
+    buf.claim(x - 1, hy, width + 2, table_end - hy + 1)
+
+    # tokens per day, stacked by device
+    py = max(y0 + 14, table_end + 2) if pitch == 2 else table_end + 2
+    plot_top, base = py + 2, last - 2                   # under the plot: the axis, then its dates
+    plot_h = base - plot_top + 1
+    if plot_h < DEVICE_PLOT_MIN:
+        return
+    days = min(DAYS, max((len(d.get("daily") or ()) for d in devices), default=0))
+    legend_w = 22 if width >= 120 else 0
+    px, room = x + 2, width - 4 - legend_w
+    slot = min(5, room // max(1, days))
+    if days < 1 or slot < 1:
+        return
+    bar = slot - 1 if slot > 1 else 1
+    rule(buf, x, py, width, "tokens per day by device", f"last {days} days")
+    series = [list((d.get("daily") or ())[-days:]) for d in devices]
+    totals = [sum(s[i] or 0 for s in series) for i in range(days)]
+    scale = plot_h / (max(totals) * 1.04) if max(totals) > 0 else 0.0
+    today = datetime.fromtimestamp(vm.now).date()
+    for i in range(days):
+        parts = [((s[i] or 0) * scale, device_texture(j), _device_ink(st, devices[j].get("id") or ""))
+                 for j, s in enumerate(series)]
+        bx = px + i * slot
+        for c in range(bar):
+            _stack_col(buf, bx + c, base, plot_h, parts)
+        back = days - 1 - i
+        if back % 14 == 0 and slot >= 3:
+            label = "today" if not back else short_day(today - timedelta(days=back))
+            _centered(buf, bx + bar // 2 + cell_len(label) % 2, base + 2, label, C["accent"] if not back else dim, room)
+    for i in range(px, px + days * slot - (1 if slot > 1 else 0)):
+        buf.set(i, base + 1, "─", C["rule"])
+    if legend_w:
+        lx = px + days * slot + 4
+        for j, d in enumerate(reversed(devices)):       # as they are stacked: the top one first
+            ly, i = plot_top + 1 + j * 2, n - 1 - j
+            if ly > base:
+                break
+            ident = d.get("id") or ""
+            for c in range(2):
+                buf.set(lx + c, ly, device_texture(i), _device_ink(st, ident))
+            buf.put(lx + 3, ly, str(d.get("name") or ident), C["accent"] if st.device == ident else C["fg1"],
+                    bold=st.device == ident, maxw=x + width - lx - 3)
+    buf.claim(x - 1, plot_top, width + 2, base + 2 - plot_top + 1)
+
+
+# ── models ──
+
+def draw_models(buf: Buffer, rect: Rect, vm: ViewModel, st: UiState) -> None:
+    """The models ranked, then one chart each for the first five, all to one scale.
+
+    A row is its rank, the model, its harness (the colour on the swatch only), a bar of its
+    value against the largest, its tokens and its cost at list prices. The charts cover the
+    bins of the range, as the dashboard's do, and their rule says how many they are. The
+    selected row is on bg1 and the list scrolls to keep it in view. A click on a row answers
+    ``row:N``.
+    """
+    x0, y0, w, h = rect
+    if w < 24 or h < 1:
+        return
+    rows, bins = vm.models.get("rows") or [], vm.models.get("bins") or []
+    if st.harness != "all":
+        rows = model_steps(rows, st.harness)
+    n = len(rows)
+    m = 2 if w >= 60 else 1
+    x, width = x0 + m, w - 2 * m
+    rule(buf, x, y0, width, "models", f"ranked by {st.metric} · cost at list prices")
+    avail = body_rows(h)
+    last = y0 + avail - 1
+    hy, first = y0 + 2, y0 + 4
+    if hy > last:
+        return
+    if not n:
+        _centered(buf, x0 + w // 2, min(y0 + 7, last), "no model activity in range", C["fg1"], width)
+        return
+
+    charts = 0
+    for k in range(min(MODEL_CHARTS, n), 0, -1):        # the charts go before the list gets too short
+        if avail - 5 - (2 + 3 * k) >= min(n, 3) and width >= 60:
+            charts = k
+            break
+    vis = max(1, min(n, avail - 5 - (2 + 3 * charts) if charts else last - first + 1))
+    sel = min(max(0, st.sel), n - 1)
+    top = _window(n, vis, sel)
+
+    right = x + width - 1
+    cost_r = right - 4
+    tok_r = cost_r - 16 if width >= 56 else cost_r
+    model_x = x + 5
+    harness_x = x + 26 if width >= 100 else 0
+    bar_x = x + 40 if harness_x else 0
+    bar_w = tok_r - 9 - bar_x if bar_x else 0
+    model_w = (harness_x or tok_r - 8) - 1 - model_x
+    dim = C["fg2"]
+    buf.put(x + 2, hy, "#", dim)
+    buf.put(model_x, hy, "model", dim)
+    if harness_x:
+        buf.put(harness_x, hy, "harness", dim)
+    buf.put_right(tok_r, hy, "tokens", dim)
+    if tok_r != cost_r:
+        buf.put_right(cost_r, hy, "cost", dim)
+    most = max((r.get("value") or 0 for r in rows), default=0) or 1
+    for k, r in enumerate(rows[top:top + vis]):
+        i, ry = top + k, first + k
+        on = i == sel
+        bg = C["bg1"] if on else None
+        if on:
+            _select_row(buf, x, ry, width)
+        lead = i < 3
+        colour = r.get("color") or harness_color(r.get("harness"))
+        buf.put(x + 2, ry, str(i + 1), dim, bg, maxw=2)
+        buf.put(model_x, ry, short_model(r.get("model")), C["fg0"] if lead or on else C["fg1"], bg, bold=lead,
+                maxw=model_w)
+        if harness_x:
+            buf.set(harness_x, ry, "█", colour, bg)
+            buf.put(harness_x + 2, ry, str(r.get("harness") or ""), dim, bg, maxw=bar_x - harness_x - 3)
+        if bar_w > 0:
+            _lbar(buf, bar_x, ry, bar_w, (r.get("value") or 0) / most, colour)
+        buf.put_right(tok_r, ry, fmt_tokens(r.get("tokens") or 0), C["fg0"], bg)
+        if tok_r != cost_r:
+            buf.put_right(cost_r, ry, fmt_cost(r.get("cost") or 0), dim, bg)
+        buf.hit(x, ry, width, 1, f"row:{i}")
+    buf.claim(x - 1, hy, width + 2, first + vis - hy)
+    if not charts:
+        return
+
+    cy = first + vis + 1
+    if 15 + 2 + 3 * charts <= avail:                    # where the mockup has them, when the list ends above
+        cy = max(cy, y0 + 15)
+    shown = rows[:charts]
+    draw_model_charts(buf, x, cy, width, shown, bins, charts, False, unit=unit_words(st, bins),
+                      fmt=lambda v: fmt_metric(st.metric, v), now=vm.now)
+    hourly = len(bins) > 1 and bins[1] - bins[0] < 43200
+    note = [f"{len(bins)} {'hour' if hourly else 'day'}{'' if len(bins) == 1 else 's'}"]
+    if charts > 1:
+        note.append("one scale for " + HOW_MANY.get(charts, f"all {charts}"))
+    rule(buf, x, cy, width, f"{unit_words(st, bins)} · top {charts}", " · ".join(note))
+
+
+# ── projects ──
+
+def squarify(values: Sequence[float], x: float, y: float, w: float,
+             h: float) -> list[tuple[int, float, float, float, float]]:
+    """A squarified treemap of ``values`` in the rectangle: ``(index, x, y, w, h)`` each, areas as the values.
+
+    The values are taken in their order, which should be the largest first. One that is not
+    above zero gets no rectangle.
+    """
+    rest = [(i, float(v)) for i, v in enumerate(values) if v and v > 0]
+    total = sum(v for _, v in rest)
+    if not rest or w <= 0 or h <= 0:
+        return []
+    scale = w * h / total
+    out: list[tuple[int, float, float, float, float]] = []
+
+    def worst(row: list[tuple[int, float]], short: float) -> float:
+        side = sum(v * scale for _, v in row) / short
+        return max(max(side / (v * scale / side), (v * scale / side) / side) for _, v in row)
+
+    while rest:
+        short = max(min(w, h), 1e-9)
+        row, i = [rest[0]], 1
+        while i < len(rest) and worst([*row, rest[i]], short) <= worst(row, short):
+            row.append(rest[i])
+            i += 1
+        side = sum(v * scale for _, v in row) / short
+        if w >= h:                                      # a column at the left, as wide as the row is deep
+            yy = y
+            for k, v in row:
+                out.append((k, x, yy, side, v * scale / side))
+                yy += v * scale / side
+            x, w = x + side, w - side
+        else:
+            xx = x
+            for k, v in row:
+                out.append((k, xx, y, v * scale / side, side))
+                xx += v * scale / side
+            y, h = y + side, h - side
+        rest = rest[len(row):]
+    return out
+
+
+def project_trend(trend: Sequence[float] | None) -> str:
+    """The last seven days against the seven before, from fourteen days of tokens: ``▲ 12%``, ``▼ 5%``.
+
+    Nothing when there are not fourteen days, or no tokens in either week; ``▲ new`` when
+    only the last week has any.
+    """
+    if not trend or len(trend) < 14:
+        return ""
+    before, after = sum(trend[-14:-7]), sum(trend[-7:])
+    if before <= 0:
+        return "▲ new" if after > 0 else ""
+    change = (after - before) / before
+    return f"{'▲' if change >= 0 else '▼'} {_round(abs(change) * 100)}%"
+
+
+def _treemap(buf: Buffer, ax: int, ay: int, aw: int, ah: int, projects: list[dict]) -> None:
+    """The projects as cells of one neutral tone, in half rows: the name, the share, the trend.
+
+    A cell shows what it has room for: the name alone, then the share, then the trend. A
+    name too long is cut; a number that does not fit is left out, and a cell too small for
+    any text has none.
+    """
+    total = sum(p.get("tokens") or 0 for p in projects) or 1
+    tone = C["bg2"]
+    for k, rx, ry, rw, rh in squarify([p.get("tokens") or 0 for p in projects], 0, 0, aw, ah * 2):
+        p = projects[k]
+        x, x1 = ax + _round(rx), ax + _round(rx + rw) - 2
+        h0, h1 = _round(ry), _round(ry + rh) - 1        # half rows h0 .. h1 - 1: the gap is half a row
+        w = x1 - x + 1
+        if w < 2 or h1 - h0 < 1:
+            continue
+        for cy in range(h0 // 2, (h1 + 1) // 2):
+            up, low = h0 <= cy * 2 < h1, h0 <= cy * 2 + 1 < h1
+            if up and low:
+                buf.fill(x, ay + cy, w, 1, tone)
+            elif up or low:
+                for i in range(w):
+                    buf.set(x + i, ay + cy, "▀" if up else "▄", tone)
+        ty = ay + (h0 + 1) // 2                         # the first whole row
+        rows = (h1 - (h0 + h0 % 2)) // 2
+        room = w - 2
+        if rows < 1 or room < 4:
+            continue
+        buf.put(x + 1, ty + (1 if rows >= 3 else 0), truncate(short_project(p.get("key")), room), C["fg0"], tone, bold=True)
+        share = f"{_round((p.get('tokens') or 0) / total * 100)}%"
+        if rows >= 3 and cell_len(share) <= room:
+            buf.put(x + 1, ty + 2, share, C["fg1"], tone)
+        trend = project_trend(p.get("trend"))
+        if rows >= 4 and trend and cell_len(trend) <= room:
+            buf.put(x + 1, ty + 3, trend, C["fg2"], tone)
+
+
+def _split_row(buf: Buffer, x: int, y: int, w: int, parts: Sequence[tuple[float, str]]) -> None:
+    """A bar of ``parts`` (a fraction of ``w`` and a colour each), one after the other."""
+    acc, prev = 0.0, 0
+    for v, colour in parts:
+        acc += v * w
+        b = min(w, _round(acc))
+        for i in range(prev, b):
+            buf.set(x + i, y, "█", colour)
+        prev = max(prev, b)
+    if prev == 0 and parts and w > 0:                   # too little for a cell
+        buf.set(x, y, "▏", max(parts, key=lambda p: p[0])[1])
+
+
+def draw_projects(buf: Buffer, rect: Rect, vm: ViewModel, st: UiState) -> None:
+    """A treemap of the ten largest projects, then every project with its tokens split by harness.
+
+    In the treemap the area is the tokens, in one neutral tone; the trend is a word and not
+    a colour. A row of the table is the project, its tokens by harness as one bar against the
+    largest project, its tokens, its cost and when it was last active. Only the last part of
+    a project's path is written. The selected row is on bg1 and the list scrolls to keep it
+    in view. A click on a row answers ``row:N``.
+    """
+    x0, y0, w, h = rect
+    if w < 24 or h < 1:
+        return
+    projects = [p for p in vm.projects if (p.get("tokens") or 0) > 0]
+    n = len(vm.projects)
+    m = 2 if w >= 60 else 1
+    x, width = x0 + m, w - 2 * m
+    avail = body_rows(h)
+    last = y0 + avail - 1
+    if not n:
+        rule(buf, x, y0, width, "projects")
+        if y0 + 2 <= last:
+            _centered(buf, x0 + w // 2, min(y0 + 7, last), "no project activity in range", C["fg1"], width)
+        return
+
+    ah = min(TREEMAP_ROWS, (avail - 2) * TREEMAP_ROWS // 41) if projects else 0
+    ty = y0                                             # the table's rule
+    if ah >= 4 and width >= 40:
+        rule(buf, x, y0, width, "projects", "area = tokens · trend = last 7 days vs the 7 before")
+        largest = sorted(projects, key=lambda p: -(p.get("tokens") or 0))[:TREEMAP_MOST]
+        _treemap(buf, x + 1, y0 + 2, width, ah, largest)       # a cell ends a cell short: at the rule's end
+        buf.claim(x, y0 + 2, width, ah)
+        ty = y0 + 2 + ah + 2
+        rule(buf, x, ty, width, "split by harness")
+    else:
+        rule(buf, x, y0, width, "projects", "split by harness")
+    hy, first = ty + 2, ty + 4
+    if first > last:
+        return
+
+    right = x + width - 1
+    ago_r = right - 3 if width >= 100 else 0
+    cost_r = ago_r - 29 if ago_r else (right - 3 if width >= 56 else 0)
+    tok_r = cost_r - 14 if cost_r else right - 3
+    name_x = x + 2
+    name_w = 17 if width >= 80 else max(8, tok_r - 9 - name_x)
+    split_x = name_x + name_w + 1
+    split_w = tok_r - 15 - split_x if width >= 80 else 0
+    dim = C["fg2"]
+    buf.put(name_x, hy, "project", dim)
+    if split_w > 0:
+        buf.put(split_x, hy, "split", dim)
+    buf.put_right(tok_r, hy, "tokens", dim)
+    if cost_r:
+        buf.put_right(cost_r, hy, "cost", dim)
+    if ago_r:
+        buf.put_right(ago_r, hy, "last active", dim)
+    rows = vm.projects
+    pitch = 2 if (last - first) // 2 + 1 >= min(n, 3) else 1
+    vis = max(1, min(n, (last - first) // pitch + 1))
+    sel = min(max(0, st.sel), n - 1)
+    top = _window(n, vis, sel)
+    most = max((p.get("tokens") or 0 for p in rows), default=0) or 1
+    order = {hn: i for i, hn in enumerate(vm.harnesses)}
+    for k, p in enumerate(rows[top:top + vis]):
+        i, ry = top + k, first + k * pitch
+        on = i == sel
+        bg = C["bg1"] if on else None
+        if on:
+            _select_row(buf, x, ry, width)
+        lead = i < 3
+        buf.put(name_x, ry, short_project(p.get("key")), C["fg0"] if lead or on else C["fg1"], bg, bold=lead,
+                maxw=name_w)
+        if split_w > 0:
+            by = p.get("by_harness") or {p.get("harness"): p.get("tokens") or 0}
+            parts = [(v / most, harness_color(hn)) for hn, v in
+                     sorted(by.items(), key=lambda kv: (order.get(kv[0], len(order)), str(kv[0]))) if v > 0]
+            _split_row(buf, split_x, ry, split_w, parts)
+        buf.put_right(tok_r, ry, fmt_tokens(p.get("tokens") or 0), C["fg0"], bg)
+        if cost_r:
+            buf.put_right(cost_r, ry, fmt_cost(p.get("cost") or 0), dim, bg)
+        if ago_r:
+            buf.put_right(ago_r, ry, _ago(p.get("last"), vm.now), dim, bg)
+        buf.hit(x, ry, width, 1, f"row:{i}")
+    buf.claim(x - 1, hy, width + 2, first + (vis - 1) * pitch - hy + 1)
 
 
 # ── help ──

@@ -9,15 +9,22 @@ from __future__ import annotations
 from datetime import date, datetime
 
 from ...query import short_project
-from ..cells import Buffer, rule
+from ..cells import Buffer
 from ..layout import dashboard_layout
 from ..model import ViewModel
 from ..modelchart import short_model
-from ..palette import C
-from ..side import TABS, draw_filter_bar, draw_key_bar, draw_top_bar
-from ..state import ACCOUNTS, DASHBOARD, SESSIONS, UiState
+from ..side import draw_filter_bar, draw_key_bar, draw_top_bar
+from ..state import ACCOUNTS, DASHBOARD, DEVICES, MODELS, PROJECTS, SESSIONS, UiState
 from .dashboard import draw_dashboard, live_shown
-from .tabs import draw_accounts, draw_help, draw_sessions, draw_toast
+from .tabs import (
+    draw_accounts,
+    draw_devices,
+    draw_help,
+    draw_models,
+    draw_projects,
+    draw_sessions,
+    draw_toast,
+)
 
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 BODY_TOP = 3                # the row of a tab's rule: the two bars, then an empty row
@@ -93,15 +100,6 @@ def _clock(now: float) -> str:
     return datetime.fromtimestamp(now).strftime("%H:%M")
 
 
-def _placeholder(buf: Buffer, st: UiState) -> None:
-    x = 4 if buf.cols >= 100 else 2                     # the dashboard's margins, with no side column
-    w = buf.cols - 2 * x
-    if w < 8 or buf.rows < 7:
-        return
-    rule(buf, x, 3, w, TABS[st.tab])
-    buf.put(x, 5, "coming in the next task", C["fg2"], maxw=w)
-
-
 def draw_screen(buf: Buffer, vm: ViewModel, st: UiState, gs: str, hero_font: str, *,
                 flash: list[float] | None = None, grow: float = 1.0, status: str = "", toast: str = "") -> None:
     """Draw the screen for ``st`` into ``buf``: the top bar, the filter bar, the tab's view and the key bar.
@@ -126,8 +124,12 @@ def draw_screen(buf: Buffer, vm: ViewModel, st: UiState, gs: str, hero_font: str
         draw_sessions(buf, body, vm, st)
     elif st.tab == ACCOUNTS:
         draw_accounts(buf, body, vm, st)
-    else:
-        _placeholder(buf, st)
+    elif st.tab == DEVICES:
+        draw_devices(buf, body, vm, st)
+    elif st.tab == MODELS:
+        draw_models(buf, body, vm, st)
+    elif st.tab == PROJECTS:
+        draw_projects(buf, body, vm, st)
     if rows >= 3:
         rate = vm.tokens_per_min if vm.live else None   # with nothing live there is no rate to show
         draw_key_bar(buf, cols, rows - 1, st.tab, rate, st.input, input_hint(vm, st), filtered=st.filtered,

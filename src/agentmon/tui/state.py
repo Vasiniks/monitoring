@@ -31,7 +31,7 @@ from .inputline import InputLine
 from .side import METRICS, RANGES, TABS
 
 VIEWS = ("daily", "hourly")
-DASHBOARD, SESSIONS, ACCOUNTS = 0, 1, 2
+DASHBOARD, SESSIONS, ACCOUNTS, DEVICES, MODELS, PROJECTS = range(6)
 SEARCH_PROMPT = "/"
 
 _CHIP_FILTER = {"account": "accounts", "model": "models", "project": "projects"}

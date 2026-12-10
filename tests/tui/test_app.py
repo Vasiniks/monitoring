@@ -459,7 +459,7 @@ async def test_keys_change_the_state_and_the_frame(tmp_path):
 
         for i, k in enumerate("23456"):
             await pilot.press(k)
-            shows = ("── sessions ─", "tokens, all time", *["coming in the next task"] * 3)[i]
+            shows = ("── sessions ─", "tokens, all time", "── devices ─", "── models ─", "── projects ─")[i]
             assert app.st.tab == i + 1 and shows in canvas.text_dump()
         await pilot.press("tab")                                         # Textual's own tab binding does not take it
         assert app.st.tab == 0

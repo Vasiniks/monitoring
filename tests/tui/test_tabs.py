@@ -1,7 +1,9 @@
-"""The sessions and accounts tabs, a session's details, help, the toast, search, rename and paste."""
+"""The sessions, accounts, devices, models and projects tabs, a session's details, help, the toast,
+search, rename and paste."""
 
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import replace
 from datetime import date
@@ -23,18 +25,22 @@ from agentmon.tui.model import PRIVATE_FIELDS, SESSIONS_LISTED, peer_safe
 from agentmon.tui.palette import HARNESS, C, mix
 from agentmon.tui.side import reset_words
 from agentmon.tui.state import UiState, apply_action, apply_key, apply_paste
-from agentmon.tui.views import draw_screen, input_hint
+from agentmon.tui.views import draw_screen, input_hint, tab_rows
 from agentmon.tui.views.tabs import (
     accounts_grid,
     body_rows,
     braille_blit,
     draw_accounts,
+    draw_devices,
     draw_help,
+    draw_models,
+    draw_projects,
     draw_session_detail,
     draw_sessions,
     draw_toast,
     session_columns,
     sessions_note,
+    squarify,
 )
 
 
@@ -1123,3 +1129,102 @@ async def test_a_new_toast_takes_the_place_of_the_old_one(tmp_path, monkeypatch)
         app.vm.sessions[local]["resume"] = None                          # a harness with no resume command
         await pilot.press("y")
         assert "this session has no resume command" in canvas.text_dump()
+
+
+# ── devices, models, projects ──
+
+def _key(vm, st, key):
+    """``key`` pressed on ``st`` as the app does it: with the tab's selected row in the context."""
+    rows = tab_rows(vm, st.tab)
+    row = rows[min(st.sel, len(rows) - 1)] if rows else None
+    return apply_key(st, key, {"row": row[:2] if row else None, "rows": len(rows)})[0]
+
+
+def test_squarify_fills_rect():
+    rects = squarify([5, 3, 2], 0, 0, 100, 20)
+    assert abs(sum(w * h for _, x, y, w, h in rects) - 2000) < 60
+
+
+def test_devices_not_linked(vm_fixture):
+    vm_fixture.demo = False
+    vm_fixture.devices = [{"id": "", "name": "box", "os": "macOS", "state": "this device", "last_pull": None,
+                           "tokens": 5, "daily": [0] * 30}]
+    b = Buffer(180, 52)
+    draw_devices(b, (0, 2, 180, 49), vm_fixture, UiState(tab=3))
+    text = "\n".join("".join(b.get(x, y).ch for x in range(180)) for y in range(52))
+    assert "box" in text and "win-desk" not in text and "run mntr link" in text
+
+
+def test_devices_linked_lists_peers(vm_fixture):
+    vm_fixture.demo = False
+    vm_fixture.devices = [{"id": "", "name": "box", "os": "macOS", "state": "this device", "last_pull": None, "tokens": 5,
+                           "daily": [1] * 30},
+                          {"id": "d2", "name": "desk", "os": "Windows", "state": "asleep", "last_pull": 0, "tokens": 3,
+                           "daily": [1] * 30}]
+    b = Buffer(180, 52)
+    draw_devices(b, (0, 2, 180, 49), vm_fixture, UiState(tab=3))
+    text = "\n".join("".join(b.get(x, y).ch for x in range(180)) for y in range(52))
+    assert "desk" in text and "asleep" in text and "pulled every 30 s" in text
+
+
+def test_models_tab_one_scale(vm_fixture):
+    b = Buffer(180, 52)
+    draw_models(b, (0, 2, 180, 49), vm_fixture, UiState(tab=4))
+    assert "one scale for all five" in "\n".join("".join(b.get(x, y).ch for x in range(180)) for y in range(52))
+
+
+def test_enter_on_a_device_filters_by_it(vm_fixture):
+    st = _key(vm_fixture, UiState(tab=3), "enter")
+    assert st.device == "" and st.chips == ()                            # this device's id is ""
+    st = _key(vm_fixture, replace(st, sel=1), "enter")
+    assert st.device == vm_fixture.devices[1]["id"] == "win-desk" and st.chips == ()
+    text = text_of(screen(vm_with(st), st))
+    assert "device: win-desk ×" in text and "tailnet · pulled every 30 s · v filters by device" in text
+    assert _key(vm_fixture, st, "enter").device == "all"                 # again takes it off
+
+
+def test_enter_on_a_model_adds_its_chip(vm_fixture):
+    model = vm_fixture.models["rows"][1]["model"]
+    st = _key(vm_fixture, UiState(tab=4, sel=1), "enter")
+    assert st.chips == (("model", model),) and st.device == "all"
+    assert st.filters().models == frozenset({model})
+
+
+def test_enter_on_a_project_adds_its_chip(vm_fixture):
+    project = vm_fixture.projects[2]["key"]
+    st = _key(vm_fixture, UiState(tab=5, sel=2), "enter")
+    assert st.chips == (("project", project),) and st.device == "all"
+    assert st.filters().projects == frozenset({project})
+
+
+def test_one_project_fills_the_treemap(vm_fixture):
+    assert squarify([7], 2, 3, 40, 10) == [(0, 2, 3, 40, 10)]
+    vm_fixture.projects = vm_fixture.projects[:1]
+    b = Buffer(180, 52)
+    draw_projects(b, (0, 3, 180, 48), vm_fixture, UiState(tab=5))
+    text = text_of(b)
+    assert "textual-widgets" in text and "100%" in text and "/Users" not in text
+    assert all(b.get(x, y).bg == C["bg2"] for x in (4, 90, 176) for y in (6, 14, 21))      # one cell, the whole area
+
+
+def test_a_cell_too_small_for_its_text_has_none(vm_fixture):
+    vm_fixture.projects = [dict(vm_fixture.projects[0], key=f"~/code/project-{i:02d}", tokens=t)
+                           for i, t in enumerate([10 ** 9, *[10 ** 3] * 9])]
+    b = Buffer(180, 52)
+    draw_projects(b, (0, 3, 180, 48), vm_fixture, UiState(tab=5))
+    area = "\n".join(b.row_text(y) for y in range(5, 23))
+    assert "project-00" in area and "project-09" not in area
+
+
+def test_an_unreachable_device_is_in_warn(vm_fixture):
+    vm_fixture.devices[1]["state"] = "unreachable"
+    b = Buffer(180, 52)
+    draw_devices(b, (0, 3, 180, 48), vm_fixture, UiState(tab=3))
+    inks = {}
+    for y in range(52):
+        row = b.row_text(y)
+        for word in ("unreachable", "this device", "asleep"):
+            if word in row:
+                inks[word] = {b.get(x, y).fg for x in range(row.index(word), row.index(word) + len(word))}
+    assert inks == {"unreachable": {C["warn"]}, "this device": {C["fg1"]}, "asleep": {C["fg1"]}}
+    assert not re.search(r"\d+\.\d+\.\d+\.\d+|/Users|/home", text_of(b))                 # no address, no path
