@@ -105,6 +105,22 @@ Paths are the same on Windows under `%USERPROFILE%`.
   have cost"). Codex uses approximate OpenAI list prices. Override any price in the config.
 * Nothing leaves your machine. agentmon makes no network calls.
 
+## Linking devices
+
+Link your machines over Tailscale to see all their usage together. Each device runs `mntr serve`.
+
+```sh
+mntr link                # on the first device: create a key and print it
+mntr link 9pX2kT…        # on each other device: paste the key
+mntr devices             # list linked devices (e.g. win-desk, mac-mini)
+mntr pull                # pull now (mntr serve also pulls every 30 s)
+mntr unlink win-desk     # forget one device; `mntr unlink` removes the key and all pulled data
+mntr serve --install     # start mntr serve at login (--uninstall to stop)
+```
+
+`mntr link` offers to start `mntr serve` at login. What is shared: session titles, models, project names, branches, token counts and costs,
+read-only and only over your tailnet with the key. Prompts, file paths and account emails never leave the device.
+
 ## Configuration
 
 `agentmon config` creates and prints the path of `config.toml`:

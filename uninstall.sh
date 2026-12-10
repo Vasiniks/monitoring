@@ -16,6 +16,12 @@ if ! command -v uv >/dev/null 2>&1; then
     [ -x "$d/uv" ] && PATH="$d:$PATH" && break
   done
 fi
+# stop the start-at-login service first, while the command still exists
+if command -v mntr >/dev/null 2>&1; then
+  mntr serve --uninstall >/dev/null 2>&1 || true
+elif command -v agentmon >/dev/null 2>&1; then
+  agentmon serve --uninstall >/dev/null 2>&1 || true
+fi
 if command -v uv >/dev/null 2>&1 && uv tool list 2>/dev/null | grep -q '^agentmon '; then
   uv tool uninstall agentmon >/dev/null 2>&1
   say "removed the agentmon and mntr commands"

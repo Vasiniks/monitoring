@@ -14,11 +14,46 @@ def test_cli_link_prints_key_once(tmp_path, monkeypatch, capsys):
     assert out.count(key) == 1 and "mntr link " + key in out
 
 
-def test_link_asks_nothing_on_a_tty(monkeypatch, capsys):
+def _fake_service(monkeypatch):
+    calls = []
+    monkeypatch.setattr("agentmon.sync.service.install_service", lambda spec, *a, **k: calls.append(spec) or True)
+    monkeypatch.setattr("agentmon.sync.service.current_spec", lambda: {"name": "fake"})
+    return calls
+
+
+def test_link_asks_on_a_tty_and_installs_on_yes(monkeypatch, capsys):
+    calls = _fake_service(monkeypatch)
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    prompts = []
+    monkeypatch.setattr("builtins.input", lambda p="": prompts.append(p) or "")
+    assert main(["link"]) == 0
+    out = capsys.readouterr().out
+    assert prompts == ["Start mntr in the background at login? [Y/n] "] and len(calls) == 1
+    assert out.count(LinkConfig.load().key) == 1
+
+
+def test_link_tty_no_installs_nothing(monkeypatch):
+    calls = _fake_service(monkeypatch)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda *a: "n")
+    assert main(["link"]) == 0 and calls == []
+
+
+def test_link_without_a_tty_asks_nothing_and_says_how(monkeypatch, capsys):
+    calls = _fake_service(monkeypatch)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
     monkeypatch.setattr("builtins.input", lambda *a: (_ for _ in ()).throw(AssertionError("asked")))
     assert main(["link"]) == 0
-    assert "?" not in capsys.readouterr().out
+    assert "mntr serve --install" in capsys.readouterr().out and calls == []
+
+
+def test_unlink_removes_the_login_service(monkeypatch):
+    LinkConfig(key="kkkk", peers={}).save()
+    seen = []
+    monkeypatch.setattr("agentmon.sync.service.current_spec", lambda: {"name": "fake"})
+    monkeypatch.setattr("agentmon.sync.service.uninstall_service", lambda spec, *a, **k: seen.append(spec) or False)
+    monkeypatch.setattr("builtins.input", lambda *a: "y")
+    assert main(["unlink"]) == 0 and seen == [{"name": "fake"}]
 
 
 def test_link_key_discovers_and_pulls(monkeypatch, capsys):

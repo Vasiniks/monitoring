@@ -106,6 +106,12 @@ def cmd_tui(args) -> int:
 
 
 def cmd_serve(args) -> int:
+    if getattr(args, "install", False) or getattr(args, "uninstall", False):
+        from .sync import service
+        if args.install:
+            return 0 if service.install_service(service.current_spec()) else 1
+        service.uninstall_service(service.current_spec())
+        return 0
     import platform
     import signal
     import threading
@@ -187,8 +193,12 @@ def _os_name(v) -> str:
 
 
 def _remove_login_service() -> None:
-    """Hook for Task 17: `mntr unlink` (no device) calls this after removing link.json and the
-    peer rows. Task 17 replaces the body with removing the start-at-login service."""
+    """`mntr unlink` (no device) calls this after removing link.json and the peer rows."""
+    from .sync import service
+    try:
+        service.uninstall_service(service.current_spec())   # "not installed" is fine
+    except Exception:  # noqa: BLE001 - unlinking must not fail on a service problem
+        pass
 
 
 def _ago(ts) -> str:
@@ -208,13 +218,21 @@ def cmd_link(args) -> int:
 
     link = LinkConfig.load()
     if not args.key:
-        # Prints the key and the instructions only. It asks nothing, even on a TTY: Task 17 adds
-        # the "Start mntr in the background at login? [Y/n]" question and the install here.
         if not link.key:
             link.key = LinkConfig.new_key()
             link.save()
         print("Linked. On each other device, run:")
         print(f"  mntr link {link.key}")
+        if sys.stdin.isatty():
+            try:
+                ans = input("Start mntr in the background at login? [Y/n] ")
+            except EOFError:
+                ans = "n"
+            if ans.strip().lower() in ("", "y", "yes"):
+                from .sync import service
+                service.install_service(service.current_spec())
+        else:
+            print("To start mntr in the background at login, run `mntr serve --install`.")
         return 0
     key = args.key.strip()
     if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", key):
@@ -349,6 +367,8 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("serve", help="serve this device's usage read-only to peers on the tailnet")
     s.add_argument("--port", type=int, default=None, help="port (default: sync_port, 47100)")
     s.add_argument("--host", default=None, help="address to bind (default: this device's Tailscale IPv4)")
+    s.add_argument("--install", action="store_true", help="start mntr serve at login")
+    s.add_argument("--uninstall", action="store_true", help="stop starting mntr serve at login")
     s.set_defaults(func=cmd_serve)
     s = sub.add_parser("link", help="create a link key and print it, or pass a key to link to another device")
     s.add_argument("key", nargs="?", default=None)

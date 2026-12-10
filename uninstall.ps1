@@ -22,6 +22,9 @@ if (Get-Command uv -ErrorAction SilentlyContinue) {
     $installed = [bool]((uv tool list 2>$null) -match '^agentmon ')
 }
 if ($installed) {
+    # stop the start-at-login task first, while the command still exists
+    try { & mntr serve --uninstall *> $null } catch {}
+    $global:LASTEXITCODE = 0
     uv tool uninstall agentmon 2>$null | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "could not remove agentmon: close any window running agentmon or mntr and try again" }
     Say "removed the agentmon and mntr commands"
