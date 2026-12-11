@@ -71,6 +71,30 @@ def claude_dirs() -> list[Path]:
     return found
 
 
+def claude_rel_sid(rel: tuple[str, ...]) -> str | None:
+    """The session id of a transcript, from its path parts under ``projects/``, or None if it is none.
+
+    ``<project>/<sid>.jsonl`` is the session's own; ``<project>/<sid>/subagents/**/*.jsonl`` (workflow
+    subagents sit a few folders deeper) belong to session ``<sid>``.
+    """
+    if not rel or not rel[-1].endswith(".jsonl"):
+        return None
+    if len(rel) == 2:
+        return rel[1][: -len(".jsonl")] or None
+    if len(rel) >= 4 and rel[2] == "subagents":
+        return rel[1]
+    return None
+
+
+def claude_sid(path: Path) -> str | None:
+    """``claude_rel_sid`` for an absolute transcript path: the parts after its last ``projects`` folder."""
+    parts = path.parts
+    if "projects" not in parts:
+        return None
+    i = len(parts) - 1 - parts[::-1].index("projects")
+    return claude_rel_sid(tuple(parts[i + 1:]))
+
+
 def claude_account_files(config_dir_: Path) -> list[Path]:
     """Files that may hold ``oauthAccount`` (account uuid -> email/plan) for a config dir."""
     files: list[Path] = []

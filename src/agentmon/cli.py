@@ -25,6 +25,7 @@ def cmd_scan(args) -> int:
     store = Store()
     if args.reset:
         store.reset()
+        print("index reset: history whose source files are gone was dropped")
     last = [0.0]
 
     def progress(msg: str) -> None:
@@ -429,7 +430,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--demo", action="store_true", help="run the TUI on generated demo data")
     sub = p.add_subparsers(dest="cmd")
     s = sub.add_parser("scan", help="update the index and exit")
-    s.add_argument("--reset", action="store_true", help="rebuild the index from scratch")
+    s.add_argument("--reset", action="store_true", help="rebuild the index from scratch: this drops history whose transcripts are gone "
+                   "(Claude days that stats-cache.json still has come back, marked ≈)")
     s.add_argument("-v", "--verbose", action="store_true")
     s.set_defaults(func=cmd_scan)
     s = sub.add_parser("stats", help="print a summary without the TUI")

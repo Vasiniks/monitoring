@@ -9,7 +9,7 @@ from collections import deque
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 
-from ..query import RANGES, TOKENS_SQL, Query, _cube, _daily, _matrix, quota_split, short_project
+from ..query import EST_SQL, RANGES, TOKENS_SQL, Query, _cube, _daily, _matrix, quota_split, short_project
 from ..store import hour_of
 from .palette import HARNESS
 
@@ -51,6 +51,7 @@ class ViewModel:
     device_daily: dict = field(default_factory=dict)    # {day: {device id ("" is this machine): tokens}}
     pull_log: list = field(default_factory=list)        # the last PULL_LOG_MAX PullEvents, the newest last
     account_daily: dict = field(default_factory=dict)   # {device id: {day: {account key: tokens}}} in the range
+    estimated_daily: dict = field(default_factory=dict) # {day: estimated tokens} for the last 385 days (with the filters)
 
 
 @dataclass(frozen=True)
@@ -139,12 +140,12 @@ def _state_text(d: dict, now: float) -> str:
     return f"asleep · {_ago(t, now)}" if t else "asleep"
 
 
-def _device_tokens(q: Query, f, now: float) -> dict[str, tuple[int, int]]:
-    """Per device id: (today, all time) tokens under the filters other than the range and the devices."""
+def _device_tokens(q: Query, f, now: float) -> dict[str, tuple[int, int, int]]:
+    """Per device id: (today, all time, all time estimated) tokens under the filters other than the range and the devices."""
     w, p = q._usage_where(replace(f, since=None, until=None, devices=None))
     today = datetime.combine(datetime.fromtimestamp(now).date(), datetime.min.time()).timestamp()   # hours start here
-    return {r[0]: (int(r[1] or 0), int(r[2] or 0)) for r in q.conn.execute(
-        f"SELECT u.device, sum(CASE WHEN u.hour >= ? THEN {TOKENS_SQL} ELSE 0 END), sum({TOKENS_SQL}) "
+    return {r[0]: (int(r[1] or 0), int(r[2] or 0), int(r[3] or 0)) for r in q.conn.execute(
+        f"SELECT u.device, sum(CASE WHEN u.hour >= ? THEN {TOKENS_SQL} ELSE 0 END), sum({TOKENS_SQL}), {EST_SQL} "
         f"FROM usage u WHERE {w} GROUP BY u.device", [today] + p)}
 
 
@@ -160,11 +161,12 @@ def _device_rows(q: Query, f, devices: list[dict], matrix: list, now: float) -> 
     whole = sum(in_range.values())
     for d in devices:
         pid = d["id"]
-        today, alltime = tok.get(pid, (0, 0))
+        today, alltime, est_all = tok.get(pid, (0, 0, 0))
         rng = in_range.get(pid, 0)
         d["is_self"] = pid == ""
         d["state_text"] = _state_text(d, now)
         d["totals"] = {"today": today, "range": rng, "all": alltime}
+        d["estimated_all"] = est_all          # the part of totals["all"] that is estimated (from a stats file)
         d["share"] = rng / whole if whole else 0.0
         d["accounts"] = by_dev.get(pid, [])
 
@@ -328,8 +330,10 @@ def build_view_model(q: Query, st, live_map: dict, tracker: LiveTracker, demo: b
     ring = sorted(alltime["by_harness"].items(), key=lambda kv: -kv[1])
     accounts = q.accounts(f, now)
     totals = q.account_totals(f)
+    est_totals = q.account_estimated(f)
     for a in accounts:
         a["alltime"] = totals.get(a["key"], 0)
+        a["alltime_estimated"] = est_totals.get(a["key"], 0)
     quotas = []
     names = quota_names(accounts)
     for a in accounts:
@@ -367,4 +371,5 @@ def build_view_model(q: Query, st, live_map: dict, tracker: LiveTracker, demo: b
         detail=_detail(q, uid, live_map, accounts, devices) if uid else None,
         matrix=matrix, device_daily=_daily(cube, "device"),
         pull_log=list(pulls or ()), account_daily=_account_daily(cube),
+        estimated_daily=q.estimated_days(f, 385, now),
     )

@@ -16,6 +16,7 @@ RANGES = ["24h", "7d", "30d", "90d", "all"]
 RANGE_SECONDS = {"24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400, "90d": 90 * 86400}
 METRICS = ["tokens", "cost", "output", "sessions"]
 TOKENS_SQL = "(u.input+u.output+u.cache_read+u.cache_write)"
+EST_SQL = f"sum(CASE WHEN u.est=1 THEN {TOKENS_SQL} ELSE 0 END)"    # the tokens that are estimated (from stats files)
 
 
 @dataclass(frozen=True)
@@ -202,12 +203,12 @@ class Query:
         w, p = self._usage_where(f)
         r = self.conn.execute(
             f"SELECT count(DISTINCT u.uid) n, sum({TOKENS_SQL}) t, sum(u.cost) c, sum(u.output) o, "
-            f"sum(u.requests) q FROM usage u WHERE {w}",
+            f"sum(u.requests) q, {EST_SQL} e FROM usage u WHERE {w}",
             p,
         ).fetchone()
         return {
             "sessions": r["n"] or 0, "tokens": r["t"] or 0, "cost": r["c"] or 0.0,
-            "output": r["o"] or 0, "requests": r["q"] or 0,
+            "output": r["o"] or 0, "requests": r["q"] or 0, "estimated": r["e"] or 0,
         }
 
     def hourly(self, f: Filters) -> list[sqlite3.Row]:
@@ -329,7 +330,7 @@ class Query:
             r["account"]: dict(r)
             for r in self.conn.execute(
                 f"SELECT u.account, count(DISTINCT u.uid) n, sum({TOKENS_SQL}) t, sum(u.cost) c, "
-                f"sum(u.output) o FROM usage u WHERE {w} GROUP BY u.account",
+                f"sum(u.output) o, {EST_SQL} e FROM usage u WHERE {w} GROUP BY u.account",
                 p,
             )
         }
@@ -381,6 +382,7 @@ class Query:
                 "tokens": s.get("t") or 0,
                 "cost": s.get("c") or 0.0,
                 "output": s.get("o") or 0,
+                "estimated": s.get("e") or 0,
                 "last": last.get(k) or (quota or {}).get("last_used"),
                 "daily": daily.get(k, [0.0] * 31),
                 "last5h": five.get(k) or 0,
@@ -396,16 +398,39 @@ class Query:
         return {r[0]: int(r[1] or 0) for r in self.conn.execute(
             f"SELECT u.account, sum({TOKENS_SQL}) FROM usage u WHERE {w} GROUP BY u.account", p)}
 
+    def account_estimated(self, f: Filters) -> dict[str, int]:
+        """All-time estimated tokens per account key (the ``account_totals`` of the estimated rows only)."""
+        w, p = self._usage_where(replace(f, since=None, until=None, accounts=None))
+        return {r[0]: int(r[1] or 0) for r in self.conn.execute(
+            f"SELECT u.account, {EST_SQL} FROM usage u WHERE {w} AND u.est=1 GROUP BY u.account", p) if r[1]}
+
+    def estimated_days(self, f: Filters, days: int, now: float | None = None) -> dict[date, int]:
+        """Estimated tokens per local calendar day over the last ``days`` days; days with none are left out.
+        Like ``daily``, the range is ignored and the other filters are kept."""
+        today = datetime.fromtimestamp(now if now is not None else time.time()).date()
+        lo = datetime.combine(today - timedelta(days=days - 1), datetime.min.time()).timestamp() - 3600
+        w, p = self._usage_where(replace(f, since=None, until=None))
+        out: dict[date, int] = {}
+        for h, t in self.conn.execute(
+                f"SELECT u.hour, {EST_SQL} FROM usage u WHERE {w} AND u.est=1 AND u.hour >= ? GROUP BY u.hour",
+                p + [hour_of(lo)]):
+            if t:
+                d = datetime.fromtimestamp(h).date()
+                out[d] = out.get(d, 0) + int(t)
+        return out
+
     # ---- r6 views ---------------------------------------------------------
     def alltime(self, f: Filters) -> dict:
         """All-time token totals; ignores the range, respects the other filters."""
         w, p = self._usage_where(replace(f, since=None, until=None))
         rows = self.conn.execute(
-            f"SELECT u.harness h, sum({TOKENS_SQL}) t, min(u.hour) first FROM usage u WHERE {w} GROUP BY u.harness", p
+            f"SELECT u.harness h, sum({TOKENS_SQL}) t, min(u.hour) first, {EST_SQL} e FROM usage u WHERE {w} "
+            "GROUP BY u.harness", p
         ).fetchall()
         by = {r["h"]: r["t"] or 0 for r in rows}
         firsts = [r["first"] for r in rows if r["first"] is not None]
-        return {"tokens": sum(by.values()), "by_harness": by, "first": float(min(firsts)) if firsts else None}
+        return {"tokens": sum(by.values()), "by_harness": by, "first": float(min(firsts)) if firsts else None,
+                "estimated": sum(int(r["e"] or 0) for r in rows)}
 
     def _bucketed(self, f: Filters, lo: float, hi: float, step: str) -> tuple:
         """metric value per (key, bin start) for hours in [lo, hi); the range is ignored."""
@@ -545,8 +570,10 @@ class Query:
         """This device first, then every row of the devices table. ``tokens`` follows the range."""
         fd = replace(f, devices=None)
         w, p = self._usage_where(fd)
-        tot = {r[0]: r[1] or 0 for r in self.conn.execute(
-            f"SELECT u.device, sum({TOKENS_SQL}) FROM usage u WHERE {w} GROUP BY u.device", p)}
+        rows = self.conn.execute(
+            f"SELECT u.device, sum({TOKENS_SQL}), {EST_SQL} FROM usage u WHERE {w} GROUP BY u.device", p).fetchall()
+        tot = {r[0]: r[1] or 0 for r in rows}
+        est = {r[0]: int(r[2] or 0) for r in rows}
         now = time.time() if now is None else now
         today = datetime.fromtimestamp(now).date()
         wd, pd = self._usage_where(replace(fd, since=None, until=None))
@@ -561,11 +588,11 @@ class Query:
                 per_day.setdefault(r[0], [0.0] * 30)[i] += r[2] or 0
         os_name = {"Darwin": "macOS", "Windows": "Windows", "Linux": "Linux"}.get(platform.system(), platform.system())
         out = [{"id": "", "name": this_name or platform.node() or "this device", "os": this_os or os_name,
-                "state": "this device", "last_pull": None, "tokens": tot.get("", 0),
+                "state": "this device", "last_pull": None, "tokens": tot.get("", 0), "estimated": est.get("", 0),
                 "daily": per_day.get("", [0.0] * 30)}]
         for r in self.conn.execute("SELECT * FROM devices WHERE id != '' ORDER BY name, id"):
             out.append({"id": r["id"], "name": r["name"] or r["id"], "os": r["os"] or "", "state": r["state"] or "",
-                        "last_pull": r["last_pull"], "tokens": tot.get(r["id"], 0),
+                        "last_pull": r["last_pull"], "tokens": tot.get(r["id"], 0), "estimated": est.get(r["id"], 0),
                         "daily": per_day.get(r["id"], [0.0] * 30)})
         return out
 

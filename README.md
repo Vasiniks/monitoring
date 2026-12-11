@@ -134,8 +134,13 @@ Paths are the same on Windows under `%USERPROFILE%`.
   (`~/Library/Caches/agentmon`, `~/.cache/agentmon`, `%LOCALAPPDATA%\agentmon`).
   The first scan of a large history takes under a minute. After that, only bytes
   appended since the last scan are read, so refreshes (every 10s) take milliseconds.
-* Claude Code writes each streamed message several times; usage is de-duplicated on
-  `message.id + requestId` across all files, so resumed and forked sessions aren't double-counted.
+* **Claude tokens are counted the way Claude Code's own stats count them:** every transcript
+  line adds its usage, and a reply is written as several lines that repeat it. That is 2-3x the
+  tokens actually processed, mostly cache reads. Cost and request counts are counted once per
+  reply (de-duplicated on `message.id + requestId` across all files). Each line is read once, so
+  a rescan or a restart never counts it twice.
+* Claude Code deletes old transcripts. The index keeps its rows when a transcript goes, and days
+  whose transcripts are already gone are imported from its `stats-cache.json` and shown with `≈`.
 * **Cost:** OpenCode's own recorded cost is used as-is. Claude Code is shown at **API
   list prices** (subscriptions aren't billed per token, so treat it as "what this would
   have cost"). Codex uses approximate OpenAI list prices. Override any price in the config.

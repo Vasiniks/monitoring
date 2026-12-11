@@ -213,6 +213,8 @@ def _hero(buf: Buffer, L: dict, vm: ViewModel, st: UiState, font: str, flash, st
     elif st.device != "all":
         note.append("on " + _device_name(vm, st.device))
     note.append(_since(vm.alltime.get("first")))
+    if vm.alltime.get("estimated"):
+        note.append(f"incl. ≈{fmt_tokens(vm.alltime['estimated'])} estimated")
     rule(buf, lx, y, width, title, " · ".join(note))
     if scope and cell_len(title) <= width - 6:          # the whole title is there: its scope in its own colours
         sx = lx + 3 + len("all time · ")
@@ -248,7 +250,7 @@ def _strip(buf: Buffer, x: int, y: int, w: int, vm: ViewModel, st: UiState, frac
         off = st.device != "all" and not sel
         amount = _amount((d.get("totals") or {}).get("all"))
         name = (truncate(d.get("name") or ident or "this device", 12), C["accent"] if sel else C["fg2"] if off else C["fg0"], not off)
-        total = (" " + chips[ident], C["fg0"], True) if ident in chips else (" " + fmt_tokens(amount), C["fg2"] if off else C["fg1"])
+        total = (" " + chips[ident], C["fg0"], True) if ident in chips else (" " + ("≈" if d.get("estimated_all") else "") + fmt_tokens(amount), C["fg2"] if off else C["fg1"])
         labels = [[name, total], [name]]
         if d.get("is_self") and not i:
             labels.insert(0, [name, (" · this machine", C["fg2"]), total])

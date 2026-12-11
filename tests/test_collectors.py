@@ -41,7 +41,7 @@ def store(tmp_path):
     return Store(tmp_path / "idx.sqlite")
 
 
-def test_claude_dedupes_streamed_blocks_and_attributes_accounts(tmp_path, store):
+def test_claude_counts_every_line_once_per_reply_for_requests_and_attributes_accounts(tmp_path, store):
     cfg = tmp_path / ".claude"
     sid = "s1"
     f = cfg / "projects" / "-work-proj" / f"{sid}.jsonl"
@@ -62,11 +62,11 @@ def test_claude_dedupes_streamed_blocks_and_attributes_accounts(tmp_path, store)
     assert s["title"] == "Monitor TUI"
     assert s["first_prompt"] == "build the monitor"
     assert s["requests"] == 3  # m1 counted once
-    assert s["output"] == 100 + 50 + 1
+    assert s["output"] == 100 + 100 + 50 + 1  # tokens on every line
     assert s["project"] == "/work/proj"
     by_acct = dict(store.conn.execute("SELECT account, sum(output) FROM usage GROUP BY account").fetchall())
     # rows before the first owner record belong to the first owner
-    assert by_acct == {"claude:acct-A": 150, "claude:acct-B": 1}
+    assert by_acct == {"claude:acct-A": 250, "claude:acct-B": 1}
     assert s["cost"] > 0 and s["cost_source"] == "estimated"
 
 

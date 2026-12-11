@@ -19,7 +19,7 @@ from typing import Any, Iterable
 
 from . import paths
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions(
@@ -68,9 +68,11 @@ CREATE TABLE IF NOT EXISTS usage(
   requests INTEGER DEFAULT 0,
   device TEXT NOT NULL DEFAULT '',
   rev INTEGER NOT NULL DEFAULT 0,
+  est INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(uid, model, hour, account)
 );
 CREATE INDEX IF NOT EXISTS usage_rev ON usage(rev);
+CREATE INDEX IF NOT EXISTS usage_est ON usage(est) WHERE est=1;
 CREATE INDEX IF NOT EXISTS usage_hour ON usage(hour);
 CREATE TABLE IF NOT EXISTS files(
   path TEXT PRIMARY KEY,
@@ -121,7 +123,7 @@ _S_INT = ("requests", "prompts", "input", "output", "cache_read", "cache_write",
 _S_FLOAT = ("cost",)
 EXPORT_SESSION_COLUMNS = ("uid", "harness", "sid") + _S_STR + _S_NUM + _S_INT + _S_FLOAT
 _U_INT = ("input", "output", "cache_read", "cache_write", "reasoning", "requests")
-EXPORT_USAGE_COLUMNS = ("uid", "model", "hour", "harness", "account") + _U_INT + ("cost",)
+EXPORT_USAGE_COLUMNS = ("uid", "model", "hour", "harness", "account") + _U_INT + ("cost", "est")
 EXPORT_ACCOUNT_COLUMNS = ("key", "harness", "plan", "quota", "updated")
 _QUOTA_MAX = 16 * 1024
 _DEVICE_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,64}\Z")   # \Z, not $: "abc\n" must not match
@@ -174,19 +176,49 @@ class Store:
 
     def _migrate(self) -> None:
         cur = self.conn.execute("PRAGMA user_version").fetchone()[0]
-        if cur != SCHEMA_VERSION:
-            # The index is a cache: on schema change just rebuild it.
+        if cur == SCHEMA_VERSION or cur > SCHEMA_VERSION:
+            # A newer index than this build knows is opened as it is, never rebuilt: history is not a cache.
+            self.conn.executescript(SCHEMA)
+            if self.get_meta("epoch") is None:
+                self.set_meta("epoch", uuid.uuid4().hex)
+                self.conn.commit()
+        elif cur == 4:
+            self._upgrade_4_to_5()
+        else:
+            # Older than any layout this build can carry forward (and a new file, version 0): start clean.
             for t in ("sessions", "usage", "files", "accounts", "seen", "meta", "devices"):
                 self.conn.execute(f"DROP TABLE IF EXISTS {t}")
             self.conn.executescript(SCHEMA)
             self.conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             self.set_meta("epoch", uuid.uuid4().hex)
             self.conn.commit()
-        else:
-            self.conn.executescript(SCHEMA)
-            if self.get_meta("epoch") is None:
-                self.set_meta("epoch", uuid.uuid4().hex)
-                self.conn.commit()
+
+    def _upgrade_4_to_5(self) -> None:
+        """Keep every row. Version 5 adds ``usage.est`` and counts Claude tokens on every transcript line.
+
+        The tokens of a Claude session whose transcripts are all still on disk are zeroed and its files
+        forgotten, so the next scan reads them again and counts every line (cost, requests and the
+        ``seen`` keys stay, so those are not counted twice). A session whose transcripts are partly or
+        wholly gone keeps what it has: usage rows are never deleted for lack of a source file.
+        """
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(usage)")}
+        if "est" not in cols:
+            self.conn.execute("ALTER TABLE usage ADD COLUMN est INTEGER NOT NULL DEFAULT 0")
+        self.conn.executescript(SCHEMA)
+        by_sid: dict[str, list[str]] = {}
+        for (path,) in self.conn.execute("SELECT path FROM files WHERE path LIKE '%.jsonl'").fetchall():
+            sid = paths.claude_sid(Path(path))
+            if sid:
+                by_sid.setdefault(sid, []).append(path)
+        for sid, files in by_sid.items():
+            if not all(os.path.exists(f) for f in files):
+                continue
+            self.conn.execute(
+                "UPDATE usage SET input=0, output=0, cache_read=0, cache_write=0, reasoning=0, rev=? "
+                "WHERE uid=? AND device='' AND est=0", (self.next_rev(), f"claude:{sid}"))
+            self.conn.executemany("DELETE FROM files WHERE path=?", [(f,) for f in files])
+        self.conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+        self.commit()
 
     def reader(self) -> sqlite3.Connection:
         """A separate read connection (for the UI thread)."""
@@ -353,6 +385,40 @@ class Store:
             ),
         )
 
+    def replace_estimated(self, uid_prefix: str, harness: str, desired: dict[tuple[str, str, int, str], int]) -> int:
+        """Make this device's estimated rows under ``uid_prefix`` equal ``desired``; return how many changed.
+
+        ``desired`` maps ``(uid, model, hour, account)`` to a token count, all of it kept in ``cache_read``
+        (the stats file has no split). A row that is no longer wanted is set to 0, never deleted, so
+        the change reaches the peers. Rows whose value is already right are left alone (no new rev).
+        """
+        n = len(uid_prefix)
+        have = {
+            (r[0], r[1], r[2], r[3]): (r[4], r[5])
+            for r in self.conn.execute(
+                "SELECT uid,model,hour,account,cache_read,input+output+cache_write+reasoning+requests "
+                "FROM usage WHERE est=1 AND device='' AND substr(uid,1,?)=?", (n, uid_prefix))
+        }
+        changed = 0
+        for key, tokens in desired.items():
+            cur = have.get(key)
+            if cur is not None and cur == (tokens, 0):
+                continue
+            uid, model, hour, account = key
+            self.conn.execute(
+                "INSERT INTO usage(uid,model,hour,harness,account,cache_read,rev,est) VALUES(?,?,?,?,?,?,?,1) "
+                "ON CONFLICT(uid,model,hour,account) DO UPDATE SET input=0, output=0, cache_read=excluded.cache_read, "
+                "cache_write=0, reasoning=0, cost=0, requests=0, est=1, rev=excluded.rev",
+                (uid, model, hour, harness, account, int(tokens), self.next_rev()))
+            changed += 1
+        for key, cur in have.items():
+            if key not in desired and cur != (0, 0):
+                self.conn.execute(
+                    "UPDATE usage SET input=0, output=0, cache_read=0, cache_write=0, reasoning=0, requests=0, "
+                    "cost=0, rev=? WHERE uid=? AND model=? AND hour=? AND account=?", (self.next_rev(),) + key)
+                changed += 1
+        return changed
+
     def clear_usage(self, uid: str) -> None:
         self.conn.execute("DELETE FROM usage WHERE uid=?", (uid,))
 
@@ -515,7 +581,7 @@ class Store:
             f"INSERT INTO sessions(uid,{','.join(scols)},device,rev) VALUES({','.join('?' * (len(scols) + 3))}) "
             f"ON CONFLICT(uid) DO UPDATE SET {','.join(f'{c}=excluded.{c}' for c in scols)}, device=excluded.device"
         )
-        ucols = ("harness",) + _U_INT + ("cost",)
+        ucols = ("harness",) + _U_INT + ("cost", "est")
         usage_sql = (
             f"INSERT INTO usage(uid,model,hour,account,{','.join(ucols)},device,rev) "
             f"VALUES({','.join('?' * (len(ucols) + 6))}) "
@@ -651,6 +717,8 @@ def _check_usage(r: dict) -> dict:
     for c in _U_INT:
         out[c] = _need(r, c, _is_int, True) or 0
     out["cost"] = _need(r, "cost", _is_num, True) or 0.0
+    est = _need(r, "est", _is_int, True) or 0     # a peer from before version 5 sends none: not estimated
+    out["est"] = 1 if est else 0
     return out
 
 
