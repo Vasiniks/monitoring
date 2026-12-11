@@ -868,7 +868,7 @@ async def test_data_on_the_ground_colour_stands_in_the_water(monkeypatch):
         assert dim[3].lower() in backgrounds(3) and ground[3].lower() not in backgrounds(3)
         swims = lambda: {(x, y) for y in range(52) for x in range(180) if canvas.water.get(x, y).ch != " "}
         mask = canvas.frame.open_mask()
-        assert all(mask[y][x] for x, y in swims())                               # nothing swims where help closed the water
+        assert swims() and all(mask[y][x] for x, y in swims())                   # the water is still there, in open cells
         await pilot.press("question_mark")
         assert canvas.ground == ground and backgrounds(3) == {ground[3].lower()} and swims()
 
@@ -893,3 +893,68 @@ async def test_the_water_follows_the_terminal_the_tab_and_the_batches(monkeypatc
         assert app.world is not world and (app.world.cols, app.world.rows) == (120, 40)
         assert (canvas.water.cols, canvas.water.rows) == (120, 40) and len(canvas.ground) == 40
         assert canvas.render_line(39).cell_length == 120
+
+
+async def test_help_dims_the_water_and_leaves_it_open(monkeypatch):
+    """R60: under help the tab's open cells stay open, and the fish show there dimmed by ``HELP_DIM``."""
+    from agentmon.tui.palette import mix
+    from agentmon.tui.views.tabs import HELP_DIM
+
+    monkeypatch.setenv("AGENTMON_MOTION", "still")
+    app = AgentMon(demo=True)
+    async with app.run_test(size=(180, 52)) as pilot:
+        await pilot.pause()
+        canvas, world = app.query_one(Canvas), app.world
+        tab_mask = canvas.frame.open_mask()
+        fish = lambda: {(x, y): canvas.water.get(x, y) for y in range(52) for x in range(180) if canvas.water.get(x, y).ch != " "}
+        lit = fish()
+        await pilot.press("question_mark")
+        assert app.st.help and app.world is world
+        frame, help_mask = canvas.frame, canvas.frame.open_mask()
+        box = lambda x, y: 48 <= x < 132 and 4 <= y < 48
+        outside = [(x, y) for y in range(52) for x in range(180) if tab_mask[y][x] and not box(x, y)]
+        assert len(outside) > 1000 and all(help_mask[y][x] and not frame.claimed(x, y) for x, y in outside)
+        assert all(frame.claimed(x, y) for y in range(4, 48) for x in range(48, 132))            # only the box is help's
+        dim = fish()
+        assert dim.keys() == lit.keys() and len([k for k in dim if not box(*k)]) > 60            # the same fish
+        assert all(dim[k].ch == lit[k].ch and dim[k].fg == mix(lit[k].fg, C["bg0"], HELP_DIM) for k in lit)
+        for (x, y), cell in dim.items():                                                         # on show beside the box,
+            strip = canvas.render_line(y)                                                        # covered under it
+            shown = strip.crop(x, x + 1)
+            seg = next(iter(shown))
+            if box(x, y):
+                assert seg.text == frame.get(x, y).ch and seg.style.bgcolor.name == C["bg1"].lower()
+            else:
+                assert (seg.text, seg.style.color.name) == (cell.ch, cell.fg.lower()), (x, y)
+        await pilot.press("question_mark")
+        assert fish() == lit and canvas.frame.open_mask() == tab_mask
+
+
+async def test_a_data_frame_that_moves_no_open_cell_leaves_the_mask_alone(monkeypatch):
+    monkeypatch.delenv("AGENTMON_MOTION", raising=False)
+    app = AgentMon(demo=True)
+    async with app.run_test(size=(180, 52)) as pilot:
+        await pilot.pause()
+        app._water_timer.stop()
+        canvas, world, mask = app.query_one(Canvas), app.world, app._open
+        calls, built = [], []
+        set_open, open_mask = world.set_open, Buffer.open_mask
+        world.set_open = lambda m: (calls.append(1), set_open(m))[1]
+        monkeypatch.setattr(Buffer, "open_mask", lambda self: (built.append(1), open_mask(self))[1])
+        app._draw()                                                              # a motion-only draw: the same frame
+        assert app._open is mask and calls == [] and built == []                 # the mask is not even built
+        app.vm.alltime["tokens"] += 10 ** 9                                      # other digits in the number's block
+        app._draw()
+        same = open_mask(canvas.frame) == mask                                   # the water is told only if a cell moved
+        assert (app._open is mask) == same and len(calls) == (0 if same else 1) and app._open == open_mask(canvas.frame)
+        calls.clear()
+        await pilot.press("2")                                                   # another tab: other open cells
+        tab = app._open
+        assert tab is not mask and tab != mask and calls == [1] and tab == open_mask(canvas.frame)
+        await pilot.press("question_mark")                                       # help lies over the water: the same cells
+        assert app._open is tab and calls == [1] and tab == open_mask(canvas.frame)
+        built.clear()
+        app._draw()                                                              # a frame under help: built once, for the
+        assert app._open is tab and calls == [1] and built == [1]                # hold, and the water is not told
+        await pilot.press("question_mark")
+        assert app._open is tab and calls == [1]

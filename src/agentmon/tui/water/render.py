@@ -16,6 +16,9 @@ phases a beat, 32 yaws around a turn, and a few steps of tail swing, pitch and l
 Per cell, the nearest thing takes the foreground; the water is the background, or the next thing behind
 when the two fill the cell between them. Only the cells that differ from the frame before are written,
 and ``draw_water`` returns their rows.
+
+A frame is drawn 15 times a second, so it makes as few containers as it can: what lies in a cell is one
+integer, the two cell tables swap from frame to frame, and the lists a shape is stamped with are kept.
 """
 
 from __future__ import annotations
@@ -358,16 +361,18 @@ def fish_sprite(cache: SpriteCache, plan: str, length: float, phase: int, yaw: i
 
 # ── the frame ──
 
-_CLASS: dict[tuple[str, int], int] = {}     # (token colour, strength in 40ths) -> a number; things of one class merge
+_CLASS: dict[str, dict[int, int]] = {}      # token colour -> strength in 40ths -> a number; things of one class merge
 _CLASSES: list[tuple[str, int]] = []
 
 
 def _class(color: str, a40: int) -> int:
-    key = (color, a40)
-    n = _CLASS.get(key)
+    by = _CLASS.get(color)
+    if by is None:
+        by = _CLASS[color] = {}
+    n = by.get(a40)
     if n is None:
-        n = _CLASS[key] = len(_CLASSES)
-        _CLASSES.append(key)
+        n = by[a40] = len(_CLASSES)
+        _CLASSES.append((color, a40))
     return n
 
 
@@ -377,20 +382,43 @@ def _chars(gs: str) -> tuple[str, ...]:
     return tuple(mosaic_char(gs, b) for b in range(1 << (sx * sy)))
 
 
+def _depth(f) -> float:
+    return -f.z
+
+
+_FRAMES = ("a", "b", "t")
+_SHAPES = 2 * 3 * 2 * 8 + 3 * 8     # the school: far or near, three frames, two ways, 2 x 4 places; then the bubbles
+_OUTS_MAX = 60000
+
+
 class _Painter:
-    """What ``draw_water`` keeps for one water buffer between frames."""
+    """What ``draw_water`` keeps for one water buffer between frames.
+
+    What lies in a cell is a code, ``class << 8 | bits``: one thing's class and the pixels it lights.
+    A cell holding several things, far to near, is a tuple of codes. ``top`` is filled by stamping and
+    becomes ``prev`` for the next frame; the two tables swap, so a frame makes neither.
+    """
 
     def __init__(self) -> None:
         self.key: tuple | None = None
+        self.gs = ""
+        self.cols = self.rows = 0
         self.lit: tuple[str, ...] = ()              # the water per row, and the same under the dimming
         self.ground: tuple[str, ...] = ()
         self.dim = 0.0
-        self.shades: dict[tuple[int, int], str] = {}
-        self.prev: dict[int, tuple] = {}            # cell -> (what lay in it, what was written)
+        self.chars: tuple[str, ...] = ()
+        self.shades: dict[int, str] = {}            # class * rows + row -> its colour there
+        self.outs: dict[int, tuple[str, str, str]] = {}     # code * rows + row -> what such a cell shows
+        self.prev: dict[int, int | tuple] = {}      # cell -> what lay in it on the frame before
+        self.top: dict[int, int | tuple] = {}       # the same for the frame being drawn
+        self.hit_k: list[int] = []                  # the cells and pixels of the shape being stamped
+        self.hit_b: list[int] = []
         self.mask: list | None = None
         self.open = b""
+        self.opn = b""
+        self.shapes: list[Sprite | None] = [None] * _SHAPES
         self.grass_of: list | None = None
-        self.grass: dict[int, tuple] = {}
+        self.grass: list[list] = []                 # per tuft: [beat, base, sprite]
 
     def draw(self, buf: Buffer, world: World, open_mask: list[list[bool]], gs: str, dim: float) -> set[int]:
         cols, rows = buf.cols, buf.rows
@@ -398,73 +426,59 @@ class _Painter:
         changed: set[int] = set()
         if self.key != (cols, rows, gs, step):
             self.key = (cols, rows, gs, step)
+            self.gs, self.cols, self.rows = gs, cols, rows
             self.lit, self.ground, self.dim = _ground(rows, 0), _ground(rows, step), step / 100
-            self.shades, self.prev, self.grass_of = {}, {}, None
+            self.chars = _chars(gs)
+            self.shades, self.outs, self.grass_of = {}, {}, None
+            self.prev.clear()
+            self.shapes = [None] * _SHAPES
             for y in range(rows):
                 buf.fill(0, y, cols, 1, self.ground[y])
             changed = set(range(rows))
         if open_mask is not self.mask:
             self.mask = open_mask
             self.open = b"".join(bytes(row) for row in open_mask)
-        opn = self.open
-        if len(opn) != cols * rows or not cols:
-            opn = bytes(cols * rows)
-
-        top: dict[int, tuple] = {}                  # cell -> (class, bits) of each thing in it, far to near
-
-        def stamp(sprite: Sprite, ax: int, ay: int, color: str, alpha: float, lo: float, hi: float) -> None:
-            # A shape that is mostly behind the data would show as a stray sliver, so it fades instead:
-            # gone when only lo of it is in open water, full from hi.
-            vis, hits = 0, []
-            for dx, dy, bits, n in sprite[0]:
-                x = ax + dx
-                if 0 <= x < cols:
-                    y = ay + dy
-                    if 0 <= y < rows:
-                        k = y * cols + x
-                        if opn[k]:
-                            vis += n
-                            hits.append((k, bits))
-            if not vis:
-                return
-            s = (vis / sprite[1] - lo) / (hi - lo)
-            s = 1.0 if s >= 1 else _smooth(s) if s > 0 else 0.0
-            a40 = int(alpha * s * 40 + 0.5)
-            if s <= 0.02 or a40 <= 0:
-                return
-            cls = _class(color, a40)
-            for k, bits in hits:
-                cur = top.get(k)
-                top[k] = (cls, bits) if cur is None else cur + (cls, bits)
+        self.opn = self.open if cols and len(self.open) == cols * rows else bytes(cols * rows)
 
         W, H, t = world.w, world.h, world.t
-        cache = SPRITES
+        cache, shapes, stamp = SPRITES, self.shapes, self._stamp
         # far to near: the grass, the school, the bubbles, the fish
-        self._grass(world, gs, stamp)
+        self._grass(world, gs)
         for flock in world.flocks:
-            frames = MINNOW[1 if flock.near else 0]
-            alpha, name = (0.82, "near") if flock.near else (0.5, "far")
+            near = 1 if flock.near else 0
+            frames = MINNOW[near]
+            alpha, color = (0.82 if near else 0.5), world.color
             w, h, wt = len(frames["a"][0]), len(frames["a"]), len(frames["t"][0])
             for a in flock.members:
                 if 0.3 < a.flip < 0.7:
-                    fr, fw = "t", wt
+                    fr, fw = 2, wt
                 else:
-                    fr, fw = ("a" if _sin(a.ph) > 0 else "b"), w
+                    fr, fw = (0 if _sin(a.ph) > 0 else 1), w
                 x, y = _floor(a.x - fw / 2 + 0.5), _floor(a.y - h / 2 + 0.5)
                 if x > W or y > H or x + fw < 0 or y + h < 0:
                     continue
-                stamp(shape_sprite(cache, (name, fr), frames[fr], a.face < 0, x % 2, y % 4, gs),
-                      x // 2, y // 4, world.color, alpha, 0.8, 1.0)
+                flip = a.face < 0
+                ox, oy = x % 2, y % 4
+                i = (((near * 3 + fr) * 2 + flip) * 4 + oy) * 2 + ox
+                sprite = shapes[i]
+                if sprite is None:
+                    name = _FRAMES[fr]
+                    sprite = shapes[i] = shape_sprite(cache, ("near" if near else "far", name), frames[name], flip, ox, oy, gs)
+                stamp(sprite, x // 2, y // 4, color, alpha, 0.8, 1.0)
         for b in world.bubbles:
             rows_ = BUBBLE[b.s]
             w, h = len(rows_[0]), len(rows_)
             x, y = _floor(b.x - w / 2 + 0.5), _floor(b.y - h / 2 + 0.5)
             if x > W or y > H or x + w < 0 or y + h < 0:
                 continue
+            ox, oy = x % 2, y % 4
+            i = 96 + (b.s * 4 + oy) * 2 + ox
+            sprite = shapes[i]
+            if sprite is None:
+                sprite = shapes[i] = shape_sprite(cache, ("bubble", b.s), rows_, False, ox, oy, gs)
             fade = min(1.0, max(0.0, (1 - (t - b.t0) / b.life) / 0.4))
-            stamp(shape_sprite(cache, ("bubble", b.s), rows_, False, x % 2, y % 4, gs),
-                  x // 2, y // 4, world.bubble_color, (0.5 + 0.12 * b.s) * _smooth(fade), 0.8, 1.0)
-        for f in sorted(world.fish, key=lambda f: -f.z):
+            stamp(sprite, x // 2, y // 4, world.bubble_color, (0.5 + 0.12 * b.s) * _smooth(fade), 0.8, 1.0)
+        for f in sorted(world.fish, key=_depth):
             L = _floor(f.draw_length * 2 + 0.5) / 2
             ext = L * 0.75 + 3
             if f.x + ext < 0 or f.x - ext > W or f.y + ext < 0 or f.y - ext > H:
@@ -475,61 +489,114 @@ class _Painter:
                                  _floor(f.phi * 20 + 0.5), x % 2, y % 4, gs)
             stamp(sprite, x // 2, y // 4, f.color, 0.96 - 0.3 * f.z, 0.12, 0.36)
 
-        # Cells. The nearest thing in a cell is the foreground, with everything of its class. If the rest
-        # of the cell is all one other thing, that is the background; otherwise the water is.
-        prev, chars, ground, put = self.prev, _chars(gs), self.ground, buf.set
-        full = len(chars) - 1
-        new: dict[int, tuple] = {}
+        # Cells. Only those that hold something else than on the frame before are looked at, and only
+        # those that show something else are written. What is left in ``prev`` after that is gone.
+        prev, top, outs, out_of, put = self.prev, self.top, self.outs, self._out, buf.set
         for k, lay in top.items():
-            old = prev.get(k)
-            if old is not None and old[0] == lay:
-                new[k] = old
+            old = prev.pop(k, None)
+            if old == lay:
                 continue
-            y, x = divmod(k, cols)
-            if len(lay) == 2:
-                out = (chars[lay[1]], self._shade(lay[0], y), ground[y])
-            else:
-                cls, bits, covered, sec = lay[-2], 0, 0, -1
-                for i in range(len(lay) - 2, -1, -2):
-                    seen = lay[i + 1] & ~covered
-                    covered |= lay[i + 1]
-                    if lay[i] == cls:
-                        bits |= seen
-                    elif seen and sec < 0:
-                        sec = lay[i]
-                out = (chars[bits], self._shade(cls, y), self._shade(sec, y) if sec >= 0 and covered == full else ground[y])
-            new[k] = (lay, out)
-            if old is None or old[1] != out:
-                put(x, y, out[0], out[1], out[2])
-                changed.add(y)
-        blank = C["fg1"]                            # an emptied cell is as a fresh buffer has it, so a row of
-        for k in prev.keys() - top.keys():          # empty water stays one run of one style
-            y, x = divmod(k, cols)
-            put(x, y, " ", blank, ground[y])
+            y = k // cols
+            out = outs.get(lay * rows + y) if lay.__class__ is int else None
+            if out is None:
+                out = out_of(lay, y)
+            if old is not None:
+                was = outs.get(old * rows + y) if old.__class__ is int else None
+                if (was if was is not None else out_of(old, y)) == out:
+                    continue
+            put(k - y * cols, y, out[0], out[1], out[2])
             changed.add(y)
-        self.prev = new
+        if prev:
+            ground, blank = self.ground, C["fg1"]   # an emptied cell is as a fresh buffer has it, so a row of
+            for k in prev:                          # empty water stays one run of one style
+                y = k // cols
+                put(k - y * cols, y, " ", blank, ground[y])
+                changed.add(y)
+            prev.clear()
+        self.prev, self.top = top, prev
         return changed
+
+    def _stamp(self, sprite: Sprite, ax: int, ay: int, color: str, alpha: float, lo: float, hi: float) -> None:
+        """Lay a shape over what is in ``top``, its sprite placed in cell (ax, ay).
+
+        A shape that is mostly behind the data would show as a stray sliver, so it fades instead: gone
+        when only ``lo`` of it is in open water, full from ``hi``.
+        """
+        cols, rows, opn, hk, hb = self.cols, self.rows, self.opn, self.hit_k, self.hit_b
+        vis = 0
+        for dx, dy, bits, n in sprite[0]:
+            x = ax + dx
+            if 0 <= x < cols:
+                y = ay + dy
+                if 0 <= y < rows:
+                    k = y * cols + x
+                    if opn[k]:
+                        vis += n
+                        hk.append(k)
+                        hb.append(bits)
+        if not vis:
+            return
+        s = (vis / sprite[1] - lo) / (hi - lo)
+        s = 1.0 if s >= 1 else _smooth(s) if s > 0 else 0.0
+        a40 = int(alpha * s * 40 + 0.5)
+        if s > 0.02 and a40 > 0:
+            base, top = _class(color, a40) << 8, self.top
+            for k, bits in zip(hk, hb):
+                cur = top.get(k)
+                if cur is None:
+                    top[k] = base | bits
+                elif cur.__class__ is int:
+                    top[k] = (cur, base | bits)
+                else:
+                    top[k] = cur + (base | bits,)
+        hk.clear()
+        hb.clear()
+
+    def _out(self, lay: int | tuple, y: int) -> tuple[str, str, str]:
+        """What a cell in row ``y`` shows for what lies in it: the character, the foreground, the background.
+
+        The nearest thing is the foreground, with everything of its class. If the rest of the cell is
+        all one other thing, that is the background; otherwise the water is.
+        """
+        chars = self.chars
+        if lay.__class__ is int:
+            if len(self.outs) >= _OUTS_MAX:
+                self.outs.clear()
+            out = self.outs[lay * self.rows + y] = (chars[lay & 255], self._shade(lay >> 8, y), self.ground[y])
+            return out
+        cls, bits, covered, sec = lay[-1] >> 8, 0, 0, -1
+        for code in reversed(lay):
+            seen = code & 255 & ~covered
+            covered |= code & 255
+            if code >> 8 == cls:
+                bits |= seen
+            elif seen and sec < 0:
+                sec = code >> 8
+        return (chars[bits], self._shade(cls, y),
+                self._shade(sec, y) if sec >= 0 and covered == len(chars) - 1 else self.ground[y])
 
     def _shade(self, cls: int, y: int) -> str:
         """A class's colour in row ``y``: its token, toward that row's water by its strength."""
-        c = self.shades.get((cls, y))
+        key = cls * self.rows + y
+        c = self.shades.get(key)
         if c is None:
             color, a40 = _CLASSES[cls]
             c = mix(self.lit[y], color, a40 / 40)
             if self.dim:
                 c = mix(c, C["bg0"], self.dim)
-            self.shades[cls, y] = c
+            self.shades[key] = c
         return c
 
-    def _grass(self, world: World, gs: str, stamp) -> None:
+    def _grass(self, world: World, gs: str) -> None:
         """Seagrass along the bottom: tufts of blades that sway on a slow travelling wave, tips last."""
-        if self.grass_of is not world.grass:
-            self.grass_of, self.grass = world.grass, {}
-        base, t, kept = world.grass_base, world.t, self.grass
-        for i, tuft in enumerate(world.grass):
+        tufts = world.grass
+        if self.grass_of is not tufts:
+            self.grass_of, self.grass = tufts, [[None, None, None] for _ in tufts]
+        base, t, color, stamp = world.grass_base, world.t, world.color, self._stamp
+        for i, tuft in enumerate(tufts):
             beat = _floor(t * GRASS_FPS + i * 0.37)
-            got = kept.get(i)
-            if got is None or got[0] != (beat, base):
+            got = self.grass[i]
+            if got[0] != beat or got[1] != base:
                 tb = (beat - i * 0.37) / GRASS_FPS
                 r = _Raster(gs, tuft.x - 8, base - 16, tuft.x + 8, base)
                 for b in tuft.blades:
@@ -538,9 +605,9 @@ class _Painter:
                         s = (y + 0.5) / h
                         x = tuft.x + b.dx + b.lean * s * s + reach * s ** 1.4 * _sin(tb * 0.9 * b.k - 2.2 * s + b.ph)
                         r.rect(x - 0.5, base - y - 1, x + 0.5, base - y)
-                got = kept[i] = ((beat, base), r.finish())
-            if got[1][1]:
-                stamp(got[1], 0, 0, world.color, tuft.a, 0.6, 1.0)
+                got[0], got[1], got[2] = beat, base, r.finish()
+            if got[2][1]:
+                stamp(got[2], 0, 0, color, tuft.a, 0.6, 1.0)
 
 
 _PAINTERS: WeakKeyDictionary[Buffer, _Painter] = WeakKeyDictionary()

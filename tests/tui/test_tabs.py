@@ -758,7 +758,13 @@ def test_help_is_the_mockups_box_with_every_key(vm_fixture):
         assert (now.ch, now.bold) == (was.ch, was.bold)
         assert (now.fg, now.bg) == (mix(was.fg, C["bg0"], 0.66), mix(was.bg, C["bg0"], 0.66)), (x, y)
     assert b.get(2, 0).fg != under.get(2, 0).fg and b.get(0, 51).bg == mix(C["bg1"], C["bg0"], 0.66)
-    assert all(b.claimed(x, y) for y in range(52) for x in range(180))  # nothing swims behind help
+    # R60: as the mockup's helpOverlay, only the box is help's own. The tab stays under it with its open cells open,
+    # so the dimmed water shows through. (This asserted before that the whole screen was claimed.)
+    assert all(b.claimed(x, y) for y in range(4, 48) for x in range(48, 132))
+    assert all(b.claimed(x, y) == under.claimed(x, y) for y in range(52) for x in range(180)
+               if not (4 <= y < 48 and 48 <= x < 132))
+    assert b.open_mask() == under.open_mask() and sum(map(sum, b.open_mask())) > 1500
+    assert not b.claimed(90, 49) and b.open_mask()[49][90] and b.open_mask()[48][90]    # the tank, right up to the box
     assert {b.hit_at(x, y) for x, y in ((0, 0), (15, 0), (90, 20), (179, 51))} == {"help:close"}
     vm_fixture.demo = False
     assert "Costs are estimates" in text_of(screen(vm_fixture, UiState(help=True))) and "made up" not in text_of(

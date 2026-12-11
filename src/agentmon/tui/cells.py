@@ -121,6 +121,7 @@ class Buffer:
         self._kind = bytearray(n)
         self._claim = bytearray(n)
         self._hits: list[tuple[int, int, int, int, str]] = []
+        self._held: list[list[bool]] | None = None      # the open mask, once an overlay holds it
 
     # ── writing ──
 
@@ -287,6 +288,8 @@ class Buffer:
         A cell is open when nothing claimed it and none of the eight cells around it holds
         a character other than a space.
         """
+        if self._held is not None:
+            return self._held
         cols, rows = self.cols, self.rows
         lanes = (1 << (8 * cols)) - 1
         # One row as one integer, a byte per cell: shifting by a byte moves it one cell sideways.
@@ -303,6 +306,28 @@ class Buffer:
                 closed |= spread[y + 1]
             mask.append([b == 0 for b in closed.to_bytes(cols, "little")])
         return mask
+
+    def hold_open(self) -> None:
+        """Keep the open mask as it is now: what is drawn from here on lies over the water.
+
+        An overlay calls this before it draws. The cells it writes are claimed, so they show
+        the overlay, but the water under and around it stays where it was: the mask the tab
+        left is the one ``open_mask`` gives from now on (the same list every time).
+        """
+        if self._held is None:
+            self._held = self.open_mask()
+
+    def same_open(self, other: Buffer | None) -> bool:
+        """Whether ``other`` has the same open mask as this buffer, without building either.
+
+        Never yes for two masks that differ. It may say no for two that are the same, as
+        when only one of the two holds its mask.
+        """
+        if other is None or other.cols != self.cols or other.rows != self.rows:
+            return False
+        if self._held is not None or other._held is not None:
+            return self._held == other._held
+        return self._kind == other._kind and self._claim == other._claim
 
     # ── click targets ──
 

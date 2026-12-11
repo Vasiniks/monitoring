@@ -1131,14 +1131,18 @@ def draw_help(buf: Buffer, vm: ViewModel) -> None:
 
     Every key is listed at every size. From 46 rows and 88 columns the box also says what
     the colours, the quota bars and the water mean, as the mockup's does; a smaller screen
-    keeps the keys, then loses the name on top, then the empty rows. The whole screen is
-    claimed and answers a click with ``help:close``.
+    keeps the keys, then loses the name on top, then the empty rows.
+
+    As the mockup's ``helpOverlay``: the tab stays under the veil, and only the box is help's
+    own. The open cells stay as the tab left them (``Buffer.hold_open``), so the water and what
+    swims in it show through, dimmed by the same ``HELP_DIM``, and pass behind the box. The
+    whole screen answers a click with ``help:close``.
     """
     cols, rows = buf.cols, buf.rows
     if cols < 1 or rows < 1:
         return
+    buf.hold_open()
     buf.dim(C["bg0"], HELP_DIM)
-    buf.claim(0, 0, cols, rows)
     buf.hit(0, 0, cols, rows, "help:close")
     w = min(HELP_W, cols - 4)
     if w < 24:

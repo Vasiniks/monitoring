@@ -114,6 +114,8 @@ class AgentMon(App):
         self._water_timer: Timer | None = None
         self._water_at = 0.0                            # when it was last moved on
         self._open: list[list[bool]] | None = None      # the open cells of the data frame on show
+        self._open_of: Buffer | None = None             # the frame they were last checked against
+        self._ground_key: tuple | None = None           # the rows and the dimming the canvas's ground is for
         self.toast = ""
         self._toast_timer: Timer | None = None
 
@@ -262,8 +264,16 @@ class AgentMon(App):
             if canvas.water is None or (canvas.water.cols, canvas.water.rows) != (cols, rows):
                 canvas.water = Buffer(cols, rows)
         world.quiet = 1.0 if self.st.tab == DASHBOARD else QUIET_SCHOOL
-        self._open = buf.open_mask()
-        world.set_open(self._open)
+        # Most data frames move no open cell: the clock, a digit that brightens, help over the tab.
+        # Then the mask is not built again and the water is not told: it keeps the list it has.
+        moved = False
+        if self._open is None or not buf.same_open(self._open_of):
+            mask = buf.open_mask()
+            if mask != self._open:                      # help holds the tab's mask: an equal one
+                self._open, moved = mask, True
+        self._open_of = buf
+        if moved or fresh:
+            world.set_open(self._open)
         if fresh or batches is not None:
             world.sync_sessions(vm.live, {} if fresh or self.still or batches is None else batches)
             world.set_rate(vm.tokens_per_min)
@@ -288,9 +298,9 @@ class AgentMon(App):
             return
         water = canvas.water
         dim = HELP_DIM if self.st.help else 0.0
-        ground = ground_colors(water.rows, dim)
-        if canvas.ground != ground:
-            canvas.ground = ground
+        if self._ground_key != (water.rows, dim):
+            self._ground_key = (water.rows, dim)
+            canvas.ground = ground_colors(water.rows, dim)
         canvas.water_rows_changed(draw_water(water, world, self._open, self.gs, dim))
 
     # ------------------------------------------------------------------ keys and clicks

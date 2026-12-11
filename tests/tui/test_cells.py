@@ -216,6 +216,39 @@ def test_open_mask_edges_and_wide_chars():
 
 # ── hits ──
 
+def test_an_overlay_holds_the_open_mask():
+    b = Buffer(12, 6)
+    b.put(1, 1, "ab", C["fg0"])
+    under = b.open_mask()
+    b.hold_open()                                       # what is drawn from here on lies over the water
+    b.fill(4, 2, 6, 3, C["bg1"]); b.put(5, 3, "box", C["fg1"], C["bg1"])
+    assert b.open_mask() == under and b.open_mask()[3][5] and b.claimed(5, 3)
+    b.hold_open()                                       # a second overlay: the first hold stays
+    assert b.open_mask() == under
+    plain = Buffer(12, 6); plain.put(1, 1, "ab", C["fg0"]); plain.fill(4, 2, 6, 3, C["bg1"])
+    assert plain.open_mask() != under and not plain.open_mask()[3][5]
+
+
+def test_same_open_tells_whether_the_open_cells_moved():
+    def frame(clock: str, extra: bool = False) -> Buffer:
+        b = Buffer(20, 4)
+        b.put(1, 1, clock, C["fg0"])
+        if extra:
+            b.claim(10, 2, 3, 1)
+        return b
+
+    a = frame("12:00")
+    assert a.same_open(frame("12:01")) and a.open_mask() == frame("12:01").open_mask()   # other digits, the same cells
+    assert not a.same_open(frame("12:00", extra=True)) and not a.same_open(frame("2:00"))
+    assert not a.same_open(None) and not a.same_open(Buffer(20, 5)) and a.same_open(a)
+    held = frame("12:00"); held.hold_open(); held.fill(8, 0, 4, 4, C["bg1"])
+    again = frame("12:00"); again.hold_open(); again.fill(8, 0, 4, 4, C["bg1"])
+    assert held.same_open(again) and not held.same_open(a) and held.same_open(held)
+    other = frame("2:00"); other.hold_open(); other.fill(0, 0, 20, 4, C["bg1"])
+    cover = frame("12:00"); cover.hold_open(); cover.fill(0, 0, 20, 4, C["bg1"])
+    assert not other.same_open(cover) and other.open_mask() != cover.open_mask()         # held masks are compared as held
+
+
 def test_hit_at():
     b = Buffer(20, 10)
     assert b.hit_at(3, 3) is None
