@@ -75,8 +75,8 @@ from ..modelchart import short_model
 from ..motion import REST, Motion, unfold
 from ..palette import C, harness_color, mix
 from ..ring import draw_ring, pct_str
+from ..side import ACCOUNT_WIDE, _half_bar2, quota_tones, window_words     # one rule for every quota bar
 from ..side import _half_bar as half_bar
-from ..side import window_words
 from ..state import UiState
 from .dashboard import unit_words
 
@@ -91,8 +91,6 @@ HELP_W = 84
 MODEL_ROWS = 6          # the rows a session's details have for its models
 DEVICE_STEPS = (0.0, 0.42, 0.68)    # a device's tone: how far fg1 goes toward the ground. This machine is fg1
 STEPS = (None, ("fg0", 0.36), ("bg0", 0.36), ("bg0", 0.6), ("fg0", 0.62))   # the steps of one hue
-ELSEWHERE = 0.62        # the dim part of a two-tone quota bar: its colour this far toward bg2
-ACCOUNT_WIDE = 0.35     # a quota bar whose split is not known, among bars that have one: neither of their tones
 RINGS = ((24.0, 25, 13), (16.0, 17, 9), (12.0, 13, 7))   # a tab's ring: outer radius (octant pixels), cells, rows
 CARD_RING = (13.0, 14, 7)                                # a device card's
 DEVICES_LINKED = "pulled every 30 s"
@@ -187,17 +185,6 @@ def _lbar(buf: Buffer, x: int, y: int, w: int, frac: float, fg: str, track: str 
             buf.set(x + i, y, "━" if v == 2 else "╸", fg)
         elif track:
             buf.set(x + i, y, "─", track)
-
-
-def _half_bar2(buf: Buffer, x: int, y: int, w: int, here: float, used: float, lit: str, dim: str, track: str) -> None:
-    """A lower-half bar filled to ``used`` in two tones: the first ``here`` of the bar in ``lit``, the rest in
-    ``dim``. A cell has one colour, so the tones meet on a cell edge; the end keeps its half-cell tip,
-    which is lit too where all of the bar is."""
-    total = min(w * 2, max(0, _round(used * w * 2)))
-    a = total + 1 if here >= used else min(total, _round(here * w) * 2)
-    for i in range(w):
-        v = min(2, max(0, total - i * 2))
-        buf.set(x + i, y, "▖" if v == 1 else "▄", (lit if i * 2 < a else dim) if v else track)
 
 
 def _half_stack(buf: Buffer, x: int, y: int, w: int, parts: Sequence[tuple[float, str]], track: str | None = None) -> None:
@@ -447,8 +434,7 @@ def _pulse(buf: Buffer, x: int, y: int, w: int, h: int, motion: Motion, ident: s
 def _quota_tones(used: float) -> tuple[str, str]:
     """The two tones of a quota bar: what this machine used, and what was used elsewhere.
     The first is fg1 below 75%, warn from 75% and over from 90%."""
-    lit = C["over"] if used >= 90 else C["warn"] if used >= 75 else C["fg1"]
-    return lit, mix(lit, C["bg2"], ELSEWHERE)
+    return quota_tones(used)[:2]
 
 
 def account_windows(vm: ViewModel, a: dict, names: dict[str, str], device: str = "") -> list[dict]:

@@ -32,8 +32,8 @@ from agentmon.tui.modelchart import draw_model_charts
 from agentmon.tui.motion import OPENING_K, OVERLAY_MS, PULSE_MS, Motion, Roller, unfold
 from agentmon.tui.palette import HARNESS, C, mix
 from agentmon.tui.ring import draw_ring, ring_turns
-from agentmon.tui.side import (PULL_MS, RING_PX, TABS, device_tones, draw_device_panel, draw_filter_bar, draw_key_bar,
-                               draw_live, draw_quotas, key_items, quota_tones)
+from agentmon.tui.side import (ACCOUNT_WIDE, ELSEWHERE, PULL_MS, RING_PX, TABS, device_tones, draw_device_panel,
+                               draw_filter_bar, draw_key_bar, draw_live, draw_quotas, key_items, quota_tones)
 from agentmon.tui.state import DASHBOARD, UiState, apply_key, opened, pull_began, pulled
 from agentmon.tui.views import dashboard as dashboard_module
 from agentmon.tui.views import draw_screen
@@ -734,6 +734,86 @@ def test_a_quota_whose_split_is_not_known_is_one_tone_that_is_neither():
     fill = [b.get(i, y).fg for i in range(x, 2 + 42 - 5)]
     lit, dim, plain = quota_tones(88)
     assert set(fill[:20]) == {plain} and fill[-1] == C["bg2"] and plain == mix(C["warn"], C["bg2"], 0.35)
+
+
+def test_every_quota_bar_follows_one_rule_of_tones():
+    """The rule the accounts tab follows too (views/tabs.py draws its bars with these)."""
+    from agentmon.tui import side
+    from agentmon.tui.views import tabs
+    assert tabs._half_bar2 is side._half_bar2 and tabs.ACCOUNT_WIDE is ACCOUNT_WIDE and (ELSEWHERE, ACCOUNT_WIDE) == (0.62, 0.35)
+    assert tabs._quota_tones(88) == quota_tones(88)[:2] and tabs._quota_tones(11) == quota_tones(11)[:2]
+    lit, dim, plain = quota_tones(11)
+    assert plain not in (lit, dim) and len({lit, dim, plain, C["bg2"]}) == 4
+
+    def bar(here, **kw):                                                 # 11% of 22 cells: two cells and a half-cell tip
+        b, rows, _ = quota_text([quota("personal", "weekly", 11, here)], here="mac-mini", **kw)
+        y = next(i for i, row in enumerate(rows) if row.startswith("█ personal"))
+        assert text(b, y, 17, 21) == "▄▄▖▄"
+        return [b.get(x, y).fg for x in range(17, 21)], rows
+
+    assert bar(1.0)[0] == [lit, lit, lit, C["bg2"]]                      # all of it the device's: lit, its tip too
+    assert bar(0.0)[0] == [dim, dim, dim, C["bg2"]]                      # none of it: all elsewhere, its tip too
+    assert bar(0.5)[0] == [lit, dim, dim, C["bg2"]]
+    tones, rows = bar(None)                                              # not known: the one tone that is neither,
+    assert tones == [plain, plain, plain, C["bg2"]] and "from" not in "\n".join(rows)          # and nothing claimed
+    for frac in (0.0, 0.3, 1.0, None):                                   # and so at every step of the way up
+        for ms in range(0, 1000, 60):
+            b = Buffer(46, 12)
+            draw_quotas(b, 2, 0, 42, [quota("personal", "weekly", 88, frac)], now=NOW, here="mac-mini", motion=moving(ms, Roller()))
+            y = next(yy for yy in range(12) if text(b, yy, 2).startswith("█ personal"))
+            fill = [b.get(x, y).fg for x in range(17, 39) if b.get(x, y).fg != C["bg2"]]
+            w, e, n = quota_tones(88)
+            assert set(fill) <= ({n} if frac is None else {e} if frac == 0.0 else {w} if frac == 1.0 else {w, e}), (frac, ms)
+
+
+def test_a_bar_with_no_split_among_bars_that_have_one_is_named_in_the_rule():
+    mixed = [quota("personal", "weekly", 11, 1.0), quota("work", "5h window", 40, None)]
+    b, rows, _ = quota_text(mixed, here="mac-mini")
+    assert rows[0] == "── quotas " + "─" * 14 + " ▄ account-wide ──"      # what the one tone is: said where it is drawn
+    x = find(b, 0, "▄ account-wide")
+    assert b.get(x, 0).fg == quota_tones(0)[2] and inks(b, 0, "account-wide") == {"fg2"}
+    y = next(i for i, row in enumerate(rows) if row.startswith("█ work"))
+    assert {b.get(xx, y).fg for xx in range(17, 39)} == {quota_tones(40)[2], C["bg2"]}          # never the lit tone
+    b, rows, _ = quota_text([quota("work", "5h window", 40, None)], here="mac-mini")            # no split at all: the same
+    assert rows[0].endswith(" ▄ account-wide ──") and "from" not in "\n".join(rows)
+    b, rows, _ = quota_text(QUOTAS, here="mac-mini")                     # every bar split: the words alone
+    assert rows[0].endswith("─ account-wide ──") and "▄" not in rows[0]
+    b, rows, _ = quota_text([{k: v for k, v in q.items() if k != "colour"} for q in mixed], wide=True)
+    assert rows[0].endswith("─ account-wide ──") and "▄" not in rows[0]  # one device: full colour, nothing to name
+    assert "from" not in "\n".join(rows) and "this machine" not in "\n".join(rows)
+    y = next(i for i, row in enumerate(rows) if row.startswith("work"))
+    assert {b.get(xx, y).fg for xx in range(2, 44) if b.get(xx, y).ch in "▄▖"} == {C["fg2"], C["bg2"]}
+
+
+def test_the_quota_bars_light_the_share_of_the_device_in_scope(vm):
+    st = UiState(device="win-desk")
+    scoped = vm_with(st)
+    assert any(isinstance(q.get("by_device"), dict) and q["by_device"] for q in scoped.quotas)
+    for row, q in zip(quota_rows(scoped, "win-desk"), scoped.quotas):   # another device: its share of the window
+        known = isinstance(q["by_device"], dict) and isinstance(q["here_frac"], (int, float))
+        assert row["here_frac"] == (q["by_device"].get("win-desk", 0.0) if known else None)
+    assert [r["here_frac"] for r in quota_rows(scoped)] == [q["here_frac"] for q in scoped.quotas]    # this machine: as it was
+    b = screen(scoped, st)
+    top = row_of(b, "── quotas", 136)
+    hot = max(scoped.quotas, key=lambda q: q["used_pct"])
+    mine = min(88, int(88 * hot["by_device"].get("win-desk", 0.0) + 0.5))
+    assert text(b, top + 3, 136, 178).rstrip() == f"▄ ≈{mine} from win-desk   ▄ {88 - mine} elsewhere"
+    assert text(b, top + 5, 136, 178).rstrip() == "on win-desk"          # not this machine, and it does not say so
+    assert "macbook" not in "\n".join(text(b, y, 136, 178) for y in range(top, top + 12))
+    here = screen(vm_with(UiState(device="")), UiState(device=""))       # this machine in scope: as with no scope
+    assert text(here, top + 5, 136, 178).rstrip() == "on macbook · this machine"
+    assert [text(here, y, 136, 178) for y in range(top, top + 12)] == [text(screen(vm), y, 136, 178) for y in range(top, top + 12)]
+
+    old = copy.copy(scoped)                                              # no shares by device to read: nothing is claimed
+    old.quotas = [{k: v for k, v in q.items() if k != "by_device"} for q in scoped.quotas]
+    assert {r["here_frac"] for r in quota_rows(old, "win-desk")} == {None}
+    b = screen(old, st)
+    section = [text(b, y, 136, 178).rstrip() for y in range(top, top + 12)]
+    assert section[0].endswith(" ▄ account-wide ──") and "from" not in "\n".join(section) and "on win-desk" in section
+    away = copy.copy(scoped)                                             # an account the device in scope has no usage of
+    away.matrix = [m for m in scoped.matrix if not (m.account == "codex:plus" and m.device_id == "win-desk")]
+    rows = {r["account"]: r for r in quota_rows(away, "win-desk")}
+    assert rows["codex plus"]["on"] is False and rows["alex@"]["on"] is True and {r["on"] for r in quota_rows(away)} == {True}
 
 
 def test_quotas_with_one_device_are_one_tone_and_say_account_wide():

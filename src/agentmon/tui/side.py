@@ -88,8 +88,8 @@ _NAME_W = 11                                # an account's name in the quota row
 _WINDOW_MAX = 14                            # the widest the window column gets
 _DEVICE_W = 12                              # a device's name in the device rows, the filter bar and a live session's line
 _DEVICE_STEPS = (0.0, 0.42, 0.68)           # how far each device's tone goes from fg1 toward the ground
-_QUOTA_ELSEWHERE = 0.62                     # how far the part of a quota bar that came from elsewhere goes toward the track
-_QUOTA_UNSPLIT = 0.35                       # and a bar whose split is not known: neither tone
+ELSEWHERE = 0.62                            # the dim part of a two-tone quota bar: its colour this far toward the track
+ACCOUNT_WIDE = 0.35                         # a bar whose split is not known, among bars that have one: neither of their tones
 RING_PX = 8.0                               # the devices' ring: its outer radius in octant pixels. None is drawn smaller
 _RING_INNER = 4.0
 _RING_W, _RING_H = 8, 4                     # its box in cells
@@ -756,24 +756,27 @@ def _half_bar(buf: Buffer, x: int, y: int, w: int, frac: float, fg: str, track: 
 def _half_bar2(buf: Buffer, x: int, y: int, w: int, first: float, frac: float, fg: str, rest: str, track: str) -> None:
     """The same bar in two parts: filled to ``frac``, the first ``first`` of the width in ``fg`` and
     the rest of the fill in ``rest``. A cell has one foreground, so the two meet on a cell's
-    edge; the end of the bar keeps its half-cell tip."""
+    edge; the end of the bar keeps its half-cell tip, which is in ``fg`` too where all of the
+    fill is (and in ``rest`` where none of it is)."""
     total = min(w * 2, max(0, _round(frac * w * 2)))
-    mine = min(total, _round(first * w) * 2)
+    mine = total + 1 if first >= frac else min(total, _round(first * w) * 2)
     for i in range(w):
         v = min(2, max(0, total - i * 2))
         buf.set(x + i, y, "▖" if v == 1 else "▄", (fg if i * 2 < mine else rest) if v else track)
 
 
 def quota_tones(used_pct: float) -> tuple[str, str, str]:
-    """The tones of a quota bar that is split by device: what this machine used, what came from
-    elsewhere, and the one tone of a bar whose split is not known. The first is fg1 below 75%,
-    warn from 75%, over from 90%; the others are that colour sunk toward the track."""
+    """The tones of a quota bar that is split by device: what the device used, what came from
+    elsewhere, and the one tone of a bar whose split is not known (account-wide: neither of the
+    two, so it never reads as the device's own). The first is fg1 below 75%, warn from 75%,
+    over from 90%; the others are that colour sunk toward the track."""
     c = C["over"] if used_pct >= 90 else C["warn"] if used_pct >= 75 else C["fg1"]
-    return c, mix(c, C["bg2"], _QUOTA_ELSEWHERE), mix(c, C["bg2"], _QUOTA_UNSPLIT)
+    return c, mix(c, C["bg2"], ELSEWHERE), mix(c, C["bg2"], ACCOUNT_WIDE)
 
 
 def _here(q: dict) -> float | None:
-    """The part of a window's usage that came from this machine, 0..1, or ``None`` when that is not known."""
+    """The part of a window's usage that came from the device its bar is split for (``here_frac``), 0..1,
+    or ``None`` when that is not known."""
     f = q.get("here_frac")
     if not isinstance(f, (int, float)) or f != f:
         return None
@@ -803,7 +806,7 @@ def _headline(buf: Buffer, x: int, y: int, w: int, hot: dict, pct: str, now: flo
 
 def draw_quotas(buf: Buffer, x: int, y: int, w: int, quotas: list[dict], *, harness: str | None = None,
                 now: float | None = None, max_rows: int | None = None, wide: bool = False,
-                here: str | None = None, motion: Motion = REST) -> int:
+                here: str | None = None, this: bool = True, motion: Motion = REST) -> int:
     """The quota windows (``{account, window, used_pct, resets_at}``): a headline, then a bar per window.
 
     The headline is the single highest window: its percentage, account and window, and when
@@ -813,9 +816,12 @@ def draw_quotas(buf: Buffer, x: int, y: int, w: int, quotas: list[dict], *, harn
     column is as wide as its longest name, up to 14 cells, and the bars take what is left.
 
     A quota belongs to its account, not to a machine. ``wide`` says so in the rule:
-    ``account-wide``. ``here`` is this machine's name, given when other devices are linked: the
-    section is then device first (``_quotas_by_device``), with two-tone bars. Without it every
-    bar is one tone, as there is nothing to tell this machine's usage from.
+    ``account-wide``. ``here`` is the name of the device the bars are split for, given when
+    other devices are linked: this machine's, or (``this`` false) that of another device in
+    scope. The section is then device first (``_quotas_by_device``), with two-tone bars; where a
+    bar there has no split, the rule's ``account-wide`` carries that bar's one tone. Without
+    ``here`` every bar is one full colour and nothing is said of any device: there is nothing
+    to tell this machine's usage from.
 
     With no windows the section says so; ``harness`` is the harness filter, to name it.
     ``max_rows`` caps the rows: accounts that do not fit are counted in a last line. With
@@ -825,7 +831,10 @@ def draw_quotas(buf: Buffer, x: int, y: int, w: int, quotas: list[dict], *, harn
     room = _room(max_rows)
     if room < 1:
         return 0
-    rule(buf, x, y, w, "quotas", "account-wide" if wide or here else None, motion.rule())
+    note: str | list | None = "account-wide" if wide or here else None
+    if here and any(_here(q) is None for q in quotas):  # a bar with no split among bars of two tones: what its tone is
+        note = [("▄ ", quota_tones(0)[2]), ("account-wide", C["fg2"])]
+    rule(buf, x, y, w, "quotas", note, motion.rule())
     if room < 3:
         buf.claim(x, y, w, 1)
         return 1
@@ -844,7 +853,7 @@ def draw_quotas(buf: Buffer, x: int, y: int, w: int, quotas: list[dict], *, harn
     hot = max(quotas, key=_used)
     pct = f"{min(999, _round(motion.roll('quota', _used(hot), 380, 420)))}%"
     if here:
-        return _quotas_by_device(buf, x, y, w, quotas, hot, pct, here, room, now, motion)
+        return _quotas_by_device(buf, x, y, w, quotas, hot, pct, here, this, room, now, motion)
     _headline(buf, x, y + 2, w, hot, pct, now)
     buf.fade(x, y + 2, w, 1, motion.entrance(340, 300))
 
@@ -886,20 +895,23 @@ def draw_quotas(buf: Buffer, x: int, y: int, w: int, quotas: list[dict], *, harn
 
 
 def _quotas_by_device(buf: Buffer, x: int, y: int, w: int, quotas: list[dict], hot: dict, pct: str, here: str,
-                      room: int, now: float, motion: Motion) -> int:
+                      this: bool, room: int, now: float, motion: Motion) -> int:
     """The quota windows when other devices are linked, under the rule ``draw_quotas`` drew; returns the rows used.
 
-    A window is the account's, so its bar is in two tones: the lit part is what this machine
-    (``here``) used, the dim part what came from elsewhere, linked or not. That split is an
-    estimate, from the tokens the linked devices report for the window (a quota's
-    ``here_frac``), so the headline says ``≈``: ``▄ ≈52 from mac-mini   ▄ 36 elsewhere``, the two
-    adding up to the percentage above them. Where nothing was seen elsewhere it says that, not
-    that all of it came from here: a device that is not linked may have used the account too.
-    A window whose split is not known (``here_frac`` is ``None``) has a bar of one tone that is
-    neither, and claims nothing.
+    A window is the account's, so its bar is in two tones: the lit part is what the device
+    ``here`` used (this machine, or the device in scope), the dim part what came from elsewhere,
+    linked or not. That split is an estimate, from the tokens the linked devices report for the
+    window (a quota's ``here_frac``), so the headline says ``≈``:
+    ``▄ ≈52 from mac-mini   ▄ 36 elsewhere``, the two adding up to the percentage above them.
+    Where nothing was seen elsewhere it says that, not that all of it came from here: a device
+    that is not linked may have used the account too. A bar the device used none of is all dim,
+    one it used all of all lit, each with its half-cell tip. A window whose split is not known
+    (``here_frac`` is ``None``) has a bar of one tone that is neither, never the lit one, and
+    claims nothing.
 
-    The accounts on this machine come first, under ``on mac-mini · this machine``, then those
-    that are only on other devices (a quota's ``on`` is false). An account is its swatch
+    The accounts on the device come first, under ``on mac-mini · this machine`` (``on win-desk``
+    for another device in scope), then those that are only on other devices (a quota's ``on``
+    is false). An account is its swatch
     (``colour``) and its short name (``short``) on its first row; its windows follow without an
     empty row. Accounts that ``room`` rows do not hold are counted in a last line.
     """
@@ -954,7 +966,7 @@ def _quotas_by_device(buf: Buffer, x: int, y: int, w: int, quotas: list[dict], h
             ry += 1 if group is not None else 0
             group = off
             head: list[Seg] = ([("only on other devices", C["fg2"])] if off
-                               else [("on " + here, C["fg1"]), (" · this machine", C["fg2"])])
+                               else [("on " + here, C["fg1"]), (" · this machine" if this else "", C["fg2"])])
             _segs(buf, x, ry, _clip_segs(head, w))
             buf.fade(x, ry, w, 1, motion.entrance(400 + n * 45, 300))
             ry += 1

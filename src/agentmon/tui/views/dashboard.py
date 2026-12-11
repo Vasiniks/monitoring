@@ -153,24 +153,34 @@ def live_names(vm: ViewModel) -> dict[str, str]:
     return {a["key"]: names[a["key"]] for a in vm.accounts if count[a.get("harness")] > 1}
 
 
-def quota_rows(vm: ViewModel) -> list[dict]:
-    """The quota windows for the device-first section: each with its account's ``short`` name and
-    ``colour``, and ``on``, false for an account that this machine has no usage of in the range
-    while another device has. A window of an account with no usage on any device has no split to
-    show: its ``here_frac`` is ``None``, whatever was worked out for it."""
+def quota_rows(vm: ViewModel, device: str = "") -> list[dict]:
+    """The quota windows for the device-first section, split for ``device``: the id of the device
+    in scope, ``""`` for this machine.
+
+    Each has its account's ``short`` name and ``colour``, and ``on``, false for an account that
+    the device has no usage of in the range while another device has. ``here_frac`` is the
+    device's part of the window: this machine's as the view model has it, another device's from
+    the window's shares ``by_device`` (none of it where the device is not among them), and only
+    where this machine's is known too. It is ``None``, whatever was worked out, for a window
+    with no shares to read and for an account with no usage on any device: there is no split
+    to show, and its bar is account-wide."""
     names = quota_names(vm.accounts)
     key_of = {name: key for key, name in names.items()}
     colours = account_colours(vm.accounts)
     alltime = {a["key"]: a.get("alltime") or 0 for a in vm.accounts}
-    here = {m.account for m in vm.matrix if m.is_self and m.tokens > 0}
-    away = {m.account for m in vm.matrix if not m.is_self and m.tokens > 0}
+    here = {m.account for m in vm.matrix if m.device_id == device and m.tokens > 0}
+    away = {m.account for m in vm.matrix if m.device_id != device and m.tokens > 0}
     out = []
     for q in vm.quotas:
         key = key_of.get(q.get("account"))
-        row = {**q, "short": q.get("account"), "colour": colours.get(key, C["fg2"]), "on": not (key in away and key not in here)}
+        part = q.get("here_frac")
+        if device:
+            by = q.get("by_device")
+            part = by.get(device, 0.0) if isinstance(by, dict) and isinstance(part, (int, float)) else None
         if key not in here and key not in away and not alltime.get(key):
-            row["here_frac"] = None
-        out.append(row)
+            part = None
+        out.append({**q, "short": q.get("account"), "colour": colours.get(key, C["fg2"]),
+                    "on": not (key in away and key not in here), "here_frac": part})
     return out
 
 
@@ -328,13 +338,15 @@ def _side(buf: Buffer, rect: Rect, vm: ViewModel, st: UiState, gs: str, motion: 
     live = live_shown(vm, st)
     last = None if live or not vm.sessions else _newest(vm.sessions).get("title")
     selected = st.device if st.device != "all" else None
+    scope = selected or ""                              # the device the quota bars are split for: the one in scope
     chips, fresh = pull_chips(vm)
     sections = (
         (draw_live, (live,), {"harness": st.harness, "last": last, "now": vm.now, "accounts": live_names(vm),
                               "devices": vm.devices if several else None, "chips": chips,
                               "device": _device_name(vm, st.device) if several and selected is not None else None}),
-        (draw_quotas, (quota_rows(vm) if several else vm.quotas,),
-         {"harness": st.harness, "now": vm.now, "wide": True, "here": str(vm.devices[0].get("name") or "") if several else None}),
+        (draw_quotas, (quota_rows(vm, scope) if several else vm.quotas,),
+         {"harness": st.harness, "now": vm.now, "wide": True, "this": not scope,
+          "here": _device_name(vm, scope) if several else None}),
         (draw_device_panel, (vm.devices, vm.demo, gs),
          {"selected": selected, "pulling": st.pulling, "fresh": fresh, "chips": chips}),
     )
