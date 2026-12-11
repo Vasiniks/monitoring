@@ -42,15 +42,15 @@ def tab_rows(vm: ViewModel, tab: int) -> list[tuple[str, str, str]]:
     Sessions give ``session`` and the uid; accounts, devices, models and projects give the kind
     and key of the filter that ``enter`` sets. The dashboard lists no rows.
     """
-    if tab == 1:
+    if tab == SESSIONS:                                 # grouped by device, as the tab lists them (``model.by_device``)
         return [("session", s["uid"], str(s.get("title") or "")) for s in vm.sessions]
-    if tab == 2:
-        return [("account", a["key"], str(a.get("label") or a["key"])) for a in vm.accounts]
-    if tab == 3:
+    if tab == DEVICES:
         return [("device", d["id"], str(d.get("name") or d["id"])) for d in vm.devices]
-    if tab == 4:
+    if tab == ACCOUNTS:
+        return [("account", a["key"], str(a.get("label") or a["key"])) for a in vm.accounts]
+    if tab == MODELS:
         return [("model", r["model"], short_model(r["model"])) for r in vm.models.get("rows") or []]
-    if tab == 5:
+    if tab == PROJECTS:
         return [("project", p["key"], short_project(p["key"])) for p in vm.projects]
     return []
 
@@ -155,15 +155,15 @@ def draw_screen(buf: Buffer, vm: ViewModel, st: UiState, gs: str, hero_font: str
     if st.tab == DASHBOARD:
         draw_dashboard(buf, vm, st, gs, hero_font, flash=flash, grow=grow, status=status)
     elif st.tab == SESSIONS:
-        draw_sessions(buf, body, vm, st)
-    elif st.tab == ACCOUNTS:
-        draw_accounts(buf, body, vm, st)
+        draw_sessions(buf, body, vm, st, motion=motion)
     elif st.tab == DEVICES:
-        draw_devices(buf, body, vm, st)
+        draw_devices(buf, body, vm, st, gs, motion)
+    elif st.tab == ACCOUNTS:
+        draw_accounts(buf, body, vm, st, gs, motion)
     elif st.tab == MODELS:
-        draw_models(buf, body, vm, st)
+        draw_models(buf, body, vm, st, gs, motion)
     elif st.tab == PROJECTS:
-        draw_projects(buf, body, vm, st)
+        draw_projects(buf, body, vm, st, motion=motion)
     if rows >= 3:
         rate = vm.tokens_per_min if vm.live else None   # with nothing live there is no rate to show
         draw_key_bar(buf, cols, rows - 1, st.tab, rate, st.input, input_hint(vm, st), filtered=st.filtered,

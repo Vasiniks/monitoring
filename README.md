@@ -61,11 +61,14 @@ and uv stays installed.
 | Tab | |
 |---|---|
 | **1 dashboard** | the all-time total in big digits, a ring with each harness's share, a year of activity as a calendar (arrow keys pick a day, enter opens its sessions), the top models' tokens per day or per hour, and a side panel with the live sessions, the quotas and the linked devices |
-| **2 sessions** | every session from every harness and device in one list, newest first, live ones marked. Enter opens the details: tokens, models, activity and the exact **resume command** (`y` copies it). `/` searches |
-| **3 accounts** | your accounts, each with its plan, tokens, tokens per day and **quota meters**. Enter filters to an account, `e` gives it a name |
-| **4 devices** | this device and the linked ones: state, last pull, tokens, and tokens per day by device. Enter filters to a device, `p` pulls now |
-| **5 models** | models ranked by tokens, with cost at list prices. Enter filters to a model |
-| **6 projects** | projects sized by their tokens, with the last week's trend. Enter filters to a project |
+| **2 sessions** | every session from every harness, grouped by device (this one first), newest first, live ones marked. Enter opens the details: device, account, tokens, models, activity and the exact **resume command** (`y` copies it). `/` searches |
+| **3 devices** | this device and the linked ones: each one's share as a ring, its state, last pull and tokens, its accounts as one bar, tokens per day stacked by device, and what the last pulls brought. Enter filters to a device, `p` pulls now |
+| **4 accounts** | a card per device with the accounts used on it: tokens, share, **quota meters** and tokens per day by account. Under the cards every account across its devices. Enter filters to an account, `e` gives it a name |
+| **5 models** | models ranked by tokens, with their share, the devices they ran on and cost at list prices, and a chart each for the top five to one scale. Enter filters to a model |
+| **6 projects** | projects sized by their tokens, with the last week's trend, their split by harness and the devices they were worked on. Enter filters to a project |
+
+A quota belongs to the account, so it counts every device signed in to it, linked or not. Its bar
+has two tones: the brighter part is what this device used (an estimate), the rest was used elsewhere.
 
 The top bar filters everything at once: harness, metric (tokens / cost / output / sessions)
 and time range (24h / 7d / 30d / 90d / all). A search, a device or a picked row shows up as a
@@ -76,8 +79,8 @@ It grows with the session's tokens and swims faster while the session works.
 
 | | |
 |---|---|
-| ![Sessions](docs/screenshots/sessions.png) | ![Accounts](docs/screenshots/accounts.png) |
-| ![Devices](docs/screenshots/devices.png) | ![Models](docs/screenshots/models.png) |
+| ![Sessions](docs/screenshots/sessions.png) | ![Devices](docs/screenshots/devices.png) |
+| ![Accounts](docs/screenshots/accounts.png) | ![Models](docs/screenshots/models.png) |
 
 ### Keys
 
@@ -90,7 +93,7 @@ It grows with the session's tokens and swims faster while the session works.
 | `t` / `T` | next / previous time range |
 | `m` | metric |
 | `d` | model charts: daily / hourly |
-| `v` | next device |
+| `v` | cycle the device: all devices, then each one |
 | `/` | search sessions (enter keeps the search, esc drops it) |
 | `c` | clear filters |
 | `←` `→` | dashboard: move the calendar's day a week back or forward |
@@ -99,12 +102,14 @@ It grows with the session's tokens and swims faster while the session works.
 | `y` | sessions: copy the resume command |
 | `e` | accounts: rename the account (enter saves, esc cancels) |
 | `p` | pull from linked devices now |
-| `r` | rescan |
+| `r` | replay the opening |
+| `R` | rescan |
+| `M` | motion: full / still |
 | `?` | help |
 | `esc` | back, one step at a time: details, the picked day, filters, then quit |
 | `q` | quit |
 
-Tabs, filters, days and rows are also clickable.
+Tabs, filters, days, rows and devices are also clickable.
 
 ## Supported harnesses
 
@@ -150,7 +155,7 @@ mntr serve --wait        # wait for Tailscale to come up instead of exiting
 `mntr link` offers to start `mntr serve` at login. What is shared: session titles, models, project names, branches, token counts and costs,
 read-only and only over your tailnet with the key. Prompts, file paths and account emails never leave the device.
 
-In the dashboard, the Devices tab (`4`) lists the linked devices, `v` filters by device and `p` pulls now.
+In the dashboard, the Devices tab (`3`) lists the linked devices, `v` filters by device and `p` pulls now.
 While it is open the dashboard pulls every 30 s too, unless this device's `mntr serve` is running and does it already.
 
 **Check it on your own devices** (say `mac-mini` and `win-desk`, both signed in to the same Tailscale account):
@@ -188,7 +193,9 @@ output = 0.8
 name a coarser one: `"octant"`, `"sextant"`, `"quadrant"` or `"half"` (finest to coarsest).
 `python3 scripts/glyphcheck.py` prints them all so you can see which ones your terminal shows.
 
-**`motion = "still"`** lets the water settle and then freezes it. Everything else works the same.
+**`motion = "still"`** shows everything at once: nothing draws itself in, no number rolls, and the
+water settles and then stays as it is. Everything else works the same. `M` switches between full and
+still until mntr closes.
 
 Environment variables:
 

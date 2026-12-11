@@ -43,7 +43,7 @@ from .modelchart import short_model
 from .motion import ACCENT_MS, REST, Motion
 from .palette import C, harness_color, mix
 
-TABS = ("dashboard", "sessions", "accounts", "devices", "models", "projects")
+TABS = ("dashboard", "sessions", "devices", "accounts", "models", "projects")
 RANGES = ("24h", "7d", "30d", "90d", "all")
 METRICS = ("tokens", "cost", "output", "sessions")
 
@@ -52,8 +52,8 @@ _DAY_KEY = ("← → ↑ ↓", "inspect a day")      # the dashboard's, listed o
 TAB_KEYS: dict[int, tuple[tuple[str, str], ...]] = {
     0: (("d", "daily/hourly"), _DAY_KEY, ("enter", "details")),
     1: (("↑ ↓", "select"), ("enter", "details"), ("y", "copy resume"), ("/", "search")),
-    2: (("↑ ↓", "select"), ("enter", "filter"), ("e", "rename")),
-    3: (("↑ ↓", "select"), ("enter", "filter"), ("v", "device"), ("p", "pull now")),
+    2: (("↑ ↓", "select"), ("enter", "filter"), ("v", "device"), ("p", "pull now")),
+    3: (("↑ ↓", "select"), ("enter", "filter"), ("e", "rename")),
     4: (("↑ ↓", "select"), ("enter", "filter")),
     5: (("↑ ↓", "select"), ("enter", "filter")),
 }

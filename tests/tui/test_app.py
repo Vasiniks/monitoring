@@ -179,7 +179,7 @@ def test_enter():
         assert apply_key(st, "enter", {"row": row})[0].chips == ()                   # again takes it off
     st, _ = apply_key(UiState(tab=4, chips=(("model", "a"), ("project", "p"))), "enter", {"row": ("model", "b")})
     assert st.chips == (("project", "p"), ("model", "b"))                            # one chip of a kind
-    st, _ = apply_key(UiState(tab=3), "enter", {"row": ("device", "win-desk")})      # R7: a device is st.device
+    st, _ = apply_key(UiState(tab=2), "enter", {"row": ("device", "win-desk")})      # R7: a device is st.device
     assert st.device == "win-desk" and st.chips == ()
     assert apply_key(st, "enter", {"row": ("device", "win-desk")})[0].device == "all"
     assert apply_key(UiState(tab=4), "enter", {})[0] == UiState(tab=4)
@@ -218,7 +218,7 @@ def test_clear_copy_pull_rescan_quit():
     assert (st.range, st.view, st.metric, st.day, st.tab, st.sel) == ("7d", "hourly", "cost", date(2026, 12, 3), 2, 2)
     assert apply_key(UiState(tab=1), "y", {"row": ("session", "u")}) == (UiState(tab=1), "copy")
     assert apply_key(UiState(), "y", {}) == (UiState(), None)                        # sessions only
-    assert apply_key(UiState(tab=3), "p", {})[1] == "pull" and apply_key(UiState(), "R", {})[1] == "rescan"
+    assert apply_key(UiState(tab=2), "p", {})[1] == "pull" and apply_key(UiState(), "R", {})[1] == "rescan"
     assert apply_key(UiState(), "r", {}) == (UiState(), None)                        # r7: r replays the opening
     assert apply_key(UiState(tab=4), "q", {})[1] == "quit"
     assert apply_key(UiState(), "f5", {}) == (UiState(), None)
@@ -238,16 +238,17 @@ def test_search_input():
 
 def test_rename_input():
     ctx = {"row": ("account", "claude:work"), "label": "dev@acme.example"}
-    st, _ = apply_key(UiState(tab=2), "e", ctx)
+    st, _ = apply_key(UiState(tab=3), "e", ctx)
     assert st.input == InputLine("rename dev@acme.example ▸", "dev@acme.example", 16) and not st.searching
     st, _ = keys(st, "ctrl+u", *"Work", "space", "A")
     assert st.search == "" and st.input.text == "Work A"                             # not a search
     done, eff = apply_key(st, "enter", {})
     assert eff == ("rename", "claude:work", "Work A") and done.input is None and done.rename is None
-    gone, eff = apply_key(st, "escape", {}); assert eff is None and gone.input is None and gone.tab == 2
+    gone, eff = apply_key(st, "escape", {}); assert eff is None and gone.input is None and gone.tab == 3
     assert apply_key(UiState(tab=1), "e", ctx)[0].input is None                      # accounts only
-    assert apply_key(UiState(tab=2), "e", {})[0].input is None                       # and only on a row
-    st, _ = apply_key(UiState(tab=2, search="keep"), "e", ctx)
+    assert apply_key(UiState(tab=3), "e", {})[0].input is None                       # and only on a row
+    assert apply_key(UiState(tab=2), "e", ctx)[0].input is None                      # and only on the accounts tab
+    st, _ = apply_key(UiState(tab=3, search="keep"), "e", ctx)
     assert apply_key(st, "escape", {})[0].search == "keep"
 
 
@@ -460,7 +461,7 @@ async def test_keys_change_the_state_and_the_frame(tmp_path):
 
         for i, k in enumerate("23456"):
             await pilot.press(k)
-            shows = ("── sessions ─", "tokens, all time", "── devices ─", "── models ─", "── projects ─")[i]
+            shows = ("── sessions ─", "── devices ─", "tokens, all time", "── models ─", "── projects ─")[i]
             assert app.st.tab == i + 1 and shows in canvas.text_dump()
         await pilot.press("tab")                                         # Textual's own tab binding does not take it
         assert app.st.tab == 0
@@ -528,7 +529,7 @@ async def test_rename_effect_writes_the_label(tmp_path, monkeypatch):
     async with app.run_test(size=(180, 52)) as pilot:
         await pilot.pause()
         key = app.vm.accounts[0]["key"]
-        await pilot.press("3", "e")
+        await pilot.press("4", "e")
         assert app.st.input is not None and app.st.rename == key
         assert "enter save · esc cancel" in app.query_one(Canvas).text_dump().split("\n")[51]
         await pilot.press("ctrl+u", *"Work", "enter")

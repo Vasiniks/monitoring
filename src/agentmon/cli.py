@@ -403,7 +403,27 @@ def cmd_devices(args) -> int:
     return 0
 
 
+def safe_streams() -> None:
+    """Let stdout and stderr write what the console's encoding lacks as ``?`` instead of raising.
+
+    A Windows console on cp1252 has no ``✔``: ``mntr doctor`` ended in a UnicodeEncodeError there.
+    A stream that can encode it is left as it is.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        encoding = getattr(stream, "encoding", None)
+        if not encoding or not hasattr(stream, "reconfigure"):
+            continue
+        try:
+            "✔".encode(encoding)
+        except (UnicodeEncodeError, LookupError):
+            try:
+                stream.reconfigure(errors="replace")
+            except (ValueError, OSError):
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    safe_streams()
     p = argparse.ArgumentParser(prog="agentmon", description="Monitor AI coding harnesses across accounts.")
     p.add_argument("--version", action="version", version=f"agentmon {__version__}")
     p.add_argument("--demo", action="store_true", help="run the TUI on generated demo data")

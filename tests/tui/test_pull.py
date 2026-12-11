@@ -373,8 +373,8 @@ async def test_peers_live_sessions_are_in_the_panel_and_in_the_water(tmp_path, m
         assert all(s[k] is None for s in app.vm.live if s["uid"] == "deva/claude:s1" for k in PRIVATE_FIELDS)
         assert "a prompt that stays there" not in canvas.text_dump() and "/home/someone" not in canvas.text_dump()
         assert {f.uid for f in app.world.fish if f.live} == {"deva/claude:s1", "deva/codex:new"}   # each one a fish
-        await pilot.press("4")
-        assert "synced · running" in canvas.text_dump()                     # the devices tab knows where they run
+        await pilot.press("3")
+        assert "linked · 2 running" in canvas.text_dump()                   # the devices tab knows where they run
 
         a.add_usage("claude:s1", "claude", "claude:x", "claude-opus-5-5", time.time(), input=50_000)
         a.recompute_sessions(["claude:s1"])

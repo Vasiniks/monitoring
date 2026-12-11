@@ -444,10 +444,16 @@ def test_the_tab_nudge_moves_the_body_twelve_columns_and_settles():
     rest, _ = screen(at_rest(st), None)
     body = range(BODY_TOP, 51)
 
+    def unmoved(state, now):
+        """The tab as its own entrance has it at ``now``, without the nudge. R7: a tab draws itself in (its rules,
+        rows and bars come one after another), and the nudge moves whatever of it is there."""
+        return screen(replace(state, switched_at=None, switch_from=None), now)[0]
+
     b, m = screen(st, 50.0)                                                             # p = 0
+    there = unmoved(st, 50.0)
     assert m.busy and st.switch_dir == 1
     for y in body:
-        assert b.row_text(y) == " " * 12 + rest.row_text(y)[:-12], y                    # 12 columns toward the new tab
+        assert b.row_text(y) == " " * 12 + there.row_text(y)[:-12], y                   # 12 columns toward the new tab
         assert [b.claimed(x, y) for x in range(180)] == [False] * 12 + [rest.claimed(x, y) for x in range(168)]
     for y in (0, 1, 2, 51):
         assert b.row_text(y) == rest.row_text(y)                                        # the bars stay where they are
@@ -455,26 +461,31 @@ def test_the_tab_nudge_moves_the_body_twelve_columns_and_settles():
     inked = [(x, y) for y in body for x in range(180) if b.get(x, y).ch != " "]
     assert inked and all(b.get(x, y).fg == (ground[y] if b.get(x, y).bg == C["bg0"] else b.get(x, y).bg)
                          for x, y in inked)                                             # and it is not to be seen yet
-    assert b.open_mask() == rest.open_mask()                                            # the water keeps the settled body's cells
+    assert b.open_mask() == there.open_mask() and b._held is not None                   # the water keeps the body's cells, unmoved
 
-    b, m = screen(st, 50.0 + SWITCH_MS / 1000)                                          # p = 1
-    assert not m.busy and cells(b) == cells(rest) and b._held is None
+    b, m = screen(st, 50.0 + SWITCH_MS / 1000)                                          # p = 1: the nudge is over,
+    assert cells(b) == cells(unmoved(st, 50.0 + SWITCH_MS / 1000)) and b._held is None  # the tab is still drawing in
+    assert m.busy and b.row_text(BODY_TOP) == rest.row_text(BODY_TOP)                   # (its first rule is there)
+    b, m = screen(st, 52.0)
+    assert not m.busy and cells(b) == cells(rest) and b._held is None                   # and then it is the settled tab
 
     offsets = []
     for ms in range(0, 331, 33):
         b, _ = screen(st, 50.0 + ms / 1000)
         off = int((1 - progress(50.0, 50.0 + ms / 1000, 0, 330)) * 12 + 0.5)
-        assert b.row_text(BODY_TOP) == " " * off + rest.row_text(BODY_TOP)[:180 - off]
+        for y in (BODY_TOP, BODY_TOP + 2, BODY_TOP + 6):                                # the rule, the header, a row
+            assert b.row_text(y) == " " * off + unmoved(st, 50.0 + ms / 1000).row_text(y)[:180 - off]
         offsets.append(off)
     assert offsets[0] == 12 and offsets[-1] == 0 and offsets == sorted(offsets, reverse=True)
 
     back, _ = apply_key(replace(st, tab=3), "1", {"now": 60.0})                         # to a tab on the left: from the left
-    rest0, _ = screen(at_rest(back), None)
+    there0 = unmoved(back, 60.0)
     b, _ = screen(back, 60.0)
-    assert back.switch_dir == -1 and all(b.row_text(y) == rest0.row_text(y)[12:] + " " * 12 for y in body)
+    assert back.switch_dir == -1 and all(b.row_text(y) == there0.row_text(y)[12:] + " " * 12 for y in body)
 
-    b, _ = screen(st, 50.26)                                                            # it is all there before it has settled
-    assert int((1 - progress(50.0, 50.26, 0, 330)) * 12 + 0.5) == 0 and cells(b)[180 * 3:180 * 51] == cells(rest)[180 * 3:180 * 51]
+    b, _ = screen(st, 50.26)                                                            # it is in place before the nudge has ended
+    assert int((1 - progress(50.0, 50.26, 0, 330)) * 12 + 0.5) == 0
+    assert [b.row_text(y) for y in body] == [unmoved(st, 50.26).row_text(y) for y in body]
 
 
 def test_nudge_alone_and_on_a_screen_with_no_body():
@@ -691,20 +702,24 @@ async def test_keys_start_and_stop_the_motion_timer(monkeypatch):
         assert app._anim is None
         await pilot.press("2")                                                          # a tab switch
         assert (app.st.switched_at, app.st.switch_dir, app.st.switch_from) == (110.0, 1, 0) and app._anim is not None
-        assert app.query_one(Canvas).text_dump().split("\n")[3].startswith(" " * 14 + "── sessions")
-        steady.t = 110.4
+        assert app.query_one(Canvas).text_dump().split("\n")[3].strip() == ""          # its rule is yet to be drawn
+        steady.t = 110.1
+        await frames(pilot)
+        row = app.query_one(Canvas).text_dump().split("\n")[3]                         # on its way in from the right
+        assert app._anim is not None and row.lstrip().startswith("── sessions ─") and 2 < len(row) - len(row.lstrip()) <= 14
+        steady.t = 112.0                                                                # the tab has drawn itself in
         await frames(pilot)
         assert app._anim is None and app.query_one(Canvas).text_dump().split("\n")[3].startswith("  ── sessions")
         await pilot.press("question_mark")                                              # help unfolds
-        assert app.st.overlay_at == 110.4 and app._anim is not None
+        assert app.st.overlay_at == 112.0 and app._anim is not None
         assert "╭─ keys " not in app.query_one(Canvas).text_dump()
-        steady.t = 110.7
+        steady.t = 112.3
         await frames(pilot)
         assert app._anim is None and "╭─ keys " in app.query_one(Canvas).text_dump()
         await pilot.press("escape")
         assert app.st.overlay_at is None and app._anim is None
         await pilot.resize_terminal(120, 36)                                            # a resize mid-switch: a whole frame
-        await pilot.press("3")
+        await pilot.press("4")
         await pilot.pause()
         text = app.query_one(Canvas).text_dump().split("\n")
         assert len(text) == 36 and all(len(row) == 120 for row in text) and app._anim is not None
@@ -713,10 +728,11 @@ async def test_keys_start_and_stop_the_motion_timer(monkeypatch):
         assert app._anim is None
 
         app._roller.roll("kept", 1.0, 120.0, keep=True); app._roller.roll("tabs", 1.0, 120.0)
-        await pilot.press("4")                                                          # a tab's own figures count up again
-        assert len(app._roller) == 1
+        await pilot.press("3")                                                          # a tab's own figures count up again
+        rolls = app._roller._rolls                                                      # (R7: the devices tab has its own)
+        assert "kept" in rolls and "tabs" not in rolls and ("device-all", "") in rolls
         await pilot.press("r")                                                          # the opening again, on this tab
-        assert (app.st.opened_at, app.st.entered_at, app.st.tab) == (120.0, 120.0, 3) and len(app._roller) == 0
+        assert (app.st.opened_at, app.st.entered_at, app.st.tab) == (120.0, 120.0, 2) and "kept" not in app._roller._rolls
         assert app._anim is not None and app.query_one(Canvas).text_dump().split("\n")[0][:100].strip() == "mntr"
         assert app.query_one(Canvas).water_text_dump().strip() == ""                    # the tank is empty again
         steady.t = 130.0

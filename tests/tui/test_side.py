@@ -7,6 +7,9 @@ with its grid, ``rule``, ``swatch`` and ``fmtTokens`` of mockups/v4/shared/data.
 cell as runs of token names, the bold cells, the span claimed, and the click targets with what
 each one does.
 
+The six tabs are in r7's order, devices before accounts (mockups/v4/r7-motion): the top bar's
+goldens were laid out again for it, each label keeping the colours the mockup gave its place.
+
 Where the app differs from the mockup on purpose, the test says so and checks the rest:
 the sync footer names the tailnet, the key bar lists more keys, the range's click target also
 covers its label, a section claims only the rows it uses, and the live rule says
@@ -139,10 +142,10 @@ def test_top_bar_is_the_mockups(name):
 
 
 def test_top_bar_names_the_six_tabs_and_marks_the_selected_one():
-    assert TABS == ("dashboard", "sessions", "accounts", "devices", "models", "projects")
+    assert TABS == ("dashboard", "sessions", "devices", "accounts", "models", "projects")
     b = Buffer(180, 1)
     draw_top_bar(b, 180, 4, 0, "09:05")
-    assert text(b, 0).startswith("  mntr    1 dashboard   2 sessions   3 accounts   4 devices   5 models   6 projects")
+    assert text(b, 0).startswith("  mntr    1 dashboard   2 sessions   3 devices   4 accounts   5 models   6 projects")
     assert inks(b, 0, "5 models") == {"accent"} and all(c.bold for c in cells(b, 0, "5 models") if c.ch != " ")
     assert inks(b, 0, "dashboard") == {"fg1"} and inks(b, 0, "1 ") == {"fg2"}
     assert inks(b, 0, "mntr") == {"fg0"} and all(c.bold for c in cells(b, 0, "mntr"))
@@ -361,8 +364,8 @@ def test_key_bar_lists_the_keys_of_the_tab():
     want = {
         0: "1-6 tabs    h harness    t range    m metric    d daily/hourly    ← → ↑ ↓ inspect a day    enter details    ? help    q quit",
         1: "1-6 tabs    h harness    t range    m metric    ↑ ↓ select    enter details    y copy resume    / search    ? help    q quit",
-        2: "1-6 tabs    h harness    t range    m metric    ↑ ↓ select    enter filter    e rename    ? help    q quit",
-        3: "1-6 tabs    h harness    t range    m metric    ↑ ↓ select    enter filter    v device    p pull now    ? help    q quit",
+        2: "1-6 tabs    h harness    t range    m metric    ↑ ↓ select    enter filter    v device    p pull now    ? help    q quit",
+        3: "1-6 tabs    h harness    t range    m metric    ↑ ↓ select    enter filter    e rename    ? help    q quit",
         4: "1-6 tabs    h harness    t range    m metric    ↑ ↓ select    enter filter    ? help    q quit",
         5: "1-6 tabs    h harness    t range    m metric    ↑ ↓ select    enter filter    ? help    q quit",
     }

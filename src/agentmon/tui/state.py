@@ -39,7 +39,7 @@ from .inputline import InputLine
 from .side import METRICS, RANGES, TABS
 
 VIEWS = ("daily", "hourly")
-DASHBOARD, SESSIONS, ACCOUNTS, DEVICES, MODELS, PROJECTS = range(6)
+DASHBOARD, SESSIONS, DEVICES, ACCOUNTS, MODELS, PROJECTS = range(6)     # the tabs, in the top bar's order
 SEARCH_PROMPT = "/"
 
 _CHIP_FILTER = {"account": "accounts", "model": "models", "project": "projects"}
@@ -50,7 +50,7 @@ Effect = str | tuple | None
 
 @dataclass(frozen=True)
 class UiState:
-    tab: int = 0                    # 0 dashboard, 1 sessions, 2 accounts, 3 devices, 4 models, 5 projects
+    tab: int = 0                    # 0 dashboard, 1 sessions, 2 devices, 3 accounts, 4 models, 5 projects
     harness: str = "all"
     range: str = "30d"
     view: str = "daily"             # the bins of the model charts: daily or hourly

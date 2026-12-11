@@ -50,6 +50,7 @@ class ViewModel:
     matrix: list = field(default_factory=list)          # MatrixRow per (device, account) in the range
     device_daily: dict = field(default_factory=dict)    # {day: {device id ("" is this machine): tokens}}
     pull_log: list = field(default_factory=list)        # the last PULL_LOG_MAX PullEvents, the newest last
+    account_daily: dict = field(default_factory=dict)   # {device id: {day: {account key: tokens}}} in the range
 
 
 @dataclass(frozen=True)
@@ -166,6 +167,29 @@ def _device_rows(q: Query, f, devices: list[dict], matrix: list, now: float) -> 
         d["totals"] = {"today": today, "range": rng, "all": alltime}
         d["share"] = rng / whole if whole else 0.0
         d["accounts"] = by_dev.get(pid, [])
+
+
+def _account_daily(cube: list) -> dict[str, dict]:
+    """Tokens per device, local day and account from the cube's rows: ``{device id: {day: {account: tokens}}}``.
+    It is the cube the matrix is made of, so a device's days add up to its row of the matrix."""
+    days: dict = {}
+    out: dict[str, dict] = {}
+    for dev, _harness, acct, hour, t in cube:
+        if not t:
+            continue
+        day = days.get(hour)
+        if day is None:
+            day = days[hour] = datetime.fromtimestamp(hour).date()
+        of_day = out.setdefault(dev, {}).setdefault(day, {})
+        of_day[acct] = of_day.get(acct, 0) + int(t)
+    return out
+
+
+def by_device(sessions: list[dict], devices: list[dict]) -> list[dict]:
+    """The sessions grouped by device, in the devices' order (this machine first); inside a device they
+    keep their order, the newest first. This is the order the sessions tab lists and selects them in."""
+    order = {d["id"]: i for i, d in enumerate(devices)}
+    return sorted(sessions, key=lambda s: order.get(s.get("device") or "", len(order)))
 
 
 def _window_seconds(name: str) -> int | None:
@@ -303,7 +327,7 @@ def build_view_model(q: Query, st, live_map: dict, tracker: LiveTracker, demo: b
     _, cube = _cube(q, f.since, f.until, None, fd)
     matrix = _matrix(q, cube, devices[0]["name"])
     _device_rows(q, f, devices, matrix, now)
-    sessions = [peer_safe(s) for s in q.sessions(f, limit=SESSIONS_LISTED)]
+    sessions = by_device([peer_safe(s) for s in q.sessions(f, limit=SESSIONS_LISTED)], devices)
     matched = len(sessions) if len(sessions) < SESSIONS_LISTED else q.session_count(f)
     total = matched
     if f.search or f.accounts or f.models or f.projects or f.until:     # a search or a chip is on (a day sets until)
@@ -323,5 +347,5 @@ def build_view_model(q: Query, st, live_map: dict, tracker: LiveTracker, demo: b
         sessions_matched=matched, sessions_total=total,
         detail=_detail(q, uid, live_map, accounts, devices) if uid else None,
         matrix=matrix, device_daily=_daily(cube, "device"),
-        pull_log=list(pulls or ()),
+        pull_log=list(pulls or ()), account_daily=_account_daily(cube),
     )
