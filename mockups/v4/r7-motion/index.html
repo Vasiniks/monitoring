@@ -1,0 +1,2653 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,">
+<title>monitoring · mntr · devices first, in motion, round 7</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden}
+  canvas{position:absolute;display:block;outline:none}
+</style>
+</head>
+<body>
+<canvas id="term" tabindex="0" aria-label="mntr (monitoring) terminal dashboard mockup, round 7: devices first, then accounts, with an opening animation. Press ? for keys, r to replay the opening."></canvas>
+<script src="../shared/data.js"></script>
+<script>
+(function () {
+'use strict';
+/* mntr (monitoring) · devices first, in motion, round 7 (r7-motion), from r6-fish.
+   r7 keeps r6's grid, palette, ring and water. New: every split is device first, then account (one matrix,
+   device by account, feeds all of them); an opening, entrances per tab, rolling numbers, ring sweeps and a
+   pulse when a pull from a linked device lands (see the motion section); r replays the opening.
+   From r6:
+   A fake terminal: a fixed 180x52 character grid drawn on a canvas. Every cell has one character, one
+   foreground, one background and an optional bold flag. Block elements, box drawing, braille and the block
+   mosaics (sextants, octants) are drawn as rectangles from the cell box, the way terminals with built-in
+   glyphs draw them; the shades ░ ▒ ▓ are drawn as dot patterns.
+   One colour system: every colour comes from the token table below, and each token has one job.
+   The water is the one ambient layer: every live session is a fish, and the school and the bubbles follow
+   the live token rate. Two small functional motions share one timing (180 ms, ease-out): a digit of the
+   all-time number that changes brightens, and today's end of the model charts grows when tokens land. */
+
+const D = window.AGENTMON_DEMO;
+const COLS = 180, ROWS = 52, N = COLS * ROWS;
+const FONT = "'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace";
+const P0 = new URLSearchParams(location.search + '&' + location.hash.replace(/^#/, ''));
+const REDUCED = P0.get('still') === '0' ? false : P0.get('still') === '1' || !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+const FPS = 15;
+
+// ───────────────────────────── colour tokens ─────────────────────────────
+// Every colour on screen comes from this table, and each token has one job:
+//   bg0 ground: the canvas, and the water at depth · bg1 bands: the top and key bars, overlays, the selected row
+//   bg2 tracks: the empty part of a meter, an empty day, the big number's shadow
+//   bg3 inactive data: time outside the range, leading zeros
+//   fg0 bright: key numbers and names · fg1 text: body text and section titles · fg2 dim: labels, axes, hints
+//   rule: section rules, borders
+//   accent: what is selected (tab, harness filter, view, day), the unit letter, today
+//   claude … gemini: harness data only (the ring, swatches, charts, the calendar of one harness, and the
+//   fish of a live session), never chrome
+//   warn: a quota at 75% or more · over: a quota at 90% or more
+//   water: the water near the surface · fish: life with no harness (the school, the seagrass)
+//   bubble: the light a bubble catches
+// The only other colours on screen are blends between two tokens: the water's gradient from water down to
+// bg0, life fading into the water with depth, the big number's top-to-bottom shading, the calendar's five
+// steps (bg2 toward fg1 or toward a harness), and the steps that tell one harness's models apart.
+const C = {
+  bg0: '#0A0F14', bg1: '#11161D', bg2: '#1B2129', bg3: '#272E38',
+  fg0: '#E9EDF2', fg1: '#AFB8C4', fg2: '#6F7A88', rule: '#2F3742',
+  accent: '#F4A9B6',
+  // harnesses: OKLCH L 0.59-0.68, C 0.12-0.15; every pair, not just neighbours, stays apart under
+  // protan and deutan (ΔE ≥ 8.7) and for normal vision (ΔE ≥ 15.1), so any two can touch
+  claude: '#BE5F04', opencode: '#5480DE', codex: '#83A64A', muse: '#A65CAB', gemini: '#00ACB8',
+  warn: '#F4CD4B', over: '#E0364A',
+  water: '#0D1B27', fish: '#86A7BD', bubble: '#C6D7E6',
+};
+
+// ───────────────────────────── sub-cell glyph sets ─────────────────────────────
+// The ring, the calendar squares and everything in the water are drawn in sub-cell pixels. The glyph set
+// decides how fine they are: octants (Unicode 16, 2 x 4 per cell, square pixels), sextants (Unicode 13,
+// 2 x 3), quadrants (2 x 2) or half blocks (1 x 2). ?glyphs= picks one; octant is the default.
+const GSETS = { octant: [2, 4], sextant: [2, 3], quadrant: [2, 2], half: [1, 2] };
+const GM = GSETS[P0.get('glyphs')] ? P0.get('glyphs') : 'octant';
+const SXN = GSETS[GM][0], SYN = GSETS[GM][1];
+// Pattern -> character. A pattern's bit r * 2 + c is the pixel in row r, column c (so bit 0 is octant 1 or
+// sextant 1). Unicode leaves out the patterns that already exist as block elements or elsewhere, so those
+// 26 octant patterns map to the older characters; the rest are U+1CD00..U+1CDE5 in pattern order.
+const OCT = new Array(256), SEX = new Array(64), MOSAIC = new Map();
+(function () {
+  const old = { 0: 0x20, 255: 0x2588, 5: 0x2598, 10: 0x259D, 15: 0x2580, 80: 0x2596, 85: 0x258C, 90: 0x259E, 95: 0x259B, 160: 0x2597,
+    165: 0x259A, 170: 0x2590, 175: 0x259C, 240: 0x2584, 245: 0x2599, 250: 0x259F, 1: 0x1CEA8, 2: 0x1CEAB, 3: 0x1FB82, 63: 0x1FB85,
+    64: 0x1CEA3, 128: 0x1CEA0, 192: 0x2582, 252: 0x2586, 20: 0x1FBE6, 40: 0x1FBE7 };
+  let cp = 0x1CD00;
+  for (let p = 0; p < 256; p++) { const c = old[p] !== undefined ? old[p] : cp++; OCT[p] = String.fromCodePoint(c); if (c > 0x25FF) MOSAIC.set(c, [p, 2, 4]); }
+  for (let p = 0; p < 64; p++) {
+    const c = p === 0 ? 0x20 : p === 63 ? 0x2588 : p === 21 ? 0x258C : p === 42 ? 0x2590 : 0x1FB00 + p - 1 - (p > 21 ? 1 : 0) - (p > 42 ? 1 : 0);
+    SEX[p] = String.fromCodePoint(c); if (c > 0x25FF) MOSAIC.set(c, [p, 2, 3]);
+  }
+})();
+const HALFCH = [' ', '▀', '▄', '█'];
+function mosaicChar(bits) { return GM === 'octant' ? OCT[bits] : GM === 'sextant' ? SEX[bits] : GM === 'quadrant' ? QUAD[bits] : HALFCH[bits]; }
+
+// ───────────────────────────── colour helpers ─────────────────────────────
+const _rgb = new Map();
+function rgb(h) { let v = _rgb.get(h); if (!v) { v = [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)]; _rgb.set(h, v); } return v; }
+const _mix = new Map();
+function mix(a, b, t) {
+  t = Math.round(Math.max(0, Math.min(1, t)) * 100) / 100;
+  if (t === 0) return a; if (t === 1) return b;
+  const key = a + b + t; let v = _mix.get(key); if (v) return v;
+  const A = rgb(a), B = rgb(b);
+  v = '#' + [0, 1, 2].map(i => Math.round(A[i] + (B[i] - A[i]) * t).toString(16).padStart(2, '0')).join('');
+  if (_mix.size > 30000) _mix.clear(); _mix.set(key, v); return v;
+}
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const ease = p => 1 - Math.pow(1 - p, 3);
+const easeIO = p => p < 0.5 ? 4 * p * p * p : 1 - Math.pow(-2 * p + 2, 3) / 2;
+const easeBack = p => { const c = 1.55; return 1 + (c + 1) * Math.pow(p - 1, 3) + c * Math.pow(p - 1, 2); };
+const smooth = p => p * p * (3 - 2 * p);
+// fast RGB helpers for the per-cell ambient pass (no string cache churn)
+const HEX2 = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
+function hex3(r, g, b) { return '#' + HEX2[r <= 0 ? 0 : r >= 255 ? 255 : r | 0] + HEX2[g <= 0 ? 0 : g >= 255 ? 255 : g | 0] + HEX2[b <= 0 ? 0 : b >= 255 ? 255 : b | 0]; }
+const sum = a => a.reduce((s, v) => s + v, 0);
+
+// ───────────────────────────── the cell grid ─────────────────────────────
+const GC = new Array(N).fill(' '), GF = new Array(N).fill(C.fg1), GB = new Array(N).fill(C.bg0), GW = new Uint8Array(N);
+const HITS = [];
+// SOLID: cells a section claims as a block (a list, a chart, the calendar), written by the data while it
+// draws. The water pass afterwards draws life only in cells that are empty and not claimed.
+const SOLID = new Uint8Array(N);
+function clearAll() { GC.fill(' '); GF.fill(C.fg1); GB.fill(C.bg0); GW.fill(0); HITS.length = 0; SOLID.fill(0); }
+function solid(x, y, w, h) {
+  for (let j = Math.max(0, y); j < Math.min(ROWS, y + h); j++) for (let i = Math.max(0, x); i < Math.min(COLS, x + w); i++) SOLID[j * COLS + i] = 1;
+}
+function setc(x, y, ch, fg, bg, bold) {
+  if (x < 0 || y < 0 || x >= COLS || y >= ROWS || (CLIPY && (y < CLIPY[0] || y > CLIPY[1]))) return;
+  const i = y * COLS + x; GC[i] = ch; if (fg) GF[i] = fg; if (bg) GB[i] = bg; GW[i] = bold ? 1 : 0;
+}
+function getbg(x, y) { return (x < 0 || y < 0 || x >= COLS || y >= ROWS) ? C.bg0 : GB[y * COLS + x]; }
+function getch(x, y) { return GC[y * COLS + x]; }
+function put(x, y, s, fg, bg, bold) { for (const ch of String(s)) setc(x++, y, ch, fg, bg, bold); return x; }
+function putR(xr, y, s, fg, bg, bold) { s = String(s); put(xr - s.length + 1, y, s, fg, bg, bold); return xr - s.length + 1; }
+function putC(xc, y, s, fg, bg, bold) { s = String(s); return put(xc - Math.floor(s.length / 2), y, s, fg, bg, bold); }
+function segs(x, y, list, bg) { for (const [s, fg, b] of list) x = put(x, y, s, fg, bg, b); return x; }
+function segLen(list) { return list.reduce((n, s) => n + [...String(s[0])].length, 0); }
+function fillBg(x, y, w, h, bg) { for (let j = y; j < y + h; j++) for (let i = x; i < x + w; i++) setc(i, j, ' ', null, bg, 0); }
+function trunc(s, n) { s = String(s); return s.length <= n ? s : s.slice(0, Math.max(0, n - 1)) + '…'; }
+function pad(s, n) { s = String(s); return s.length >= n ? s.slice(0, n) : s + ' '.repeat(n - s.length); }
+function hit(x, y, w, h, fn) { HITS.push([x, y, w, h, fn]); }
+
+// a plain box in the rule colour (overlays only; the screens themselves use no boxes)
+function box(x, y, w, h, bg) {
+  fillBg(x, y, w, h, bg);
+  for (let i = x + 1; i < x + w - 1; i++) { setc(i, y, '─', C.rule, bg); setc(i, y + h - 1, '─', C.rule, bg); }
+  for (let j = y + 1; j < y + h - 1; j++) { setc(x, j, '│', C.rule, bg); setc(x + w - 1, j, '│', C.rule, bg); }
+  setc(x, y, '╭', C.rule, bg); setc(x + w - 1, y, '╮', C.rule, bg); setc(x, y + h - 1, '╰', C.rule, bg); setc(x + w - 1, y + h - 1, '╯', C.rule, bg);
+}
+// One section-title style everywhere: a thin rule with the title set into it, lowercase, and an optional
+// note at the right end:  ── live ──────────────── 3 running ──
+// r7: when its tab comes in, a rule draws itself from the left, each rule on the screen starting a little
+// after the one before it. The title can be a list of [text, colour, bold] parts.
+let RULES = 0;
+function rule(x, y, w, title, right) {
+  const p = ent(RULES++ * 50, 300);
+  for (let i = x; i < x + w; i++) setc(i, y, '─', C.rule);
+  let e = x + 2;
+  if (title) { e = put(e, y, ' ', null); e = typeof title === 'string' ? put(e, y, title, C.fg1) : segs(e, y, title); e = put(e, y, ' ', null); }
+  if (right && right.length) { const L = segLen(right), rx = x + w - 3 - L; put(rx - 1, y, ' ', null); segs(rx, y, right); put(rx + L, y, ' ', null); }
+  wipe(x, y, w, 1, p);
+  solid(x, y, w, 1);
+  return e;
+}
+
+// ── sub-cell rasters ──
+function halfBlit(x0, y0, w, h, fn) {
+  for (let cy = 0; cy < h; cy++) for (let cx = 0; cx < w; cx++) {
+    const t = fn(cx, cy * 2), b = fn(cx, cy * 2 + 1), X = x0 + cx, Y = y0 + cy;
+    if (!t && !b) continue;
+    if (t && b) { if (t === b) setc(X, Y, '█', t); else setc(X, Y, '▀', t, b); }
+    else if (t) setc(X, Y, '▀', t); else setc(X, Y, '▄', b);
+  }
+}
+const QUAD = [' ', '▘', '▝', '▀', '▖', '▌', '▞', '▛', '▗', '▚', '▐', '▜', '▄', '▙', '▟', '█'];
+function quadBlit(x0, y0, w, h, fn) {
+  for (let cy = 0; cy < h; cy++) for (let cx = 0; cx < w; cx++) {
+    const X = x0 + cx, Y = y0 + cy;
+    const p = [fn(2 * cx, 2 * cy), fn(2 * cx + 1, 2 * cy), fn(2 * cx, 2 * cy + 1), fn(2 * cx + 1, 2 * cy + 1)];
+    if (!p[0] && !p[1] && !p[2] && !p[3]) continue;
+    const base = getbg(X, Y), cnt = new Map();
+    for (const c of p) { const k = c || base; cnt.set(k, (cnt.get(k) || 0) + 1); }
+    const arr = [...cnt.entries()].sort((a, b) => b[1] - a[1] || (a[0] === base ? 1 : -1));
+    if (arr.length === 1) { setc(X, Y, '█', arr[0][0]); continue; }
+    let fg, bg;
+    const t0 = arr[0][0], t1 = arr[1][0];
+    if (t0 === base) { bg = base; fg = t1; } else if (t1 === base) { bg = base; fg = t0; } else { fg = t0; bg = t1; }
+    let bits = 0;
+    p.forEach((c, i) => { const k = c || base; if (k === fg || (k !== bg && k !== base)) bits |= (1 << i); });
+    if (bits === 15) setc(X, Y, '█', fg); else setc(X, Y, QUAD[bits], fg, bg);
+  }
+}
+const BR_BITS = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
+function brailleBlit(x0, y0, w, h, fn, pick) {
+  for (let cy = 0; cy < h; cy++) for (let cx = 0; cx < w; cx++) {
+    let bits = 0; const cnt = new Map();
+    for (let r = 0; r < 4; r++) for (let c = 0; c < 2; c++) {
+      const col = fn(cx * 2 + c, cy * 4 + r);
+      if (col) { bits |= BR_BITS[r][c]; cnt.set(col, (cnt.get(col) || 0) + 1); }
+    }
+    if (!bits) continue;
+    let fg;
+    if (pick) fg = pick([...cnt.keys()], cnt);
+    else { let best = 0; for (const [k, v] of cnt) if (v > best) { best = v; fg = k; } }
+    setc(x0 + cx, y0 + cy, String.fromCharCode(0x2800 + bits), fg);
+  }
+}
+const VB = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+const HB = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'];
+function hbar(x, y, w, frac, fg, track) {
+  const tot = clamp(Math.round(frac * w * 8), 0, w * 8);
+  for (let i = 0; i < w; i++) {
+    const v = clamp(tot - i * 8, 0, 8);
+    if (v === 8) setc(x + i, y, '█', fg);
+    else if (v > 0) setc(x + i, y, HB[v], fg, track || null);
+    else setc(x + i, y, ' ', null, track || null);
+  }
+}
+function lbar(x, y, w, frac, fg, track) { // thin list bar: heavy line with half-cell tip, light track
+  const tot = clamp(Math.round(frac * w * 2), 0, w * 2);
+  for (let i = 0; i < w; i++) {
+    const v = clamp(tot - i * 2, 0, 2);
+    if (v === 2) setc(x + i, y, '━', fg); else if (v === 1) setc(x + i, y, '╸', fg); else if (track) setc(x + i, y, '─', track);
+  }
+}
+function stackH(x, y, w, parts, track) { // parts: [{v: fraction, color}]
+  const total = w * 8; const edges = []; let acc = 0;
+  for (const p of parts) { const a = Math.round(acc * total); acc += p.v; const b = Math.round(acc * total); if (b > a) edges.push([a, b, p.color]); }
+  for (let i = 0; i < w; i++) {
+    const c0 = i * 8, c1 = c0 + 8, ps = [];
+    for (const [a, b, col] of edges) { const o = Math.min(b, c1) - Math.max(a, c0); if (o > 0) ps.push([o, col]); }
+    if (!ps.length) { setc(x + i, y, ' ', null, track || null); continue; }
+    if (ps.length === 1) { if (ps[0][0] >= 8) setc(x + i, y, '█', ps[0][1]); else setc(x + i, y, HB[ps[0][0]], ps[0][1], track || null); continue; }
+    const rest = ps.slice(1).sort((a, b) => b[0] - a[0])[0];
+    setc(x + i, y, HB[ps[0][0]], ps[0][1], rest[1]);
+  }
+}
+function stackV(x, yb, hRows, parts) { // parts bottom→top: [{e: eighths, color}]
+  const edges = []; let acc = 0;
+  for (const p of parts) { if (p.e > 0) { edges.push([acc, acc + p.e, p.color]); acc += p.e; } }
+  for (let r = 0; r < hRows; r++) {
+    const c0 = r * 8, c1 = c0 + 8, ps = [];
+    for (const [a, b, col] of edges) { const o = Math.min(b, c1) - Math.max(a, c0); if (o > 0) ps.push([o, col]); }
+    if (!ps.length) break;
+    const f = ps.reduce((s, p) => s + p[0], 0);
+    if (f < 8) { let best = ps[0]; for (const p of ps) if (p[0] > best[0]) best = p; setc(x, yb - r, VB[f], best[1]); }
+    else if (ps.length === 1) setc(x, yb - r, '█', ps[0][1]);
+    else { const rest = ps.slice(1).sort((a, b) => b[0] - a[0])[0]; setc(x, yb - r, VB[ps[0][0]], ps[0][1], rest[1]); }
+  }
+}
+function sparkline(x, y, vals, max, colorFn, cap) {
+  cap = cap || 8;
+  for (let i = 0; i < vals.length; i++) {
+    const f = max > 0 ? vals[i] / max : 0; const e = clamp(Math.round(f * cap), vals[i] > 0 ? 1 : 0, cap);
+    setc(x + i, y, e ? VB[e] : '▁', e ? colorFn(f, i) : C.bg3);
+  }
+}
+// One stacked column, bottom to top. parts: [{v: rows (fractional), color, tex}]. Solid parts keep
+// eighth-of-a-cell precision. A cell holds one character, so a textured part fills whole cells: in a
+// textured column each boundary rounds to the nearest cell.
+function stackCol(x, yb, maxRows, parts) {
+  const tot = sum(parts.map(p => p.v));
+  if (tot <= 0) return;
+  if (parts.every(p => p.v <= 0 || p.tex === '█')) {
+    let acc = 0, prevE = 0; const ps = [];
+    for (const p of parts) { acc += p.v * 8; const e = Math.min(maxRows * 8, Math.round(acc)); ps.push({ e: e - prevE, color: p.color }); prevE = e; }
+    if (prevE === 0) { const big = parts.slice().sort((a, b) => b.v - a.v)[0]; setc(x, yb, '▁', big.color); return; }
+    stackV(x, yb, maxRows, ps); return;
+  }
+  let acc = 0, prev = 0;
+  for (const p of parts) {
+    acc += p.v; const b = Math.min(maxRows, Math.round(acc));
+    for (let r = prev; r < b; r++) setc(x, yb - r, p.tex, p.color);
+    prev = Math.max(prev, b);
+  }
+  if (prev === 0) { const big = parts.slice().sort((a, b) => b.v - a.v)[0]; setc(x, yb, '▁', big.color); }
+}
+// The same, lying down: one row, parts left to right as fractions of w. Textured rows use whole cells.
+function stackRow(x, y, w, parts) {
+  if (parts.every(p => p.v <= 0 || p.tex === '█')) { stackH(x, y, w, parts, null); return; }
+  let acc = 0, prev = 0;
+  for (const p of parts) {
+    acc += p.v * w; const b = Math.min(w, Math.round(acc));
+    for (let i = prev; i < b; i++) setc(x + i, y, p.tex, p.color);
+    prev = Math.max(prev, b);
+  }
+}
+// a series swatch: n cells of the series' texture in its colour
+function swatch(x, y, st, n) { for (let i = 0; i < (n || 1); i++) setc(x + i, y, st.tex, st.color); return x + (n || 1); }
+
+// ───────────────────────────── canvas renderer ─────────────────────────────
+const cv = document.getElementById('term');
+const ctx = cv.getContext('2d', { alpha: false });
+const mctx = document.createElement('canvas').getContext('2d');
+const colX = new Int32Array(COLS + 1), rowY = new Int32Array(ROWS + 1);
+let cellW = 8, cellH = 16, fontPx = 13, baseOff = 12, LT = 1, HT = 2;
+let PC = null, PF = null, PB = null, PW = null;
+const glyphW = new Map();
+function layout() {
+  const dpr = window.devicePixelRatio || 1, W = window.innerWidth, H = window.innerHeight, margin = 8, RATIO = 2.0;
+  const cw = Math.max(2, Math.min((W - 2 * margin) / COLS, (H - 2 * margin) / (ROWS * RATIO)));
+  const devW = Math.floor(cw * COLS * dpr), devH = Math.floor(cw * RATIO * ROWS * dpr);
+  cv.width = devW; cv.height = devH;
+  cv.style.width = (devW / dpr) + 'px'; cv.style.height = (devH / dpr) + 'px';
+  cv.style.left = Math.round((W - devW / dpr) / 2) + 'px'; cv.style.top = Math.round((H - devH / dpr) / 2) + 'px';
+  for (let i = 0; i <= COLS; i++) colX[i] = Math.round(i * devW / COLS);
+  for (let j = 0; j <= ROWS; j++) rowY[j] = Math.round(j * devH / ROWS);
+  cellW = devW / COLS; cellH = devH / ROWS;
+  mctx.font = '100px ' + FONT; const adv = mctx.measureText('M').width / 100;
+  fontPx = Math.max(5, Math.min(cellW / adv * 0.99, cellH * 0.74));
+  mctx.font = fontPx + 'px ' + FONT;
+  const mm = mctx.measureText('Mg');
+  const a = mm.fontBoundingBoxAscent || fontPx * 0.8, d = mm.fontBoundingBoxDescent || fontPx * 0.22;
+  baseOff = (cellH - (a + d)) / 2 + a;
+  LT = Math.max(1, Math.round(cellW / 8)); HT = Math.max(2, Math.round(cellW / 4));
+  glyphW.clear(); PC = null;
+}
+function gw(ch, bold) {
+  const k = bold ? ch + '\u0001' : ch; let v = glyphW.get(k);
+  if (v === undefined) { mctx.font = (bold ? '700 ' : '') + fontPx + 'px ' + FONT; v = mctx.measureText(ch).width; glyphW.set(k, v); }
+  return v;
+}
+function R(x, y, w, h) { if (w > 0 && h > 0) ctx.fillRect(x, y, w, h); }
+// ░ ▒ ▓ as dot patterns on a 4 x 8 grid per cell, the way most terminal fonts draw them:
+// ░ one dot in four, ▒ a checkerboard, ▓ three in four. (Some terminals draw them as flat tints instead.)
+function drawShade(k, x0, y0, x1, y1) {
+  const w = x1 - x0, h = y1 - y0;
+  for (let j = 0; j < 8; j++) for (let i = 0; i < 4; i++) {
+    const on = k === 0 ? (i % 2 === 0 && j % 2 === 0) : k === 1 ? ((i + j) % 2 === 0) : !(i % 2 === 1 && j % 2 === 1);
+    if (!on) continue;
+    const a = x0 + Math.round(i * w / 4), b = x0 + Math.round((i + 1) * w / 4), c = y0 + Math.round(j * h / 8), d = y0 + Math.round((j + 1) * h / 8);
+    R(a, c, b - a, d - c);
+  }
+}
+function drawBlock(cp, fg, bg, x0, y0, x1, y1) {
+  const w = x1 - x0, h = y1 - y0, xm = x0 + Math.round(w / 2), ym = y0 + Math.round(h / 2);
+  ctx.fillStyle = fg;
+  switch (cp) {
+    case 0x2580: R(x0, y0, w, ym - y0); return;
+    case 0x2588: R(x0, y0, w, h); return;
+    case 0x2590: R(xm, y0, x1 - xm, h); return;
+    case 0x2591: case 0x2592: case 0x2593: drawShade(cp - 0x2591, x0, y0, x1, y1); return;
+    case 0x2594: R(x0, y0, w, Math.max(1, Math.round(h / 8))); return;
+    case 0x2595: { const t = Math.max(1, Math.round(w / 8)); R(x1 - t, y0, t, h); return; }
+  }
+  if (cp >= 0x2581 && cp <= 0x2587) { const k = cp - 0x2580; const yy = y0 + Math.round(h * (8 - k) / 8); R(x0, yy, w, y1 - yy); return; }
+  if (cp >= 0x2589 && cp <= 0x258F) { const k = 8 - (cp - 0x2588); R(x0, y0, Math.round(w * k / 8), h); return; }
+  const q = { 0x2596: 4, 0x2597: 8, 0x2598: 1, 0x2599: 13, 0x259A: 9, 0x259B: 7, 0x259C: 11, 0x259D: 2, 0x259E: 6, 0x259F: 14 }[cp];
+  if (q) {
+    if (q & 1) R(x0, y0, xm - x0, ym - y0); if (q & 2) R(xm, y0, x1 - xm, ym - y0);
+    if (q & 4) R(x0, ym, xm - x0, y1 - ym); if (q & 8) R(xm, ym, x1 - xm, y1 - ym);
+  }
+}
+const BOXT = {};
+(function () {
+  const t = ('0101 0202 1010 2020 - - - - - - - - 0110 0210 0120 0220 0011 0012 0021 0022 1100 1200 2100 2200 1001 1002 2001 2002 ' +
+    '1110 1210 2110 1120 2120 2210 1220 2220 1011 1012 2011 1021 2021 2012 1022 2022 0111 0112 0211 0212 0121 0122 0221 0222 ' +
+    '1101 1102 1201 1202 2101 2102 2201 2202 1111 1112 1211 1212 2111 1121 2121 2112 2211 1122 1221 2212 1222 2122 2221 2222').split(' ');
+  t.forEach((s, i) => { if (s !== '-') BOXT[0x2500 + i] = s.split('').map(Number); });
+  '0303 3030 0310 0130 0330 0013 0031 0033 1300 3100 3300 1003 3001 3003 1310 3130 3330 1013 3031 3033 0313 0131 0333 1303 3101 3303 1313 3131 3333'
+    .split(' ').forEach((s, i) => BOXT[0x2550 + i] = s.split('').map(Number));
+  '0001 1000 0100 0010 0002 2000 0200 0020 0201 1020 0102 2010'.split(' ').forEach((s, i) => BOXT[0x2574 + i] = s.split('').map(Number));
+})();
+const DASH = { 0x2504: [3, 0, 1], 0x2505: [3, 0, 2], 0x2506: [3, 1, 1], 0x2507: [3, 1, 2], 0x2508: [4, 0, 1], 0x2509: [4, 0, 2], 0x250A: [4, 1, 1], 0x250B: [4, 1, 2], 0x254C: [2, 0, 1], 0x254D: [2, 0, 2], 0x254E: [2, 1, 1], 0x254F: [2, 1, 2] };
+function drawBoxCh(cp, fg, x0, y0, x1, y1) {
+  const w = x1 - x0, h = y1 - y0, cx = x0 + Math.floor(w / 2), cy = y0 + Math.floor(h / 2);
+  ctx.fillStyle = fg;
+  const dd = DASH[cp];
+  if (dd) {
+    const [n, vert, wt] = dd, t = wt === 2 ? HT : LT;
+    if (!vert) { const s = w / n; for (let k = 0; k < n; k++) { const a = x0 + Math.round(k * s), b = x0 + Math.round(k * s + s * 0.62); R(a, cy - Math.floor(t / 2), Math.max(1, b - a), t); } }
+    else { const s = h / n; for (let k = 0; k < n; k++) { const a = y0 + Math.round(k * s), b = y0 + Math.round(k * s + s * 0.62); R(cx - Math.floor(t / 2), a, t, Math.max(1, b - a)); } }
+    return true;
+  }
+  if (cp >= 0x256D && cp <= 0x2570) {
+    const t = LT, lx = cx - Math.floor(t / 2) + t / 2, ly = cy - Math.floor(t / 2) + t / 2, rad = Math.min(w, h) * 0.5;
+    ctx.strokeStyle = fg; ctx.lineWidth = t; ctx.lineCap = 'butt'; ctx.beginPath();
+    if (cp === 0x256D) { ctx.moveTo(x1, ly); ctx.arcTo(lx, ly, lx, y1, rad); ctx.lineTo(lx, y1); }
+    else if (cp === 0x256E) { ctx.moveTo(x0, ly); ctx.arcTo(lx, ly, lx, y1, rad); ctx.lineTo(lx, y1); }
+    else if (cp === 0x256F) { ctx.moveTo(x0, ly); ctx.arcTo(lx, ly, lx, y0, rad); ctx.lineTo(lx, y0); }
+    else { ctx.moveTo(x1, ly); ctx.arcTo(lx, ly, lx, y0, rad); ctx.lineTo(lx, y0); }
+    ctx.stroke(); return true;
+  }
+  const a = BOXT[cp]; if (!a) return false;
+  const [u, r, d, l] = a;
+  if (u === 3 || r === 3 || d === 3 || l === 3) {
+    const t = LT, g = Math.max(1, Math.round(cellW / 5));
+    const Hl = (xa, xb, yy) => R(Math.min(xa, xb), yy - Math.floor(t / 2), Math.abs(xb - xa) + t, t);
+    const Vl = (ya, yb, xx) => R(xx - Math.floor(t / 2), Math.min(ya, yb), t, Math.abs(yb - ya) + t);
+    const hz = l || r, vt = u || d;
+    if (hz && !vt) { R(x0, cy - g - Math.floor(t / 2), w, t); R(x0, cy + g - Math.floor(t / 2), w, t); return true; }
+    if (vt && !hz) { R(cx - g - Math.floor(t / 2), y0, t, h); R(cx + g - Math.floor(t / 2), y0, t, h); return true; }
+    const sx = r ? 1 : -1, sy = d ? 1 : -1, xe = r ? x1 : x0 - 1, ye = d ? y1 : y0 - 1;
+    Hl(cx - sx * g, xe, cy - sy * g); Vl(cy - sy * g, ye, cx - sx * g);
+    Hl(cx + sx * g, xe, cy + sy * g); Vl(cy + sy * g, ye, cx + sx * g);
+    return true;
+  }
+  const th = k => k === 2 ? HT : LT;
+  if (u) R(cx - Math.floor(th(u) / 2), y0, th(u), cy - y0);
+  if (d) R(cx - Math.floor(th(d) / 2), cy, th(d), y1 - cy);
+  if (l) R(x0, cy - Math.floor(th(l) / 2), cx - x0, th(l));
+  if (r) R(cx, cy - Math.floor(th(r) / 2), x1 - cx, th(r));
+  const T = Math.max(u ? th(u) : 0, d ? th(d) : 0, l ? th(l) : 0, r ? th(r) : 0);
+  R(cx - Math.floor(T / 2), cy - Math.floor(T / 2), T, T);
+  return true;
+}
+function drawBraille(bits, fg, x0, y0, x1, y1) {
+  const w = x1 - x0, h = y1 - y0; ctx.fillStyle = fg;
+  const s = Math.max(1, Math.round(Math.min(w / 2, h / 4) * 0.66));
+  for (let r = 0; r < 4; r++) for (let c = 0; c < 2; c++) if (bits & BR_BITS[r][c])
+    R(x0 + Math.round(w * (c * 2 + 1) / 4 - s / 2), y0 + Math.round(h * (r * 2 + 1) / 8 - s / 2), s, s);
+}
+// sextants and octants: the cell split into 2 x 3 or 2 x 4, one rectangle per pixel that is on
+function drawMosaic(bits, sx, sy, fg, x0, y0, x1, y1) {
+  const w = x1 - x0, h = y1 - y0; ctx.fillStyle = fg;
+  for (let r = 0; r < sy; r++) {
+    const ya = y0 + Math.round(h * r / sy), yb = y0 + Math.round(h * (r + 1) / sy);
+    for (let c = 0; c < sx; c++) if (bits & (1 << (r * sx + c))) { const xa = x0 + Math.round(w * c / sx); R(xa, ya, x0 + Math.round(w * (c + 1) / sx) - xa, yb - ya); }
+  }
+}
+function poly(pts) { ctx.beginPath(); ctx.moveTo(pts[0], pts[1]); for (let i = 2; i < pts.length; i += 2) ctx.lineTo(pts[i], pts[i + 1]); ctx.closePath(); ctx.fill(); }
+function drawShape(ch, fg, x0, y0, x1, y1) {
+  const w = x1 - x0, h = y1 - y0, cx = x0 + w / 2, cy = y0 + h / 2, s = Math.min(w, h);
+  ctx.fillStyle = fg;
+  switch (ch) {
+    case '●': ctx.beginPath(); ctx.arc(cx, cy, s * 0.34, 0, 7); ctx.fill(); return true;
+    case '•': ctx.beginPath(); ctx.arc(cx, cy, s * 0.2, 0, 7); ctx.fill(); return true;
+    case '○': ctx.strokeStyle = fg; ctx.lineWidth = Math.max(1, s / 8); ctx.beginPath(); ctx.arc(cx, cy, s * 0.3, 0, 7); ctx.stroke(); return true;
+    case '◆': poly([cx, cy - s * 0.42, cx + s * 0.42, cy, cx, cy + s * 0.42, cx - s * 0.42, cy]); return true;
+    case '◇': ctx.strokeStyle = fg; ctx.lineWidth = Math.max(1, s / 9); ctx.beginPath(); ctx.moveTo(cx, cy - s * 0.38); ctx.lineTo(cx + s * 0.38, cy); ctx.lineTo(cx, cy + s * 0.38); ctx.lineTo(cx - s * 0.38, cy); ctx.closePath(); ctx.stroke(); return true;
+    case '▲': poly([cx, cy - s * 0.38, cx + s * 0.42, cy + s * 0.3, cx - s * 0.42, cy + s * 0.3]); return true;
+    case '▼': poly([cx, cy + s * 0.38, cx + s * 0.42, cy - s * 0.3, cx - s * 0.42, cy - s * 0.3]); return true;
+    case '▶': poly([cx + s * 0.4, cy, cx - s * 0.3, cy - s * 0.42, cx - s * 0.3, cy + s * 0.42]); return true;
+    case '◀': poly([cx - s * 0.4, cy, cx + s * 0.3, cy - s * 0.42, cx + s * 0.3, cy + s * 0.42]); return true;
+    case '▾': poly([cx, cy + s * 0.24, cx + s * 0.3, cy - s * 0.16, cx - s * 0.3, cy - s * 0.16]); return true;
+    case '▸': poly([cx + s * 0.24, cy, cx - s * 0.16, cy - s * 0.3, cx - s * 0.16, cy + s * 0.3]); return true;
+    case '■': R(Math.round(cx - s * 0.34), Math.round(cy - s * 0.34), Math.round(s * 0.68), Math.round(s * 0.68)); return true;
+    case '▪': R(Math.round(cx - s * 0.2), Math.round(cy - s * 0.2), Math.round(s * 0.4), Math.round(s * 0.4)); return true;
+  }
+  return false;
+}
+function present() {
+  const full = !PC;
+  if (full) { PC = new Array(N); PF = new Array(N); PB = new Array(N); PW = new Uint8Array(N); }
+  let curFont = '';
+  ctx.textBaseline = 'alphabetic';
+  for (let i = 0; i < N; i++) {
+    const ch = GC[i], fg = GF[i], bg = GB[i], bw = GW[i];
+    if (!full && PC[i] === ch && PB[i] === bg && PW[i] === bw && (PF[i] === fg || ch === ' ')) continue;
+    PC[i] = ch; PF[i] = fg; PB[i] = bg; PW[i] = bw;
+    const x = i % COLS, y = (i / COLS) | 0, x0 = colX[x], x1 = colX[x + 1], y0 = rowY[y], y1 = rowY[y + 1];
+    ctx.fillStyle = bg; ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+    if (ch === ' ') continue;
+    const cp = ch.codePointAt(0);
+    if (cp >= 0x2580 && cp <= 0x259F) { drawBlock(cp, fg, bg, x0, y0, x1, y1); continue; }
+    if (cp > 0x25FF) { const mz = MOSAIC.get(cp); if (mz) { drawMosaic(mz[0], mz[1], mz[2], fg, x0, y0, x1, y1); continue; } }
+    if (cp >= 0x2500 && cp <= 0x257F && drawBoxCh(cp, fg, x0, y0, x1, y1)) continue;
+    if (cp >= 0x2800 && cp <= 0x28FF) { drawBraille(cp - 0x2800, fg, x0, y0, x1, y1); continue; }
+    if (drawShape(ch, fg, x0, y0, x1, y1)) continue;
+    if (ch === '_') { ctx.fillStyle = fg; R(x0, y0 + Math.round((y1 - y0) * 0.86), x1 - x0, LT); continue; }
+    const font = (bw ? '700 ' : '') + fontPx + 'px ' + FONT;
+    const gwid = gw(ch, bw), cwid = x1 - x0;
+    ctx.save(); ctx.beginPath(); ctx.rect(x0, y0, cwid, y1 - y0); ctx.clip();
+    ctx.font = font; curFont = font; ctx.fillStyle = fg;
+    if (gwid > cwid * 1.04) { ctx.translate(x0, 0); ctx.scale(cwid / gwid, 1); ctx.fillText(ch, 0, y0 + baseOff); }
+    else ctx.fillText(ch, x0 + (cwid - gwid) / 2, y0 + baseOff);
+    ctx.restore();
+  }
+  void curFont;
+}
+
+// ───────────────────────────── derived demo data ─────────────────────────────
+const HID = D.harnesses.map(h => h.id), HBY = {}; D.harnesses.forEach(h => HBY[h.id] = h);
+const MBY = {}; D.models.forEach(m => MBY[m.id] = m);
+const isH = k => !!HBY[k];
+const ND = D.daily.length, NH = D.hourly.length;
+const rr = D.rng(20261204);
+const DAY_IDX = new Map(D.daily.map((d, i) => [d.date, i]));
+const HOUR_DAY = D.hourly.map(h => DAY_IDX.get(h.ts.slice(0, 10)));
+const FILTER_ORDER = ['all', 'claude', 'opencode', 'codex', 'muse', 'gemini'];
+const HNAME = { claude: 'claude', opencode: 'opencode', codex: 'codex', muse: 'muse', gemini: 'gemini' };
+const TABS = ['dashboard', 'sessions', 'devices', 'accounts', 'models', 'projects'];
+const RANGES = ['24h', '7d', '30d', '90d', 'all'];
+const RANGE_DAYS = { '24h': 1, '7d': 7, '30d': 30, '90d': 90, 'all': ND };
+const RANGE_TITLE = { '24h': 'LAST 24 HOURS', '7d': 'LAST 7 DAYS', '30d': 'LAST 30 DAYS', '90d': 'LAST 90 DAYS', 'all': 'ALL TIME' };
+// r7: the device comes first, its accounts under it. Made-up names. One matrix of all-time tokens, device
+// by account, is the source of every split on screen, so the accounts of a device and the devices of an
+// account always add up to the same totals.
+const DEV = [
+  { id: 'mac-mini', os: 'macOS', here: true, online: true },
+  { id: 'win-desk', os: 'Windows 11', here: false, online: true },
+  { id: 'laptop', os: 'Windows 11', here: false, online: false },
+];
+const ACC = [
+  { id: 'claude:work', harness: 'claude', name: 'work', plan: 'max' },
+  { id: 'claude:personal', harness: 'claude', name: 'personal', plan: 'pro' },
+  { id: 'claude:team', harness: 'claude', name: 'team', plan: 'team' },
+  { id: 'opencode:personal', harness: 'opencode', name: 'personal', plan: 'api' },
+  { id: 'muse:personal', harness: 'muse', name: 'personal', plan: 'pro' },
+  { id: 'codex:work', harness: 'codex', name: 'work', plan: 'plus' },
+  { id: 'gemini:personal', harness: 'gemini', name: 'personal', plan: 'free' },
+];
+// where there is no room for "name  harness · plan": the account's name on a harness with several accounts, else the harness itself
+const ACCSHORT = ACC.map(a => ACC.filter(b => b.harness === a.harness).length > 1 ? a.name : a.harness);
+const CELL0 = [ // all-time tokens: a row per device, a column per account; 0 where the account is not on the device
+  [13.1e9, 12.4e9, 0, 5.2e9, 0, 0.7e9, 0],
+  [3.2e9, 0, 7.2e9, 1.6e9, 1.1e9, 0, 0],
+  [0, 2.2e9, 0.8e9, 0, 0.8e9, 0, 0.4e9],
+];
+const NDV = DEV.length, NAC = ACC.length;
+DEV.forEach((d, i) => { d.allTime = sum(CELL0[i]); });
+const DEVID = DEV.map(d => d.id), DEVTOT = sum(DEV.map(d => d.allTime));
+const SESS_TOK = D.summary.allTimeTokens / D.summary.sessionsAllTime;
+const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const MONL = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+const WD = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+function dOf(s) { const [y, m, d] = s.slice(0, 10).split('-').map(Number); return new Date(y, m - 1, d); }
+function fmtDay(s) { const d = dOf(s); return WD[d.getDay()] + ' ' + MON[d.getMonth()] + ' ' + String(d.getDate()).padStart(2, '0'); }
+function fmtDayLong(s) { const d = dOf(s); return WD[d.getDay()] + ' ' + d.getDate() + ' ' + MON[d.getMonth()] + ' ' + d.getFullYear(); }
+function fmtShort(s) { const d = dOf(s); return MON[d.getMonth()] + ' ' + String(d.getDate()).padStart(2, '0'); }
+function fmtSince(s) { const d = dOf(s); return d.getDate() + ' ' + MON[d.getMonth()] + ' ' + d.getFullYear(); }
+const fmtT = D.fmtTokens;
+function fmtC(n) { if (n >= 10000) return '$' + (n / 1000).toFixed(1) + 'K'; if (n >= 1000) return '$' + Math.round(n).toLocaleString('en-US'); if (n >= 100) return '$' + Math.round(n); return '$' + n.toFixed(2); }
+function fmtInt(n) { return Math.round(n).toLocaleString('en-US'); }
+function fmtDur(min) { min = Math.round(min); if (min < 60) return min + 'm'; const h = Math.floor(min / 60), m = min % 60; return h + 'h' + (m ? ' ' + String(m).padStart(2, '0') + 'm' : ''); }
+function fmtAgo(min) { if (min < 1) return 'now'; if (min < 60) return Math.round(min) + 'm ago'; if (min < 1440) return Math.round(min / 60) + 'h ago'; return Math.round(min / 1440) + 'd ago'; }
+function shortModel(id) { return id.replace(/^claude-/, ''); }
+function hashStr(s) { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return h >>> 0; }
+
+// model split of each harness per day (iterative fit so totals match the model all-time numbers)
+const MD = {};
+HID.forEach(hid => {
+  const ms = D.models.filter(m => m.harness === hid), hd = D.daily.map(d => d.byHarness[hid]);
+  if (ms.length === 1) { MD[ms[0].id] = Float64Array.from(hd); return; }
+  const k = ms.map(() => (rr() * 2 - 1) * 1.4);
+  const sh = ms.map((m, i) => Float64Array.from(hd, (v, di) => m.allTime * Math.exp(k[i] * (di / ND - 0.5)) * (0.7 + rr() * 0.6)));
+  for (let it = 0; it < 8; it++) {
+    for (let di = 0; di < ND; di++) { let s = 0; for (let i = 0; i < ms.length; i++) s += sh[i][di]; if (s > 0) for (let i = 0; i < ms.length; i++) sh[i][di] /= s; }
+    if (it === 7) break;
+    ms.forEach((m, i) => { let tot = 0; for (let di = 0; di < ND; di++) tot += hd[di] * sh[i][di]; const f = tot > 0 ? m.allTime / tot : 1; for (let di = 0; di < ND; di++) sh[i][di] *= f; });
+  }
+  ms.forEach((m, i) => MD[m.id] = Float64Array.from(hd, (v, di) => v * sh[i][di]));
+});
+// The share of a harness's day that each (device, account) cell takes: the all-time matrix with a little
+// noise per day, normalised per harness, so the cells of a day add up to that harness's day.
+const CELLW = D.daily.map(() => {
+  const w = new Float64Array(NDV * NAC), s = {};
+  for (let d = 0; d < NDV; d++) for (let a = 0; a < NAC; a++) { const v = CELL0[d][a] * (0.65 + rr() * 0.7); w[d * NAC + a] = v; s[ACC[a].harness] = (s[ACC[a].harness] || 0) + v; }
+  for (let d = 0; d < NDV; d++) for (let a = 0; a < NAC; a++) w[d * NAC + a] /= s[ACC[a].harness];
+  return w;
+});
+// the same, summed over a harness's accounts: the share of a harness's day (or of all its time) on each device
+const HDW = {}, HDALL = {};
+HID.forEach(h => {
+  HDW[h] = CELLW.map(w => DEV.map((_, d) => { let s = 0; for (let a = 0; a < NAC; a++) if (ACC[a].harness === h) s += w[d * NAC + a]; return s; }));
+  HDALL[h] = DEV.map((_, d) => { let s = 0; for (let a = 0; a < NAC; a++) if (ACC[a].harness === h) s += CELL0[d][a]; return s / HBY[h].allTime; });
+});
+// sessions: the shared demo's devices renamed to this round's, and each session given an account that its
+// device holds for its harness (a harness that is not on the device moves the session to one where it is)
+(function () {
+  const map = { macbook: 0, 'win-desk': 1, 'win-laptop': 2 };
+  const held = (d, h) => ACC.map((a, ai) => ai).filter(ai => ACC[ai].harness === h && CELL0[d][ai] > 0);
+  D.sessions.forEach((s, i) => {
+    let d = map[s.device] || 0; if (s.status === 'live') d = i === 1 ? 1 : 0;
+    let as = held(d, s.harness);
+    if (!as.length) { d = DEV.findIndex((_, dd) => held(dd, s.harness).length); as = held(d, s.harness); }
+    const ai = s.status === 'live' && s.harness === 'claude' ? [0, 2, 1][i] : as[hashStr(s.id) % as.length];
+    s.di = d; s.device = DEVID[d]; s.ai = ai; s.account = ACC[ai].name;
+  });
+})();
+// Quota windows are account-wide: they count every device signed in to the account, linked or not. `by` is
+// the part of the window used from each linked device; what is left of `used` came from somewhere that is
+// not linked (another machine, or the web app).
+const QUOTAS = [
+  { ai: 0, window: '5h', used: 82, by: [31, 38, 0], resetsIn: '1h 12m' },
+  { ai: 0, window: 'week', used: 88, by: [52, 24, 0], resetsIn: 'Mon 09:00' },
+  { ai: 1, window: '5h', used: 18, by: [14, 0, 4], resetsIn: '3h 41m' },
+  { ai: 1, window: 'week', used: 59, by: [44, 0, 15], resetsIn: 'Mon 09:00' },
+  { ai: 2, window: '5h', used: 41, by: [0, 33, 0], resetsIn: '2h 30m' },
+  { ai: 2, window: 'week', used: 37, by: [0, 28, 4], resetsIn: 'Thu 14:00' },
+  { ai: 5, window: '5h', used: 75, by: [75, 0, 0], resetsIn: '2h 03m' },
+  { ai: 6, window: 'day', used: 22, by: [0, 0, 22], resetsIn: '9h 05m' },
+];
+// projects
+const PJ = D.projects;
+const pjDrift = PJ.map(() => (rr() * 2 - 1) * 0.9);
+const PJW = D.daily.map((d, di) => { const w = PJ.map((p, pi) => p.allTime * Math.exp(pjDrift[pi] * (di / ND - 0.5)) * (0.5 + rr())); const s = sum(w); return w.map(v => v / s); });
+const PJH = PJ.map(() => { const o = {}; HID.forEach(h => o[h] = 0.35 + rr() * 1.3); return o; });
+const NORMH = {}; HID.forEach(h => { NORMH[h] = PJW.map(w => w.reduce((s, v, pi) => s + v * PJH[pi][h], 0)); });
+const PJD = PJ.map(() => { const w = DEV.map(d => d.allTime / DEVTOT * (0.45 + rr() * 1.1)); const s = sum(w); return w.map(v => v / s); });
+// token mix (cache read / cache write / input / output) by harness
+const MIXB = { claude: [0.905, 0.04, 0.012, 0.043], opencode: [0.78, 0.05, 0.09, 0.08], muse: [0.84, 0.05, 0.05, 0.06], codex: [0.70, 0.04, 0.16, 0.10], gemini: [0.55, 0.03, 0.30, 0.12] };
+const MIXN = ['cache read', 'cache write', 'input', 'output'];
+
+// live accumulation (simulated)
+const LIVE = { tok: {}, dev: {}, cell: new Float64Array(NDV * NAC), ver: 0, costToday: 0, rateHist: Array.from({ length: 24 }, () => 2.1e5 * (0.55 + rr() * 0.9)), rateAcc: 0 };
+const LIVE_BASE = { claude: 9.81e6, opencode: 1.93e6, muse: 0.47e6, codex: 0.15e6, gemini: 0.034e6 };
+// cursor: the day picked on the calendar, as an index into the daily data (null: none)
+const S = { tab: 0, harness: 'all', range: '30d', view: 'daily', device: 'all', help: false, drill: false, cursor: null, sel: 0, detail: false, focusSlice: null, focusUntil: 0, overT: -1e9 };
+
+// Series order is fixed (it is the order the palette was validated in: neighbours in a stack or the pie
+// stay far apart in colour): claude, opencode, codex, muse, gemini.
+const HORDER = ['claude', 'opencode', 'codex', 'muse', 'gemini'];
+function keysNow() { return S.harness === 'all' ? HORDER : D.models.filter(m => m.harness === S.harness).map(m => m.id); }
+// A series is a harness, or a model when one harness is picked. Its colour is its harness's token. With one
+// harness picked, its models are steps of that one hue (the token blended toward fg0 or bg0), in the
+// harness's own model order; position tells them apart first, the step is a second cue.
+const STEPS = [null, ['fg0', 0.36], ['bg0', 0.36], ['bg0', 0.6], ['fg0', 0.62]];
+function series(k) {
+  if (isH(k)) return { color: C[k], tex: '█' };
+  const m = MBY[k], ms = D.models.filter(x => x.harness === m.harness), t = STEPS[ms.indexOf(m) % STEPS.length];
+  return { color: t ? mix(C[m.harness], C[t[0]], t[1]) : C[m.harness], tex: '█' };
+}
+function keyColor(k) { return series(k).color; }
+function keyName(k) { return isH(k) ? k : shortModel(k); }
+function hOf(k) { return isH(k) ? k : MBY[k].harness; }
+function devIdx() { return DEVID.indexOf(S.device); }
+function devF(di, k) { return S.device === 'all' ? 1 : HDW[hOf(k)][di][devIdx()]; }
+function devFH(hi, k) { if (S.device === 'all') return 1; if (S.device === 'laptop' && hi >= NH - 2) return 0; return HDW[hOf(k)][HOUR_DAY[hi]][devIdx()]; }
+function devAll(k) { return S.device === 'all' ? 1 : HDALL[hOf(k)][devIdx()]; }
+function liveK(k) { if (S.device === 'all') return LIVE.tok[k] || 0; const o = LIVE.dev[S.device]; return o ? (o[k] || 0) : 0; }
+function dayV(k, di) { let v = isH(k) ? D.daily[di].byHarness[k] : MD[k][di]; v *= devF(di, k); if (di === ND - 1) v += liveK(k); return v; }
+function hourV(k, hi) {
+  const h = D.hourly[hi]; let v;
+  if (isH(k)) v = h.byHarness[k];
+  else { const di = HOUR_DAY[hi], hid = MBY[k].harness, dv = D.daily[di].byHarness[hid]; v = dv > 0 ? h.byHarness[hid] * MD[k][di] / dv : 0; }
+  v *= devFH(hi, k); if (hi === NH - 1) v += liveK(k); return v;
+}
+function rangeSumKey(k, off) {
+  off = off || 0; let s = 0;
+  if (S.range === '24h') { const a = NH - 24 * (off + 1), b = NH - 24 * off; for (let hi = Math.max(0, a); hi < b; hi++) s += hourV(k, hi); return s; }
+  const n = Math.min(ND, RANGE_DAYS[S.range]), a = ND - n * (off + 1), b = ND - n * off;
+  if (a < 0 && off) return null;
+  for (let di = Math.max(0, a); di < b; di++) s += dayV(k, di);
+  return s;
+}
+function forRangeUnits(cb) { // cb(value-fn(k), di)
+  if (S.range === '24h') { for (let hi = NH - 24; hi < NH; hi++) cb(k => hourV(k, hi), HOUR_DAY[hi]); }
+  else { const n = Math.min(ND, RANGE_DAYS[S.range]); for (let di = ND - n; di < ND; di++) cb(k => dayV(k, di), di); }
+}
+function allTimeK(k) {
+  const base = isH(k) ? HBY[k].allTime : MBY[k].allTime;
+  const lb = isH(k) ? LIVE_BASE[k] : LIVE_BASE[MBY[k].harness] * MBY[k].allTime / HBY[MBY[k].harness].allTime;
+  return (base + lb) * devAll(k) + liveK(k);
+}
+const HPERM = {}; HID.forEach(h => { const ms = D.models.filter(m => m.harness === h); HPERM[h] = sum(ms.map(m => m.cost)) / sum(ms.map(m => m.allTime)) * 1e6; });
+function perM(k) { return isH(k) ? HPERM[k] : MBY[k].perM; }
+let COSTK = 1;
+(function () { let c = 0; for (const m of D.models) for (let di = ND - 31; di < ND - 1; di++) c += MD[m.id][di] / 1e6 * m.perM; COSTK = (D.summary.costToday / 1.8 * 30) / c; })();
+function costOf(k, t) { return t / 1e6 * perM(k) * COSTK; }
+// cost-today profile (15 min buckets 00:00..now) derived from today's hourly tokens
+const TODAY_H0 = NH - 15;
+const QW = []; for (let i = 0; i < 60; i++) QW.push(0.6 + rr() * 0.8);
+function todayCostShare(k) { let s = 0; for (let hi = TODAY_H0; hi < NH; hi++) s += hourV(k, hi) * perM(k); return s; }
+let ALL_TODAY_W = 0; HID.forEach(h => { for (let hi = TODAY_H0; hi < NH; hi++) ALL_TODAY_W += D.hourly[hi].byHarness[h] * HPERM[h]; });
+
+// ── the device view: every device, its accounts under it, for the current harness filter and range ──
+// It ignores the device scope on purpose: the device lists always show every linked device, and the scope
+// only marks one of them.
+const DEVTONE = [C.fg1, mix(C.fg1, C.bg0, 0.42), mix(C.fg1, C.bg0, 0.68)];   // devices are steps of the neutral; this machine is the brightest
+function devTone(d) { return S.device === 'all' ? DEVTONE[d] : S.device === DEVID[d] ? C.fg1 : C.bg3; }   // one device in scope: it alone is lit
+function accSeries(ai) { // an account is its harness's colour; a harness's second and third account are steps of it
+  const a = ACC[ai], same = ACC.filter(x => x.harness === a.harness), t = STEPS[same.indexOf(a) % STEPS.length];
+  return { color: t ? mix(C[a.harness], C[t[0]], t[1]) : C[a.harness], tex: '█' };
+}
+function accSub(ai) { return HNAME[ACC[ai].harness] + ' · ' + ACC[ai].plan; }
+function cellDay(d, ai, di) { return D.daily[di].byHarness[ACC[ai].harness] * CELLW[di][d * NAC + ai] + (di === ND - 1 ? LIVE.cell[d * NAC + ai] : 0); }
+function cellAll(d, ai) { const h = ACC[ai].harness; return CELL0[d][ai] * (1 + LIVE_BASE[h] / HBY[h].allTime) + LIVE.cell[d * NAC + ai]; }
+let DVC = null, DVKEY = '';
+function dview() {
+  const key = [S.harness, S.range, LIVE.ver].join('|');
+  if (DVC && key === DVKEY) return DVC;
+  const on = ai => S.harness === 'all' || ACC[ai].harness === S.harness;
+  const n = S.range === '24h' ? 1 : Math.min(ND, RANGE_DAYS[S.range]);
+  const cell = (d, ai) => { let s = 0; for (let di = ND - n; di < ND; di++) s += cellDay(d, ai, di); return s; };
+  const devs = DEV.map((dv, d) => {
+    const acc = [];
+    for (let ai = 0; ai < NAC; ai++) if (on(ai) && CELL0[d][ai] > 0) acc.push({ ai, v: cell(d, ai), all: cellAll(d, ai), today: cellDay(d, ai, ND - 1) });
+    acc.sort((a, b) => b.v - a.v);
+    return { d, dv, acc, v: sum(acc.map(a => a.v)), all: sum(acc.map(a => a.all)), today: sum(acc.map(a => a.today)) };
+  });
+  const accs = [];
+  for (let ai = 0; ai < NAC; ai++) if (on(ai)) { const by = devs.map(x => { const a = x.acc.find(q => q.ai === ai); return a ? a.v : 0; }); accs.push({ ai, by, v: sum(by) }); }
+  accs.sort((a, b) => b.v - a.v);
+  const hdev = {}; // per harness: the share of the range on each device
+  HID.forEach(h => { const by = devs.map(x => sum(x.acc.filter(a => ACC[a.ai].harness === h).map(a => a.v))), t = sum(by) || 1; hdev[h] = by.map(v => v / t); });
+  DVC = { devs, accs, hdev, v: sum(devs.map(x => x.v)), all: sum(devs.map(x => x.all)) }; DVKEY = key; return DVC;
+}
+function devRunning(d) { return LIVES.filter(L => !L.ended && L.s.di === d).length; }
+function syncAgo(id) { const a = (NOWT - SYNC.last[id]) / 1000; return a < 3 ? 'now' : a < 60 ? Math.floor(a) + 's ago' : a < 3600 ? Math.floor(a / 60) + 'm ago' : Math.floor(a / 3600) + 'h ago'; }
+function pullWords(d) { const dv = DEV[d]; return dv.here ? 'this machine' : (dv.online ? 'pulled ' : 'asleep · ') + syncAgo(dv.id); }
+// a pull that has just landed: the device's row is lit for a moment, and what arrived is named for three seconds
+function pulse(d) { return REDUCED ? 0 : 1 - ease(clamp((NOWT - PULL.at[d]) / 900, 0, 1)); }
+function chip(d) { return NOWT - PULL.at[d] < 3000 && PULL.delta[d] > 0 ? '+' + fmtT(PULL.delta[d]) : ''; }
+let VCACHE = null, VKEY = '';
+function view() {
+  const key = [S.harness, S.range, S.device, LIVE.ver].join('|');
+  if (VCACHE && key === VKEY) return VCACHE;
+  const keys = keysNow(), V = { keys, tot: {}, prev: {} };
+  keys.forEach(k => { V.tot[k] = rangeSumKey(k); V.prev[k] = rangeSumKey(k, 1); });
+  V.total = sum(keys.map(k => V.tot[k]));
+  V.prevTotal = S.range === 'all' ? null : sum(keys.map(k => V.prev[k] || 0));
+  V.cost = sum(keys.map(k => costOf(k, V.tot[k])));
+  V.prevCost = V.prevTotal == null ? null : sum(keys.map(k => costOf(k, V.prev[k] || 0)));
+  V.sessions = Math.round(V.total / SESS_TOK); V.prevSessions = V.prevTotal == null ? null : Math.round(V.prevTotal / SESS_TOK);
+  V.perDay = V.total / (S.range === '24h' ? 1 : Math.min(ND, RANGE_DAYS[S.range]));
+  V.allTime = sum(keys.map(allTimeK));
+  V.allCost = sum(keys.map(k => costOf(k, allTimeK(k))));
+  V.sessAll = Math.round(D.summary.sessionsAllTime * V.allTime / (D.summary.allTimeTokens + 12.39e6));
+  V.since = S.harness === 'all' ? D.summary.since : HBY[S.harness].since;
+  V.allSplit = keys.map(k => ({ k, name: isH(k) ? HNAME[k] : shortModel(k), st: series(k), v: allTimeK(k) })).filter(s => s.v > 0); // entity order, never rank: a slice keeps its place
+  V.split = keys.map(k => ({ k, name: keyName(k), st: series(k), v: V.tot[k], cost: costOf(k, V.tot[k]) })).filter(s => s.v > 0).sort((a, b) => b.v - a.v);
+  // models
+  const mids = S.harness === 'all' ? D.models.map(m => m.id) : keys;
+  V.models = mids.map(id => { const v = rangeSumKey(id); return { id, v, cost: costOf(id, v), st: S.harness === 'all' ? series(MBY[id].harness) : series(id) }; }).sort((a, b) => b.v - a.v);
+  // projects
+  const pj = PJ.map((p, pi) => ({ id: p.id, pi, v: 0, byH: {}, trend: [] }));
+  forRangeUnits((vf, di) => { for (const k of keys) { const v = vf(k), h = hOf(k); if (!v) continue; for (const p of pj) { const t = v * PJW[di][p.pi] * PJH[p.pi][h] / NORMH[h][di]; p.v += t; p.byH[k] = (p.byH[k] || 0) + t; } } });
+  for (const p of pj) for (let di = ND - 14; di < ND; di++) { let s = 0; for (const k of keys) { const h = hOf(k); s += dayV(k, di) * PJW[di][p.pi] * PJH[p.pi][h] / NORMH[h][di]; } p.trend.push(s); }
+  V.projects = pj.sort((a, b) => b.v - a.v);
+  // token mix
+  const mx = [0, 0, 0, 0]; keys.forEach(k => { const b = MIXB[hOf(k)]; b.forEach((f, i) => mx[i] += f * V.tot[k]); });
+  const mt = sum(mx) || 1; V.mix = mx.map(v => v / mt);
+  // cost today
+  const share = sum(keys.map(k => todayCostShare(k))) / ALL_TODAY_W;
+  V.costToday = D.summary.costToday * share + liveCostK(keys);
+  V.costByKey = keys.map(k => ({ k, st: series(k), name: keyName(k), v: D.summary.costToday * todayCostShare(k) / ALL_TODAY_W + liveCostK([k]) })).sort((a, b) => b.v - a.v);
+  const qb = []; for (let hi = TODAY_H0; hi < NH; hi++) { const t = sum(keys.map(k => hourV(k, hi) * perM(k))); for (let q = 0; q < 4; q++) qb.push(t * QW[qb.length]); }
+  const lastQ = Math.floor(D.NOW.getMinutes() / 15); const qn = (NH - 1 - TODAY_H0) * 4 + lastQ + 1; qb.length = qn;
+  const qs = sum(qb) || 1; V.costQ = qb.map(v => v / qs * D.summary.costToday * share); V.costQ[V.costQ.length - 1] += liveCostK(keys);
+  V.avgDayCost = V.cost / (S.range === '24h' ? 1 : Math.min(ND, RANGE_DAYS[S.range]));
+  { let c30 = 0; for (const k of keys) for (let di = ND - 31; di < ND - 1; di++) c30 += costOf(k, dayV(k, di)); V.avg30Cost = c30 / 30; }
+  VCACHE = V; VKEY = key; return V;
+}
+function liveCostK(keys) { let s = 0; for (const k of keys) s += (LIVE.cost && LIVE.cost[k] || 0) * (S.device === 'all' ? 1 : 0.6); return s; }
+
+// ───────────────────────────── live simulation ─────────────────────────────
+const T0 = performance.now();
+let NOWT = T0;
+const LIVES = D.sessions.filter(s => s.status === 'live').map((s, i) => ({
+  s, tokens: s.tokens, cost: s.cost, lastAt: T0 - s.lastActivitySecAgo * 1000, act: null, actAt: 0,
+  hist: Array.from({ length: 22 }, (_, j) => (0.2 + Math.abs(Math.sin(j * 0.7 + i)) * 0.8) * 1.1e5 * (i === 2 ? 0.3 : 1)), acc: 0, ctxTok: 60e3 + i * 45e3,
+  log: [],
+}));
+const firstActs = [['Edit', 'src/queue/retry.ts'], ['Bash', 'pytest tests/ws -x'], ['Read', 'auth/passkeys.py']];
+LIVES.forEach((L, i) => { L.act = { tool: firstActs[i][0], arg: firstActs[i][1], tok: 0 }; L.actAt = T0 - 5000; L.log = [{ tool: 'Read', arg: 'README.md', t: -60 }, { tool: firstActs[i][0], arg: firstActs[i][1], t: -s2(L) }]; });
+function s2(L) { return L.s.lastActivitySecAgo; }
+LIVE.cost = {};
+let nextEvtAt = T0 + 600, nextSecAt = T0 + 1000;
+const evRng = D.rng(99);
+// Linked devices are pulled over the tailnet. This machine's tokens count as they are read; another
+// device's count when the next pull from it lands. The mock pulls 4 s after the opening so the arrival
+// can be seen, then every 30 s as the app does; p pulls now.
+const SYNC = { last: { 'mac-mini': T0, 'win-desk': T0 - 26000, laptop: T0 - 128 * 60000 } };
+const PULL = { every: 30000, next: T0 + 4200, t0: -1e9, busy: false, at: DEV.map(() => -1e9), delta: DEV.map(() => 0),
+  log: [[26, 96e3, 1], [56, 310e3, 2], [86, 0, 0], [116, 48e3, 1], [146, 1.2e6, 2], [176, 0, 0], [206, 154e3, 1], [236, 61e3, 1]].map(([s, add, n]) => ({ t: T0 - s * 1000, d: 1, add, n })) };
+const PEND = DEV.map(() => []);
+PEND[1].push({ ai: 2, h: 'claude', m: LIVES[1].s.model, add: 212e3, c: 0.07, sid: LIVES[1].s.id });
+function credit(d, ai, h, m, add, c) {
+  const dv = DEVID[d];
+  LIVE.tok[h] = (LIVE.tok[h] || 0) + add; LIVE.tok[m] = (LIVE.tok[m] || 0) + add;
+  LIVE.cost[h] = (LIVE.cost[h] || 0) + c; LIVE.cost[m] = (LIVE.cost[m] || 0) + c;
+  LIVE.dev[dv] = LIVE.dev[dv] || {}; LIVE.dev[dv][h] = (LIVE.dev[dv][h] || 0) + add; LIVE.dev[dv][m] = (LIVE.dev[dv][m] || 0) + add;
+  LIVE.cell[d * NAC + ai] += add; LIVE.ver++;
+}
+function pullLand(t) {
+  PULL.busy = false; PULL.next = t + PULL.every;
+  DEV.forEach((dv, d) => {
+    if (dv.here || !dv.online) return;
+    let tot = 0; const sids = new Set();
+    for (const e of PEND[d]) { credit(d, e.ai, e.h, e.m, e.add, e.c); tot += e.add; sids.add(e.sid); }
+    PEND[d].length = 0;
+    SYNC.last[dv.id] = t; PULL.at[d] = t; PULL.delta[d] = tot;
+    PULL.log.unshift({ t, d, add: tot, n: sids.size }); if (PULL.log.length > 12) PULL.log.pop();
+  });
+}
+function pullNow() {
+  if (PULL.busy) return;
+  if (REDUCED) { pullLand(NOWT); setTimeout(frame, 3100); return; }   // still: the new numbers are simply there
+  PULL.busy = true; PULL.t0 = NOWT;
+}
+function step(t) {
+  NOWT = t;
+  if (REDUCED) return;
+  while (t >= nextEvtAt) {
+    const ev = D.nextEvent();
+    const L = LIVES.find(x => x.s.id === ev.session);
+    if (L) {
+      const add = Math.round((ev.tokens + L.ctxTok) * 0.25 * activity(t)); L.ctxTok = Math.min(240e3, L.ctxTok + ev.tokens * 0.25);
+      const m = L.s.model, h = L.s.harness, d = L.s.di;
+      const c = add / 1e6 * MBY[m].perM * COSTK * 0.35;
+      if (DEV[d].here) credit(d, L.s.ai, h, m, add, c); else PEND[d].push({ ai: L.s.ai, h, m, add, c, sid: L.s.id });
+      L.tokens += add; L.cost += c; L.acc += add; LIVE.rateAcc += add; L.lastAt = t;
+      RECENT.push({ t, add, h, m, dv: L.s.device, sid: L.s.id }); while (RECENT.length && RECENT[0].t < t - 12000) RECENT.shift();
+      if (ev.kind === 'tool') { const parts = ev.text.split(' '); L.act = { tool: parts[0], arg: parts.slice(1).join(' '), tok: add }; }
+      else L.act = { tool: '←', arg: 'response +' + fmtT(ev.tokens) + ' tokens', tok: add };
+      L.actAt = t; L.log.push({ tool: L.act.tool, arg: L.act.arg, t: 0, at: t }); if (L.log.length > 8) L.log.shift();
+    }
+    nextEvtAt += 350 + evRng() * 900;
+  }
+  while (t >= nextSecAt) {
+    LIVES.forEach(L => { L.hist.push(L.acc); L.hist.shift(); L.acc = 0; });
+    LIVE.rateHist.push(LIVE.rateAcc); LIVE.rateHist.shift(); LIVE.rateAcc = 0;
+    nextSecAt += 1000;
+  }
+  if (!PULL.busy && t >= PULL.next) { PULL.busy = true; PULL.t0 = t; }
+  if (PULL.busy && t >= PULL.t0 + 600) pullLand(t);
+  lifeStep(t);
+}
+// Work comes in waves: a slow swell over about a minute, so the water visibly gets busy and calms down.
+function activity(t) { return 0.3 + 1.45 * Math.pow(0.5 + 0.5 * Math.sin(2 * Math.PI * (t - T0) / 58000 + 0.75), 1.6); }
+// Token events from the last 12 s (seeded with plausible history so the first frame already has a rate).
+const RECENT = [];
+(function () {
+  const r = D.rng(31);
+  for (let tt = T0 - 11000; tt < T0; tt += 350 + r() * 900) {
+    const L = LIVES[Math.floor(r() * LIVES.length)], add = Math.round((2000 + r() * 60000 + L.ctxTok) * 0.25 * activity(tt));
+    RECENT.push({ t: tt, add, h: L.s.harness, m: L.s.model, dv: L.s.device, sid: L.s.id });
+  }
+})();
+function passes(e) { return (S.harness === 'all' || e.h === S.harness) && (S.device === 'all' || e.dv === S.device); }
+// live tokens per minute for the current filters, over the last 10 s
+function liveRatePerMin() { let s = 0; for (const e of RECENT) if (e.t >= NOWT - 10000 && passes(e)) s += e.add; return s / 10 * 60; }
+// the harness (or, with one harness picked, the model) doing most of that work
+function busiestKey() {
+  const by = {}; for (const e of RECENT) if (e.t >= NOWT - 10000 && passes(e)) { const k = S.harness === 'all' ? e.h : e.m; by[k] = (by[k] || 0) + e.add; }
+  let best = null, bv = 0; for (const k in by) if (by[k] > bv) { bv = by[k]; best = k; } return best;
+}
+function demoNow() { return new Date(D.NOW.getTime() + (NOWT - T0)); }
+// Nothing but the water moves: no blinking, no breathing, no spinners.
+
+// (no animation clocks: every view is drawn in its final state)
+
+
+// ───────────────────────────── motion (r7) ─────────────────────────────
+// Every motion has a job and an end, and each is a function of one of a few clocks, so a frame can be
+// drawn for any time. With motion: still (?still=1) every one of them returns its end state: 1, or the
+// target value. The grid is redrawn 15 times a second, so durations are whole frames (200 ms is 3).
+//   A.open   the opening (page load, or r): the water fills, the number counts up, the chrome types in
+//   A.ent    the entrance of the tab on screen (the opening, or a tab switch): rules draw, rings sweep,
+//            bars and charts grow, the tab's numbers count up. A.k stretches it: 1.5 at the opening
+//   A.tabT   the tab switch itself: the body nudges in from the side the new tab is on
+//   S.overT  an overlay opening: it unfolds from its middle row
+//   PULL.at  a pull from a linked device landed: its row is lit, its numbers roll to the new values
+const A = { open: 0, ent: 0, k: 1, tabT: -1e9, tabFrom: 0, tabDir: 1 };
+function tw(t0, delay, dur, e) { return REDUCED ? 1 : (e || ease)(clamp((NOWT - t0 - delay) / dur, 0, 1)); }
+function ent(delay, dur, e) { return tw(A.ent, delay * A.k, dur * A.k, e); }
+function opn(delay, dur, e) { return tw(A.open, delay, dur, e); }
+// A number on its way to a new value. A key first seen during an entrance counts up from 0; after that it
+// rolls from where it is to wherever its value goes (a filter, a batch of tokens, a pull).
+const ROLL = new Map();
+function rollNow(r) { return r.from + (r.to - r.from) * ease(clamp((NOWT - r.t0) / r.dur, 0, 1)); }
+function roll(key, v, delay, dur, keep) {
+  if (REDUCED) return v;
+  let r = ROLL.get(key);
+  if (!r) { r = { from: 0, to: v, t0: A.ent + (delay || 0) * A.k, dur: (dur || 450) * A.k, keep: !!keep }; if (NOWT - r.t0 > r.dur) r.from = v; ROLL.set(key, r); }
+  else if (v !== r.to) { r.from = rollNow(r); r.to = v; r.t0 = NOWT; r.dur = 450; }
+  return rollNow(r);
+}
+function enter(open) {
+  A.ent = NOWT; A.k = open ? 1.5 : 1;
+  if (open) { A.open = NOWT; ROLL.clear(); }
+  else for (const [k, r] of ROLL) if (!r.keep) ROLL.delete(k);
+}
+// reveals, applied to cells a section has just drawn
+function wipe(x, y, w, h, p, bg) { // what is right of the front is not there yet
+  if (p >= 1) return;
+  for (let j = y; j < y + h; j++) for (let i = x + Math.round(w * p); i < x + w; i++) setc(i, j, ' ', null, bg || C.bg0, 0);
+}
+function fade(x, y, w, h, p, keepBg) { // text and fills come up out of what is behind them
+  if (p >= 1) return;
+  for (let j = Math.max(0, y); j < Math.min(ROWS, y + h); j++) for (let i = Math.max(0, x); i < Math.min(COLS, x + w); i++) {
+    const k = j * COLS + i; if (GC[k] === ' ' && GB[k] === C.bg0) continue;
+    if (GB[k] !== C.bg0 && !keepBg) GB[k] = mix(WATER[j], GB[k], p);
+    GF[k] = mix(GB[k] === C.bg0 ? WATER[j] : GB[k], GF[k], p);
+  }
+}
+// a tab switch: the new body starts twelve columns toward the side it came from and settles, fading in
+function tabNudge() {
+  const p = tw(A.tabT, 0, 330); if (p >= 1) return;
+  const off = Math.round((1 - p) * 12) * A.tabDir;
+  for (let y = 3; y < ROWS - 1; y++) {
+    const r = y * COLS;
+    for (let n = 0; n < COLS; n++) {
+      const x = off > 0 ? COLS - 1 - n : n, s = x - off, k = r + x;
+      if (s < 0 || s >= COLS) { GC[k] = ' '; GF[k] = C.fg1; GB[k] = C.bg0; GW[k] = 0; }
+      else { GC[k] = GC[r + s]; GF[k] = GF[r + s]; GB[k] = GB[r + s]; GW[k] = GW[r + s]; }
+    }
+  }
+  fade(0, 3, COLS, ROWS - 4, clamp(p * 1.25, 0, 1));
+}
+// an overlay unfolds from its middle row: setc is clipped to the rows that are open so far
+let CLIPY = null;
+function unfold(y, h) { const p = tw(S.overT, 0, 200), hh = Math.max(3, Math.round(h * p)), y0 = y + ((h - hh) >> 1); return [y0, hh, p]; }
+// ───────────────────────────── fonts for big numbers ─────────────────────────────
+const BIG = {
+  '0': [' ###### ', '########', '###  ###', '##    ##', '##    ##', '##    ##', '##    ##', '##    ##', '##    ##', '###  ###', '########', ' ###### '],
+  '1': ['   ##   ', '  ###   ', ' ####   ', '## ##   ', '   ##   ', '   ##   ', '   ##   ', '   ##   ', '   ##   ', '   ##   ', ' ###### ', ' ###### '],
+  '2': [' ###### ', '########', '##    ##', '      ##', '      ##', ' ###### ', '####### ', '##      ', '##      ', '##      ', '########', '########'],
+  '3': [' ###### ', '########', '##    ##', '      ##', '      ##', '  ##### ', '  ##### ', '      ##', '      ##', '##    ##', '########', ' ###### '],
+  '4': ['##    ##', '##    ##', '##    ##', '##    ##', '##    ##', '########', ' #######', '      ##', '      ##', '      ##', '      ##', '      ##'],
+  '5': ['########', '########', '##      ', '##      ', '##      ', '####### ', '########', '      ##', '      ##', '##    ##', '########', ' ###### '],
+  '6': [' ###### ', '########', '##    ##', '##      ', '##      ', '####### ', '########', '##    ##', '##    ##', '##    ##', '########', ' ###### '],
+  '7': ['########', '########', '      ##', '      ##', '     ## ', '    ##  ', '   ##   ', '   ##   ', '   ##   ', '   ##   ', '   ##   ', '   ##   '],
+  '8': [' ###### ', '########', '##    ##', '##    ##', '##    ##', ' ###### ', ' ###### ', '##    ##', '##    ##', '##    ##', '########', ' ###### '],
+  '9': [' ###### ', '########', '##    ##', '##    ##', '##    ##', '########', ' #######', '      ##', '      ##', '##    ##', '########', ' ###### '],
+  'B': ['####### ', '########', '##    ##', '##    ##', '##    ##', '####### ', '####### ', '##    ##', '##    ##', '##    ##', '########', '####### '],
+  'M': ['##    ##', '###  ###', '########', '## ## ##', '##    ##', '##    ##', '##    ##', '##    ##', '##    ##', '##    ##', '##    ##', '##    ##'],
+  'K': ['##    ##', '##   ## ', '##  ##  ', '## ##   ', '####    ', '###     ', '####    ', '## ##   ', '##  ##  ', '##   ## ', '##    ##', '##    ##'],
+  '.': ['  ', '  ', '  ', '  ', '  ', '  ', '  ', '  ', '  ', '  ', '##', '##'],
+};
+// HUGE: the 8x12 font above scaled to 12x18 px. Each source column/row gets 1 or 2 output pixels,
+// chosen so every stroke ends up exactly 3 px thick (half-block pixels are square, so 12 cols x 9 rows).
+const HCW = [1, 2, 1, 2, 1, 2, 2, 1], HRW = [1, 2, 1, 1, 2, 1, 2, 2, 1, 2, 2, 1];
+const HUGE = {};
+for (const g in BIG) {
+  const src = BIG[g], sw = src[0].length, cw = sw === 8 ? HCW : [1, 2], out = [];
+  src.forEach((row, r) => { let line = ''; for (let c = 0; c < sw; c++) line += row[c].repeat(cw[c]); for (let k = 0; k < HRW[r]; k++) out.push(line); });
+  HUGE[g] = out;
+}
+const HH = 18, HSTEP = 21;
+
+// The all-time number is an odometer. It is drawn from a value in units of its last digit; while that value
+// is on its way somewhere the last digit turns with it, and a higher digit turns during the last unit
+// before the digits below it wrap. At rest every digit sits square. A digit that changed also brightens
+// for a moment (r6). Still: the new digits are simply there.
+const TICK_MS = 180;
+function odoFormat(t) {
+  if (t >= 10e9) return { div: 1e9, unit: 'B', dec: 2, n: 4 };
+  if (t >= 1e9) return { div: 1e9, unit: 'B', dec: 2, n: 3 };
+  if (t >= 100e6) return { div: 1e6, unit: 'M', dec: 0, n: 3 };
+  if (t >= 10e6) return { div: 1e6, unit: 'M', dec: 1, n: 3 };
+  return { div: 1e6, unit: 'M', dec: 2, n: 3 };
+}
+function drawHugeGlyph(x, y, gl, cTop, cBot, shadow, gl2, turn) {
+  // gl2, turn: the wheel is part of the way from gl to gl2; both move up, three pixels apart
+  const wd = HUGE[gl][0].length, off = gl2 ? Math.round(turn * (HH + 3)) : 0;
+  const on = (i, py) => {
+    if (i < 0 || py < 0 || i >= wd || py >= HH) return false;
+    const a = py + off; if (a < HH) return HUGE[gl][a][i] === '#';
+    const b = a - HH - 3; return b >= 0 && HUGE[gl2][b][i] === '#';
+  };
+  halfBlit(x, y, wd + 1, 10, (i, py) => {
+    if (on(i, py)) return mix(cTop, cBot, py / (HH - 1));
+    if (shadow && on(i - 1, py - 1)) return C.bg2;
+    return null;
+  });
+}
+const FLASH = { key: '', digits: '', t0: [] };
+function digitFlash(key, digits) { // brightness 0..1 per digit position
+  if (FLASH.key !== key || FLASH.digits.length !== digits.length) { FLASH.key = key; FLASH.digits = digits; FLASH.t0 = digits.split('').map(() => -1e9); }
+  else if (digits !== FLASH.digits) { for (let i = 0; i < digits.length; i++) if (digits[i] !== FLASH.digits[i]) FLASH.t0[i] = NOWT; FLASH.digits = digits; }
+  return FLASH.t0.map(t => REDUCED ? 0 : 1 - ease(clamp((NOWT - t) / TICK_MS, 0, 1)));
+}
+const ODO = { frac: 1 };
+function drawOdometer(x, y, v, fmt) {
+  const place = fmt.div / Math.pow(10, fmt.dec), n = fmt.n, target = Math.floor(Math.max(0, v) / place + 1e-6);
+  const q = roll('hero', target, 160, 800, true), moving = Math.abs(q - target) > 1e-6;
+  ODO.frac = target > 0 ? clamp(q / target, 0, 1) : 1;
+  const digits = String(Math.floor(q + 1e-6) % Math.pow(10, n)).padStart(n, '0');
+  const fb = digitFlash([S.harness, S.device].join('|'), digits);
+  const top = C.fg0, bot = mix(C.fg0, C.fg1, 0.55); // lit from above, like A's number
+  let cx = x, leading = true;
+  for (let j = n - 1; j >= 0; j--) {
+    const i = n - 1 - j, d = +digits[i], pw = Math.pow(10, j);
+    const turn = moving ? clamp(q % pw - (pw - 1), 0, 1) : 0;
+    if (d !== 0 || j <= fmt.dec || turn > 0) leading = false;
+    if (leading) drawHugeGlyph(cx, y, String(d), C.bg3, C.bg3, false);
+    else drawHugeGlyph(cx, y, String(d), top, mix(bot, C.fg0, fb[i]), true, turn > 0 ? String((d + 1) % 10) : null, turn);
+    cx += 14;
+    if (j === fmt.dec && fmt.dec > 0) { drawHugeGlyph(cx, y, '.', top, bot, true); cx += 5; }
+  }
+  drawHugeGlyph(cx, y, fmt.unit, C.accent, mix(C.accent, C.bg0, 0.28), true);
+  return cx + 12;
+}
+
+// ───────────────────────────── chrome: top bar, filters, keys ─────────────────────────────
+function topBar() {
+  fillBg(0, 0, COLS, 1, C.bg1);
+  put(2, 0, 'mntr', C.fg0, C.bg1, true);
+  let x = 10; const pt = tw(A.tabT, 0, 200);
+  TABS.forEach((t, i) => {
+    // the accent moves from the tab that was left to the one that is on, over three frames
+    const on = S.tab === i, was = i === A.tabFrom && pt < 1, x0 = x;
+    const cn = on ? mix(C.fg2, C.accent, pt) : was ? mix(C.accent, C.fg2, pt) : C.fg2;
+    const ct = on ? mix(C.fg1, C.accent, pt) : was ? mix(C.accent, C.fg1, pt) : C.fg1;
+    x = put(x, 0, String(i + 1), cn, C.bg1, on); x = put(x, 0, ' ' + t, ct, C.bg1, on);
+    hit(x0 - 1, 0, x - x0 + 2, 1, () => setTab(i));
+    x += 3;
+  });
+  wipe(10, 0, x - 10, 1, opn(0, 400), C.bg1);     // the opening: the tabs type in
+  const nLive = liveFiltered(true).length;
+  const t = demoNow(), clock = String(t.getHours()).padStart(2, '0') + ':' + String(t.getMinutes()).padStart(2, '0');
+  const list = [[String(nLive), C.fg0, true], [' live', C.fg2], ['     ', null], [clock, C.fg0, true]];
+  segs(COLS - 2 - segLen(list), 0, list, C.bg1);
+  fade(COLS - 24, 0, 24, 1, opn(200, 330), true);
+}
+function filterBar() {
+  const y = 1; solid(0, y, COLS, 1);
+  let x = 2;
+  // the device comes first: every linked device, or one of them
+  ['all'].concat(DEVID).forEach((d, i) => {
+    const on = S.device === d, x0 = x;
+    if (d !== 'all') { setc(x, y, '█', DEVTONE[i - 1]); x += 2; }
+    x = put(x, y, d === 'all' ? 'all devices' : d, on ? C.accent : C.fg2, null, on);
+    hit(x0, y, x - x0, 1, () => setDevice(d));
+    x += 3;
+  });
+  setc(x, y, '│', C.rule); x += 4;
+  FILTER_ORDER.forEach(h => {
+    const on = S.harness === h, x0 = x;
+    if (h !== 'all') { x = swatch(x, y, series(h), 1); x += 1; }
+    x = put(x, y, h === 'all' ? 'all harnesses' : HNAME[h], on ? C.accent : C.fg2, null, on);
+    hit(x0, y, x - x0, 1, () => setHarness(h));
+    x += 3;
+  });
+  let rx = COLS - 2;
+  if (S.tab === 0) {
+    const hOn = S.view === 'hourly';
+    rx = putR(rx, y, 'hourly', hOn ? C.accent : C.fg2, null, hOn); hit(rx, y, 6, 1, () => setView('hourly'));
+    rx = putR(rx - 2, y, 'daily', !hOn ? C.accent : C.fg2, null, !hOn); hit(rx, y, 5, 1, () => setView('daily'));
+    rx -= 5;
+  }
+  rx = putR(rx, y, S.range, C.fg0, null, true); hit(rx, y, S.range.length, 1, () => cycleRange(1));
+  rx = putR(rx - 2, y, 'range', C.fg2);
+  fade(0, y, COLS, 1, opn(130, 330));
+}
+function keyHints() {
+  const y = ROWS - 1; fillBg(0, y, COLS, 1, C.bg1);
+  const items = [['1-6', 'tabs'], ['v', 'device'], ['h', 'harness'], ['t', 'range']];
+  if (S.tab === 0) items.push(['d', 'daily/hourly'], ['← → ↑ ↓', 'inspect a day'], ['enter', 'details']);
+  if (S.tab === 1) items.push(['↑ ↓', 'select'], ['enter', 'details'], ['y', 'copy resume']);
+  if (S.tab === 2) items.push(['p', 'pull now']);
+  items.push(['r', 'replay'], ['?', 'help'], ['q', 'quit']);
+  let x = 2;
+  for (const [k, l] of items) { const x0 = x; x = put(x, y, k, C.fg0, C.bg1, true); x = put(x, y, ' ' + l, C.fg2, C.bg1) + 4; if (k === 'r') hit(x0, y, x - x0 - 4, 1, replay); }
+  const rpm = liveRatePerMin();
+  const tail = (rpm > 0 ? [[fmtT(rpm), C.fg1], [' tokens/min', C.fg2]] : [['nothing running', C.fg2]]).concat([['   motion ', C.fg2], [REDUCED ? 'still' : 'full', C.fg1]]);
+  if (x + segLen(tail) + 2 < COLS) { const tx = COLS - 2 - segLen(tail); segs(tx, y, tail, C.bg1); hit(COLS - 14, y, 12, 1, toggleMotion); }
+  fade(0, y, COLS, 1, opn(650, 330), true);
+}
+// ───────────────────────────── dashboard ─────────────────────────────
+// Main column (cols 4-131): three sections on one grid, each under its own rule, two empty rows apart.
+//   all time   the number, the share ring and its legend (rows 3-16)
+//   activity   one square per day, weeks as columns (rows 19-27)
+//   models     one small area chart per model on one time axis (rows 29-45)
+// The calendar and the model charts share an 18-column label gutter, so both plots start at col 22 and
+// end at col 131. Side column (cols 136-177): live, quotas, sync.
+// The water gets room of its own: rows 46-50 across the whole width (the tank), the four rows under the
+// number (15-18) and the gaps in the side column. Fish rest there in full view and pass behind the
+// sections on their way from one to the other.
+const LX = 4, LW = 128, RX = LX + LW - 1, SX = 136, SW = 42, TOP = 3, GUT = 18, PX0 = LX + GUT;
+const HERO = { y: 5, leg: 6, strip: 16, sw: 74 }, CAL = { y: 19, weeks: 55 }, MOD = { y: 29, n: 5, pw: 100 };
+const SIDE = { live: 3, quotas: 19, dev: 37 };
+const pctStr = f => { const p = f * 100; return (p >= 99.5 ? '100' : p > 0 && p < 1 ? '<1' : String(Math.round(p))) + '%'; };
+
+function drawHero(V) {
+  const here = S.device !== 'all' && DEV[devIdx()].here;
+  const scope = S.device === 'all' ? [['all ' + DEV.length + ' devices', C.fg0]] : [[S.device, C.accent, true], [here ? ' · this machine' : '', C.fg1]];
+  rule(LX, TOP, LW, [['all time · ', C.fg1]].concat(scope), [['since ' + fmtSince(V.since), C.fg2]]);
+  const x1 = drawOdometer(LX, HERO.y, V.allTime, odoFormat(V.allTime));
+  solid(LX - 1, HERO.y, x1 - LX + 2, 10); // the number stays clean: fish pass behind the whole block
+  drawStrip(LX, HERO.strip, HERO.sw);
+}
+// Under the number: one bar its width, a segment per linked device, this machine first. The devices add up
+// to the number above, and at the opening the bar fills in step with the count: when the number passes a
+// device's share, its segment is full. With one device in scope the others go dark.
+function drawStrip(x, y, w) {
+  const DV = dview(), devs = DV.devs.filter(q => q.all > 0), tot = sum(devs.map(q => q.all)) || 1, n = devs.length, bw = w - (n - 1);
+  const frac = S.device === 'all' ? ODO.frac : 1;
+  let acc = 0;
+  devs.forEach((dx, i) => {
+    const a0 = Math.round(acc / tot * bw), a1 = Math.round((acc + dx.all) / tot * bw); acc += dx.all;
+    const sx = x + a0 + i, sw = Math.max(1, a1 - a0), d = dx.d, dv = dx.dv, sel = S.device === dv.id, off = S.device !== 'all' && !sel;
+    const col = off ? C.bg3 : mix(DEVTONE[d], C.fg0, pulse(d));
+    const lit = clamp(frac * bw * 2 - a0 * 2, 0, sw * 2);
+    for (let c = 0; c < sw; c++) { const v = clamp(lit - c * 2, 0, 2); setc(sx + c, y, v === 1 ? '▖' : '▄', v ? col : C.bg2); }
+    const ch = chip(d);
+    const lab = [[dv.id, sel ? C.accent : off ? C.fg2 : C.fg0, !off], [dv.here && i === 0 ? ' · this machine' : '', C.fg2], ch ? [' ' + ch, C.fg0, true] : [' ' + fmtT(dx.all), off ? C.fg2 : C.fg1]];
+    const lx = i === n - 1 && i > 0 ? x + w - segLen(lab) : sx;
+    segs(lx, y + 1, lab); fade(lx, y + 1, segLen(lab), 1, clamp(lit / 6, 0, 1));
+    hit(sx, y, sw, 2, () => setDevice(sel ? 'all' : dv.id));
+  });
+  solid(x - 1, y, w + 2, 2);
+}
+
+// ── the share ring ──
+// Drawn in sub-cell pixels with hard edges: a pixel belongs to a slice or it does not, so no colour is
+// blended and the outline stays crisp. In octants the pixels are square and half the size of a half-block
+// pixel each way, so the circle reads round.
+// Every slice is an annular sector: cut by the inner and the outer radius and by two straight gaps. A gap
+// is a straight band of water along the radius between two slices, the same number of pixels wide all the
+// way (counted across for a steep gap, down for a flat one). A cell holds two colours, a slice and the
+// water, so a gap has to be wide enough that no cell ends up with a slice on each side of it. Each gap
+// takes the thinnest width that manages that at its angle (one pixel near vertical, up to a cell's height
+// on a diagonal), after trying to slide sideways by up to half a pixel. No slice is ever trimmed to fit.
+// A gap close to upright or level is drawn exactly so (pieSnap), and the thin slices are turned to the top,
+// where their edges are closest to upright (pieAngles).
+// Geometry is in world units (octant pixels: half a column by a quarter row). The focused slice is marked
+// in the legend and the hole, not by moving it.
+// r7: the same raster draws every ring on screen (the share of harnesses, of devices, of a device's
+// accounts, of models): the geometry is a parameter (P: centre and radii in world units).
+const PIE = { cx: 191, cy: 42, R1: 24, R0: 15.4, legX: 112, vis: 2, pad: 2 };
+// display angles: a slice too small to see gets room for vis pixels of itself between its two gaps
+function pieAngles(items, rot, P) {
+  P = P || PIE;
+  const tot = sum(items.map(s => s.v)) || 1, n = items.length, MIN = n > 1 ? (PIE.vis + PIE.pad) / ((P.R0 + P.R1) / 2) / (2 * Math.PI) : 0;
+  let sh = items.map(s => s.v / tot);
+  const add = sum(sh.map(f => f < MIN ? MIN - f : 0)), big = sum(sh.filter(f => f >= MIN)) || 1;
+  const small = sh.map(f => f < 2.2 * MIN); // thin enough that a slanted edge would show its steps
+  sh = sh.map(f => f < MIN ? MIN : f - add * f / big);
+  if (rot == null) { // the longest run of thin slices sits centred on 12 o'clock, where its edges are closest to upright
+    rot = 0; let bl = 0;
+    for (let i = 0; i < n; i++) {
+      if (!small[i] || small[(i + n - 1) % n]) continue;
+      let l = 0; while (l < n && small[(i + l) % n]) l++;
+      if (l > bl && l < n) { bl = l; let s0 = sum(sh.slice(0, i)), w = 0; for (let j = 0; j < l; j++) w += sh[(i + j) % n]; rot = -(s0 + w / 2) * 2 * Math.PI; }
+    }
+  }
+  let a = rot; return sh.map(f => { const o = { a0: a, a1: a + f * 2 * Math.PI }; a = o.a1; return o; });
+}
+// a gap: the band around the ray at clock angle phi, slid sideways by off, nt pixels wide
+function pieBand(phi, off, nt, wx, wy) {
+  const nx = Math.cos(phi), ny = Math.sin(phi), steep = Math.abs(nx) >= Math.abs(ny);
+  return { phi, nx, ny, ux: ny, uy: -nx, steep, off: off * (steep ? wx : wy), nt, half: nt * (steep ? wx : wy) / 2, reach: 1 };
+}
+// A gap within 8.6 degrees of upright or level drifts under two thirds of a pixel across the ring's width,
+// which is inside the rounding. It is drawn exactly upright or level, one pixel wide, on the pixel row or
+// column the ray crosses at mid radius: no step in it at all.
+function pieSnap(phi, wx, wy, gx, gy, P) {
+  const q = Math.round(phi / (Math.PI / 2)), ps = q * Math.PI / 2, d = phi - ps; if (Math.abs(d) > 0.15) return null;
+  const b = pieBand(ps, 0, 1, wx, wy); b.nx = Math.round(b.nx); b.ny = Math.round(b.ny); b.ux = b.ny; b.uy = -b.nx;
+  const at = (P.R0 + P.R1) / 2 * Math.sin(d) * (b.steep ? b.nx : b.ny), w = b.steep ? wx : wy, g = b.steep ? gx : gy;
+  b.off = (g + (Math.floor((at - g) / w) + 0.5) * w) * (b.steep ? b.nx : b.ny); b.reach = 2.5;
+  return b;
+}
+function pieSide(b, x, y) { // 0 in the gap, -1 before it (counter-clockwise), 1 after it; 2 nowhere near it
+  const p = x * b.nx + y * b.ny;
+  if (x * b.ux + y * b.uy <= 0 || Math.abs(p) > 9) return 2;
+  const d = b.steep ? x - (b.off - y * b.ny) / b.nx : y - (b.off - x * b.nx) / b.ny;
+  if (Math.abs(d) < b.half - 1e-6) return 0;
+  return p - b.off > 0 ? 1 : -1;
+}
+// -> [cell index, pattern, slice, the clock position (0..1 from 12 o'clock) of each pixel of the pattern]
+function pieRaster(geo, P) {
+  P = P || PIE;
+  const cx = P.cx, cy = P.cy, R1 = P.R1, R0 = P.R0;
+  const n = geo.length, TWO = Math.PI * 2, Q = 4, wx = 2 / SXN, wy = 4 / SYN;
+  const c0 = Math.floor((cx - R1) / 2), c1 = Math.ceil((cx + R1) / 2) - 1, r0 = Math.floor((cy - R1) / 4), r1 = Math.ceil((cy + R1) / 4) - 1;
+  const CW = c1 - c0 + 1, CH = r1 - r0 + 1, FW = CW * SXN, FH = CH * SYN;
+  const ring = new Uint8Array(FW * FH), PX = new Float32Array(FW * FH), PY = new Float32Array(FW * FH);
+  for (let y = 0; y < FH; y++) for (let x = 0; x < FW; x++) { // the ring itself: inside both radii, 16 samples per pixel
+    let c = 0;
+    for (let j = 0; j < Q; j++) for (let i = 0; i < Q; i++) { const d = Math.hypot(c0 * 2 + (x + (i + 0.5) / Q) * wx - cx, r0 * 4 + (y + (j + 0.5) / Q) * wy - cy); if (d <= R1 && d >= R0) c++; }
+    ring[y * FW + x] = c * 2 >= Q * Q ? 1 : 0; PX[y * FW + x] = c0 * 2 + (x + 0.5) * wx - cx; PY[y * FW + x] = r0 * 4 + (y + 0.5) * wy - cy;
+  }
+  // how many cells would hold a slice on each side of this gap, plus places where the two sides touch
+  const seen = new Uint8Array(CW * CH), side = new Int8Array(FW * FH);
+  const clash = b => {
+    seen.fill(0); let bad = 0;
+    for (let q = 0; q < FW * FH; q++) {
+      side[q] = 0; if (!ring[q]) continue;
+      const sd = pieSide(b, PX[q], PY[q]); if (sd === 2 || sd === 0) continue;
+      side[q] = sd; seen[((q / FW / SYN) | 0) * CW + ((q % FW / SXN) | 0)] |= sd < 0 ? 1 : 2;
+    }
+    for (let k = 0; k < CW * CH; k++) if (seen[k] === 3) bad++;
+    for (let q = 0; q < FW * FH; q++) { if (!side[q]) continue; if (q % FW < FW - 1 && side[q + 1] === -side[q]) bad++; if (q + FW < FW * FH && side[q + FW] === -side[q]) bad++; }
+    return bad;
+  };
+  const B = [];
+  if (n > 1) for (let k = 0; k < n; k++) {
+    let best = pieSnap(geo[k].a0, wx, wy, c0 * 2 - cx, r0 * 4 - cy, P); if (best && clash(best)) best = null;
+    if (!best) search: for (let nt = 1; nt <= 4; nt++) for (const off of [0, 0.25, -0.25, 0.5, -0.5]) { const b = pieBand(geo[k].a0, off, nt, wx, wy); if (!clash(b)) { best = b; break search; } }
+    B.push(best || pieBand(geo[k].a0, 0, 4, wx, wy));
+  }
+  // every ring pixel: its slice by angle, set right against the two gaps beside it, or nothing inside a gap
+  const px = new Int8Array(FW * FH).fill(-1);
+  for (let q = 0; q < FW * FH; q++) {
+    if (!ring[q]) continue;
+    const x = PX[q], y = PY[q]; let phi = Math.atan2(x, -y) - geo[0].a0; phi -= Math.floor(phi / TWO) * TWO;
+    let k = 0; while (k < n - 1 && phi >= geo[k].a1 - geo[0].a0) k++;
+    if (n > 1) {
+      const sa = pieSide(B[k], x, y), sb = pieSide(B[(k + 1) % n], x, y);
+      if (sa === 0 || sb === 0) continue;
+      // a gap slid sideways by a fraction of a pixel takes the pixels between it and the ray along with it
+      const b0 = B[k], b1 = B[(k + 1) % n];
+      if (sa === -1 && Math.abs(x * b0.nx + y * b0.ny) < b0.reach) k = (k + n - 1) % n;
+      else if (sb === 1 && Math.abs(x * b1.nx + y * b1.ny) < b1.reach) k = (k + 1) % n;
+    }
+    px[q] = k;
+  }
+  const out = [], cnt = new Uint8Array(n);
+  for (let Y = 0; Y < CH; Y++) for (let X = 0; X < CW; X++) {
+    cnt.fill(0); let keep = -1;
+    for (let r = 0; r < SYN; r++) for (let c = 0; c < SXN; c++) { const o = px[(Y * SYN + r) * FW + X * SXN + c]; if (o >= 0 && ++cnt[o] > (keep < 0 ? 0 : cnt[keep])) keep = o; }
+    if (keep < 0) continue;
+    let bits = 0; const ang = new Float32Array(SXN * SYN); // (a cell with two slices cannot happen with the gaps above; if it ever did, the larger part stays)
+    for (let r = 0; r < SYN; r++) for (let c = 0; c < SXN; c++) {
+      const q = (Y * SYN + r) * FW + X * SXN + c; if (px[q] !== keep) continue;
+      bits |= 1 << (r * SXN + c);
+      let f = Math.atan2(PX[q], -PY[q]) / TWO; if (f < 0) f += 1; ang[r * SXN + c] = f;
+    }
+    out.push([(r0 + Y) * COLS + c0 + X, bits, keep, ang]);
+  }
+  out.gaps = B.map(b => b.nt);
+  return out;
+}
+// A ring anywhere on the screen. It is rasterised once for a set of shares and kept; the sweep only masks
+// the kept cells: a pixel shows once the hand, going clockwise from 12 o'clock, has passed it. Still: p is 1.
+const RINGS = new Map();
+function ring(id, items, P, p) { // items: [{ v, color }]
+  if (!items.length) return;
+  const tot = sum(items.map(s => s.v)) || 1, key = items.map(s => (s.v / tot).toFixed(3)).join() + '@' + P.cx + ',' + P.cy + ',' + P.R1;
+  let c = RINGS.get(id);
+  if (!c || c.key !== key) { c = { key, cells: pieRaster(pieAngles(items, undefined, P), P) }; RINGS.set(id, c); }
+  for (const [k, bits, a, ang] of c.cells) {
+    let b = bits;
+    if (p < 1) { b = 0; for (let i = 0; i < ang.length; i++) if ((bits >> i) & 1 && ang[i] <= p) b |= 1 << i; if (!b) continue; }
+    GC[k] = mosaicChar(b); GW[k] = 0; GF[k] = items[a].color;
+  }
+  const x0 = Math.floor((P.cx - P.R1) / 2), y0 = Math.floor((P.cy - P.R1) / 4);
+  solid(x0 - 1, y0, Math.ceil((P.cx + P.R1) / 2) + 2 - x0, Math.ceil((P.cy + P.R1) / 4) - y0);
+}
+// review aid (?pietest=1): rings at many splits and rotations, to check the gaps at every angle
+const PIETEST = P0.get('pietest') === '1';
+function pieTest() {
+  const hs = ['claude', 'opencode', 'codex', 'muse', 'gemini'];
+  const sets = [[80, 14, 1, 4, 0.9], [50, 50], [34, 33, 33], [25, 25, 25, 25], [40, 30, 20, 10], [20, 20, 20, 20, 20], [62, 21, 14, 3], [90, 4, 3, 2, 1], [45, 1, 45, 9], [30, 25, 20, 15, 10], [8, 8, 8, 8, 68], [55, 45]];
+  for (let i = 0; i < 21; i++) {
+    const cx = 28 + (i % 7) * 50 + (i % 2), cy = 38 + ((i / 7) | 0) * 60, vals = sets[i % sets.length];
+    // the last row: the small rings of r7 (a device's accounts at R 13, the side column's devices at R 8)
+    const P = i >= 14 ? { cx, cy, R1: i % 2 ? 8 : 13, R0: i % 2 ? 4 : 8.5 } : Object.assign({}, PIE, { cx, cy });
+    const cells = pieRaster(pieAngles(vals.map(v => ({ v })), i < 7 || i >= 14 ? undefined : i * 0.37, P), P);
+    for (const [k, bits, a] of cells) { GC[k] = mosaicChar(bits); GW[k] = 0; GF[k] = C[hs[a % 5]]; }
+    putC(Math.floor(cx / 2), Math.floor(cy / 4) + 7, 'gaps ' + cells.gaps.join(' '), C.fg2);
+  }
+}
+function drawPie(V) {
+  const items = V.allSplit, n = items.length, tot = sum(items.map(s => s.v)) || 1;
+  if (!n) return;
+  const { cx, cy, R1 } = PIE;
+  const biggest = items.reduce((b, s, i) => s.v > items[b].v ? i : b, 0);
+  const focus = (S.focusSlice != null && NOWT < S.focusUntil) ? Math.min(S.focusSlice, n - 1) : biggest;
+  ring('hero', items.map(s => ({ v: s.v, color: s.st.color })), PIE, ent(160, 560));
+  // the ring keeps its column down to the next section: nothing swims through the hole, and a fish in a
+  // harness colour never ends up against a slice of the same colour
+  { const x0 = Math.floor((cx - R1) / 2) - 1, y0 = Math.floor((cy - R1) / 4); solid(x0, y0, Math.ceil((cx + R1) / 2) + 1 - x0, CAL.y - y0); }
+  // in the hole: the focused share and its name, as plain text
+  const f = items[focus], xc = Math.floor(cx / 2), yc = Math.floor(cy / 4);
+  putC(xc, yc, pctStr(roll('ph', f.v / tot, 420, 420)), C.fg0, null, true);
+  putC(xc, yc + 1, trunc(f.name, 11), C.fg2);
+  fade(xc - 6, yc, 13, 2, ent(420, 300));
+  // legend: beside the ring, in series order, on the number's rows: swatch, name, share
+  items.slice(0, 5).forEach((s, i) => {
+    const lx = PIE.legX, ly = HERO.leg + i * 2, on = i === focus;
+    swatch(lx, ly, s.st, 2);
+    put(lx + 3, ly, trunc(s.name, 11), on ? C.fg0 : C.fg1, null, on);
+    putR(RX, ly, pctStr(s.v / tot), on ? C.fg0 : C.fg2, null, on);
+    fade(lx, ly, RX - lx + 1, 1, ent(240 + i * 60, 300));
+    hit(lx, ly, RX - lx + 1, 1, () => { S.focusSlice = i; S.focusUntil = NOWT + 8000; });
+  });
+  solid(PIE.legX - 1, HERO.leg, RX - PIE.legX + 3, Math.min(n, 5) * 2 - 1);
+}
+
+// ── activity: one square per day, weeks as columns, Monday on top ──
+// A day is two cells wide and one row tall, which is square on a 1:2 cell. The square itself is drawn a
+// little smaller, so every day has a gap on its right and above it: the left cell is ▆ (the lower three
+// quarters) and the right cell is the left half of the same height (an octant; a sextant comes close).
+// Without those glyphs a day is ■ and a space. Five steps of one hue, by quintile of the days shown; a day
+// with nothing is a bg2 square, so it still reads as a day.
+const SQ = GM === 'octant' ? ['▆', OCT[84]] : GM === 'sextant' ? [SEX[60], SEX[20]] : ['■', ' '];
+const RAMP = [0.2, 0.38, 0.57, 0.78, 1];
+function calColor(level) { return level ? mix(C.bg2, S.harness === 'all' ? C.fg1 : C[S.harness], RAMP[level - 1]) : C.bg2; }
+let CALC = null, CALKEY = '';
+function calData() {
+  const key = [S.harness, S.device, LIVE.ver].join('|');
+  if (CALC && key === CALKEY) return CALC;
+  const keys = keysNow(), W = CAL.weeks, wdToday = (dOf(D.daily[ND - 1].date).getDay() + 6) % 7;
+  const first = ND - 1 - wdToday - (W - 1) * 7;      // the Monday of the first column, as a day index
+  const vals = new Float64Array(W * 7).fill(-1), nz = []; // -1: no such day (before the data, or after today)
+  for (let i = 0; i < W * 7; i++) { const di = first + i; if (di < 0 || di >= ND) continue; let v = 0; for (const k of keys) v += dayV(k, di); vals[i] = v; if (v > 0) nz.push(v); }
+  nz.sort((a, b) => a - b);
+  const q = p => nz.length ? nz[Math.min(nz.length - 1, Math.floor(p * nz.length))] : 0;
+  CALC = { first, vals, th: [q(0.2), q(0.4), q(0.6), q(0.8)] }; CALKEY = key; return CALC;
+}
+function calLevel(v, th) { if (v <= 0) return 0; let l = 1; for (const t of th) if (v >= t) l++; return l; }
+function calMove(dd) { // the arrow keys: a week left or right, a day up or down
+  const Cd = calData(), lo = Math.max(0, Cd.first), hi = ND - 1;
+  S.cursor = S.cursor == null ? hi : clamp(S.cursor + dd, lo, hi);
+}
+function drawCalendar() {
+  const Cd = calData(), W = CAL.weeks, x0 = PX0, y0 = CAL.y + 2;
+  const sel = S.cursor != null ? S.cursor - Cd.first : -1;
+  let right;
+  if (sel >= 0 && sel < W * 7 && Cd.vals[sel] >= 0) {
+    right = [[fmtDayLong(D.daily[S.cursor].date), C.fg1], ['   ', null], [fmtT(Cd.vals[sel]), C.fg0, true]];
+    if (S.device === 'all') { // the day, device first
+      const di = S.cursor, by = DEV.map((_, d) => sum(keysNow().map(k => (isH(k) ? D.daily[di].byHarness[k] : MD[k][di]) * HDW[hOf(k)][di][d]))), bt = sum(by) || 1;
+      right.push(['   ', null]); DEV.forEach((dv, d) => right.push([(d ? ' · ' : '') + dv.id + ' ', C.fg2], [pctStr(by[d] / bt), C.fg1]));
+    }
+  }
+  else { right = [['less ', C.fg2]]; for (let l = 1; l <= 5; l++) right.push([SQ[0], calColor(l)], [SQ[1], calColor(l)]); right.push([' more', C.fg2]); }
+  rule(LX, CAL.y, LW, 'activity', right);
+  [['Mon', 0], ['Wed', 2], ['Fri', 4]].forEach(([s, r]) => put(x0 - 4, y0 + r, s, C.fg2));
+  // month labels over the week that holds the 1st; January carries the year
+  const labs = [];
+  for (let w = 0; w < W; w++) for (let d = 0; d < 7; d++) {
+    const di = Cd.first + w * 7 + d; if (di < 0 || di >= ND) continue;
+    const ds = D.daily[di].date; if (ds.slice(8) === '01') labs.push([w, ds.slice(5, 7) === '01' ? ds.slice(0, 4) : MON[+ds.slice(5, 7) - 1]]);
+  }
+  if ((!labs.length || labs[0][0] >= 2) && Cd.first >= 0) labs.unshift([0, MON[+D.daily[Cd.first].date.slice(5, 7) - 1]]);
+  for (const [w, s] of labs) if (x0 + w * 2 + s.length - 1 <= RX) put(x0 + w * 2, y0 - 1, s, C.fg2);
+  for (let w = 0; w < W; w++) for (let d = 0; d < 7; d++) {
+    const i = w * 7 + d, v = Cd.vals[i]; if (v < 0) continue;
+    const X = x0 + w * 2, Y = y0 + d, col = i === sel ? C.accent : mix(C.bg2, calColor(calLevel(v, Cd.th)), ent(220 + w * 7, 260));
+    setc(X, Y, SQ[0], col); if (SQ[1] !== ' ') setc(X + 1, Y, SQ[1], col);
+    hit(X, Y, 2, 1, () => { S.cursor = Cd.first + i; });
+  }
+  fade(x0 - 5, y0 - 1, RX - x0 + 6, 8, ent(140, 260));
+  solid(x0 - 5, y0 - 1, RX - x0 + 6, 8);
+}
+
+// ── models: one small area chart per model, one time axis ──
+// Three of the top models are Claude models in one colour, so each model gets its own row: position tells
+// them apart, not colour. Each row is two cells tall (16 steps) and scaled to its own peak, which is
+// printed under the name; the total and the share of the range are on the right.
+let GCACHE = null, GKEY = '';
+function getGraph() {
+  const key = [S.harness, S.range, S.device, S.view, LIVE.ver].join('|');
+  if (GCACHE && key === GKEY) return GCACHE;
+  const ids = S.harness === 'all' ? D.models.map(m => m.id) : keysNow(), ticks = [];
+  let n, val, hi = () => true, unit, note = '';
+  if (S.view === 'hourly' || S.range === '24h') {
+    n = S.range === '24h' ? 24 : Math.min(96, NH); unit = 'hour'; note = 'last ' + n + ' hours';
+    val = (id, i) => hourV(id, NH - n + i);
+    for (let i = 1; i < n; i++) { const ts = D.hourly[NH - n + i].ts, hr = +ts.slice(11, 13); if (n === 24 ? hr % 6 === 0 : hr === 0) ticks.push([i, n === 24 ? ts.slice(11, 16) : WD[dOf(ts).getDay()]]); }
+    ticks.push([n - 1, 'now', true]);
+  } else if (S.range === 'all') {
+    n = Math.ceil(ND / 7); unit = 'week';
+    const b0 = i => ND - (n - i) * 7;                 // week i covers days [b0, b0 + 7)
+    val = (id, i) => { let s = 0; for (let di = Math.max(0, b0(i)); di < b0(i) + 7; di++) s += dayV(id, di); return s; };
+    for (let i = 0; i < n - 1; i++) for (let di = Math.max(0, b0(i)); di < b0(i) + 7; di++) {
+      const ds = D.daily[di].date, mo = +ds.slice(5, 7) - 1; if (ds.slice(8) === '01' && mo % 3 === 0) ticks.push([i, mo === 0 ? ds.slice(0, 4) : MON[mo]]);
+    }
+    ticks.push([n - 1, 'this week', true]);
+  } else {
+    n = S.range === '90d' ? 90 : 30; unit = 'day';
+    const hiN = RANGE_DAYS[S.range]; hi = i => i >= n - hiN;
+    val = (id, i) => dayV(id, ND - n + i);
+    for (let i = 0; i < n - 1; i++) { const ds = D.daily[ND - n + i].date, k = n - 1 - i; if (n === 30 ? k % 7 === 0 : ds.slice(8) === '01') ticks.push([i, n === 30 ? fmtShort(ds) : MON[+ds.slice(5, 7) - 1]]); }
+    ticks.push([n - 1, 'today', true]);
+  }
+  const rows = ids.map(id => {
+    const a = new Float64Array(n); let tot = 0, mx = 0;
+    for (let i = 0; i < n; i++) { a[i] = val(id, i); if (hi(i)) tot += a[i]; if (a[i] > mx) mx = a[i]; }
+    return { id, a, tot, mx, st: S.harness === 'all' ? series(MBY[id].harness) : series(id) };
+  }).filter(r => r.tot > 0).sort((a, b) => b.tot - a.tot);
+  GCACHE = { n, unit, note, hi, ticks, rows, all: sum(rows.map(r => r.tot)) }; GKEY = key; return GCACHE;
+}
+// today's end of the charts grows over one tick when tokens land (a filter or view change simply redraws)
+const GROW = { key: '', from: 0, to: 0, t0: -1e9 };
+function grownValue() { return GROW.from + (GROW.to - GROW.from) * ease(clamp((NOWT - GROW.t0) / TICK_MS, 0, 1)); }
+function grownToday(total) {
+  const key = [S.harness, S.range, S.device, S.view].join('|');
+  if (REDUCED || GROW.key !== key) { GROW.key = key; GROW.from = GROW.to = total; GROW.t0 = -1e9; return total; }
+  if (total !== GROW.to) { GROW.from = grownValue(); GROW.to = total; GROW.t0 = NOWT; }
+  return grownValue();
+}
+function drawModels() {
+  const G = getGraph(), n = G.n, top = G.rows.slice(0, MOD.n), pw = MOD.pw, y0 = MOD.y + 2;
+  const note = (G.rows.length > top.length ? 'top ' + top.length + ' of ' + G.rows.length + ' · ' : '') + 'tokens per ' + G.unit + (G.note ? ' · ' + G.note : '') + ' · each row to its own peak';
+  rule(LX, MOD.y, LW, 'models', [[note, C.fg2]]);
+  if (!top.length) { put(PX0, y0, 'no model use in this range', C.fg2); return; }
+  const last = sum(G.rows.map(r => r.a[n - 1])), g = last > 0 ? grownToday(last) / last : 1;
+  top.forEach((r, i) => {
+    const y = y0 + i * 3, first = i === 0, t0 = 300 + i * 70, pr = ent(t0, 440);
+    swatch(LX, y, r.st, 2);
+    put(LX + 3, y, trunc(shortModel(r.id), GUT - 4), first ? C.fg0 : C.fg1, null, first);
+    put(LX + 3, y + 1, 'peak ' + fmtT(r.mx), C.fg2);
+    for (let c = 0; c < pw; c++) { // the line between the points, one column at a time
+      const t = (c + 0.5) / pw * n - 0.5, i0 = clamp(Math.floor(t), 0, n - 1), i1 = Math.min(n - 1, i0 + 1), fr = clamp(t - i0, 0, 1);
+      const va = r.a[i0] * (i0 === n - 1 ? g : 1), vb = r.a[i1] * (i1 === n - 1 ? g : 1), v = (va + (vb - va) * fr) * clamp(pr * 1.35 - c / pw * 0.35, 0, 1);
+      const e = v > 0 ? clamp(Math.round(v / r.mx * 16), 1, 16) : 0, X = PX0 + c;
+      const col = G.hi(clamp(Math.round(t), 0, n - 1)) ? r.st.color : C.bg3;
+      if (!e) { setc(X, y + 1, '▁', C.bg2); continue; }
+      setc(X, y + 1, VB[Math.min(8, e)], col); if (e > 8) setc(X, y, VB[e - 8], col);
+    }
+    putR(RX, y, fmtT(roll('dm' + r.id, r.tot, t0, 440)), first ? C.fg0 : C.fg1, null, first);
+    putR(RX, y + 1, pctStr(G.all > 0 ? r.tot / G.all : 0), C.fg2);
+    fade(LX, y, GUT, 2, pr); fade(RX - 8, y, 9, 2, pr);
+    hit(LX, y, LW, 2, () => setTab(4));
+  });
+  // one time axis under the last row
+  const ay = y0 + top.length * 3 - 1, occ = new Uint8Array(COLS);
+  G.ticks.slice().reverse().forEach(([i, s, now]) => {
+    const cx = PX0 + Math.floor((i + 0.5) / n * pw), lx = now ? PX0 + pw - s.length : clamp(cx - Math.floor(s.length / 2), PX0, PX0 + pw - s.length);
+    for (let k = lx - 2; k <= lx + s.length + 1; k++) if (occ[k]) return;
+    for (let k = lx; k < lx + s.length; k++) occ[k] = 1;
+    put(lx, ay, s, now ? C.accent : C.fg2);
+  });
+  solid(LX, y0, LW, top.length * 3);
+}
+// ── side column: live, quotas, devices ── (no panels: a rule over each section, grouping by spacing)
+// r7: all three are device first. Live sessions sit under the device they run on, this machine on top.
+// A quota is account-wide, so each bar says how much of it came from the device in scope (this machine
+// unless v picked another) and how much from elsewhere. The devices section replaces r6's sync lines.
+function liveFiltered(ignoreDevice) {
+  return LIVES.filter(L => !L.ended && (S.harness === 'all' || L.s.harness === S.harness) && (ignoreDevice || S.device === 'all' || L.s.device === S.device));
+}
+function drawLive(x, y, w) {
+  const LS = liveFiltered();
+  rule(x, y, w, 'live', [[LS.length ? LS.length + ' running' : 'quiet', C.fg2]]);
+  solid(x, y + 1, w, 14);
+  if (!LS.length) {
+    put(x, y + 2, 'nothing running' + (S.harness !== 'all' ? ' in ' + HNAME[S.harness] : '') + (S.device !== 'all' ? ' on ' + S.device : ''), C.fg1);
+    const last = D.sessions.find(s => s.status !== 'live' && (S.harness === 'all' || s.harness === S.harness) && (S.device === 'all' || s.device === S.device));
+    if (last) put(x, y + 3, 'last: ' + trunc(last.title, w - 6), C.fg2);
+    return;
+  }
+  let ry = y + 2, g = 0;
+  DEV.forEach((dv, d) => {
+    const ls = LS.filter(L => L.s.di === d); if (!ls.length || ry + 3 > y + 14) return;
+    const y0 = ry, ch = chip(d);
+    segs(x, ry, [[dv.id, C.fg0, true], [dv.here ? ' · this machine' : ' · ' + pullWords(d), C.fg2]]);
+    if (ch) putR(x + w - 1, ry, ch, C.fg0, null, true); else putR(x + w - 1, ry, ls.length + ' running', C.fg2);
+    ry++;
+    ls.forEach((L, i) => {
+      if (ry + 2 > y + 14) return;
+      const s = L.s; if (i) ry++;
+      swatch(x + 1, ry, series(s.harness), 1);
+      put(x + 3, ry, trunc(s.project, 18), C.fg0, null, true);
+      putR(x + w - 1, ry, s.account + ' · ' + HNAME[s.harness], C.fg2);
+      put(x + 3, ry + 1, trunc(s.title, w - 3), C.fg1);
+      const a = L.act, maxw = w - 5; // the latest step, as plain text
+      setc(x + 3, ry + 2, '└', C.rule);
+      if (a.tool === '←') put(x + 5, ry + 2, trunc(a.arg, maxw), C.fg2);
+      else { const e = put(x + 5, ry + 2, a.tool, C.fg1, null, true); put(e + 1, ry + 2, trunc(a.arg, maxw - a.tool.length - 1), C.fg2); }
+      ry += 3;
+    });
+    fade(x, y0, w, ry - y0, ent(200 + g * 110, 320));
+    ry++; g++;
+  });
+}
+function quotaColor(p) { return p >= 90 ? C.over : p >= 75 ? C.warn : C.fg1; }
+function quotaLive(q, d) { return q.ai === 0 && q.window === '5h' && (d == null || d === 0) ? Math.min(6, (LIVE.tok.claude || 0) / 4e8) : 0; }
+function quotaUsed(q) { return q.used + quotaLive(q); }
+function quotaBy(q, d) { return q.by[d] + quotaLive(q, d); }
+const WINNAME = { '5h': '5-hour', week: 'weekly', day: 'daily' };
+const DAYWORD = { Mon: 'monday', Tue: 'tuesday', Wed: 'wednesday', Thu: 'thursday', Fri: 'friday', Sat: 'saturday', Sun: 'sunday' };
+function resetWords(q) { const r = q.resetsIn, wd = DAYWORD[r.slice(0, 3)]; if (wd) return 'resets ' + wd; const m = r.match(/^(\d+)h/); return 'resets in ' + (m ? m[1] + 'h' : r); }
+function halfBar(x, y, w, frac, fg, track) { // lower-half bar with a half-cell tip; track drawn the same way
+  const tot = clamp(Math.round(frac * w * 2), 0, w * 2);
+  for (let i = 0; i < w; i++) { const v = clamp(tot - i * 2, 0, 2); setc(x + i, y, v === 1 ? '▖' : '▄', v ? fg : track); }
+}
+// The same bar in two parts: the first fa of it in ca, the rest up to ft in cb. A cell has one foreground,
+// so the two parts meet on a cell edge; the end of the bar keeps its half-cell tip.
+function halfBar2(x, y, w, fa, ft, ca, cb, track) {
+  const tot = clamp(Math.round(ft * w * 2), 0, w * 2), a = Math.min(tot, Math.round(fa * w) * 2);
+  for (let i = 0; i < w; i++) { const v = clamp(tot - i * 2, 0, 2); setc(x + i, y, v === 1 ? '▖' : '▄', v ? (i * 2 < a ? ca : cb) : track); }
+}
+// a lower-half bar of several parts ([{ v: fraction of w, color }]), meeting on cell edges
+function halfStack(x, y, w, parts, track) {
+  let acc = 0, c0 = 0;
+  for (const p of parts) { acc += p.v; const c1 = Math.min(w, Math.round(acc * w)); for (let i = c0; i < c1; i++) setc(x + i, y, '▄', p.color); c0 = Math.max(c0, c1); }
+  if (track) for (let i = c0; i < w; i++) setc(x + i, y, '▄', track);
+}
+function quotaTones(u) { const c = quotaColor(u); return [c, mix(c, C.bg2, 0.62)]; }
+function drawQuotas(x, y, w) {
+  const sd = S.device === 'all' ? 0 : devIdx(), sdv = DEV[sd];
+  rule(x, y, w, 'quotas', [['account-wide', C.fg2]]);
+  const qs = QUOTAS.filter(q => S.harness === 'all' || ACC[q.ai].harness === S.harness);
+  solid(x, y + 1, w, 16);
+  if (!qs.length) { put(x, y + 2, 'no quota windows', C.fg1); put(x, y + 3, S.harness === 'opencode' ? 'opencode is billed per token' : HNAME[S.harness] + ' reports none', C.fg2); return; }
+  // the hottest window, and how much of it this device accounts for
+  const hot = qs.slice().sort((a, b) => quotaUsed(b) - quotaUsed(a))[0], hu = quotaUsed(hot), hh = quotaBy(hot, sd);
+  let e = put(x, y + 2, Math.round(roll('qh', hu, 380, 420)) + '%', C.fg0, null, true);
+  put(e + 2, y + 2, ACCSHORT[hot.ai] + ' · ' + WINNAME[hot.window], C.fg1);
+  putR(x + w - 1, y + 2, resetWords(hot), C.fg2);
+  // which part of it is this device's: the two tones every bar below uses
+  const tnh = quotaTones(hu);
+  let lx = x; setc(lx, y + 3, '▄', tnh[0]); lx = put(lx + 2, y + 3, Math.round(hh) + ' from ' + sdv.id, C.fg1); setc(lx + 3, y + 3, '▄', tnh[1]); put(lx + 5, y + 3, Math.round(hu - hh) + ' from elsewhere', C.fg2);
+  fade(x, y + 2, w, 2, ent(340, 300));
+  // the accounts on the device in scope first, then the ones that are only on other devices
+  const accts = []; qs.forEach(q => { let a = accts.find(t => t.ai === q.ai); if (!a) { a = { ai: q.ai, qs: [], on: CELL0[sd][q.ai] > 0 }; accts.push(a); } a.qs.push(q); });
+  accts.sort((a, b) => (b.on - a.on) || Math.max(...b.qs.map(quotaUsed)) - Math.max(...a.qs.map(quotaUsed)));
+  let ry = y + 5, n = 0; const bx = x + 16, bw = w - 16 - 5;
+  [true, false].forEach(on => {
+    const g = accts.filter(a => a.on === on); if (!g.length || ry > y + 14) return;
+    segs(x, ry, on ? [['on ' + sdv.id, C.fg1], [sdv.here ? ' · this machine' : '', C.fg2]] : [['only on other devices', C.fg2]]);
+    fade(x, ry, w, 1, ent(400 + n * 45, 300)); ry++;
+    g.forEach(a => a.qs.forEach((q, k) => {
+      if (ry > y + 15) return;
+      const u = quotaUsed(q), tn = quotaTones(u), p = ent(420 + n++ * 45, 400);
+      if (k === 0) { setc(x, ry, '█', accSeries(a.ai).color); put(x + 2, ry, ACCSHORT[a.ai], C.fg1); }
+      put(x + 12, ry, q.window === 'week' ? 'wk' : q.window, C.fg2);
+      halfBar2(bx, ry, bw, quotaBy(q, sd) / 100 * p, u / 100 * p, tn[0], tn[1], C.bg2);
+      putR(x + w - 1, ry, Math.round(u * p) + '%', C.fg1);
+      fade(x, ry, 15, 1, p);
+      ry++;
+    }));
+    ry++;
+  });
+}
+function liveOnDevice(id) { return LIVES.some(L => !L.ended && L.s.device === id); }
+// devices: a small ring of each device's share of all time, and a row per device: its state, its tokens.
+// When a pull lands the row is lit for a moment and names what arrived.
+function drawDevs(x, y, w) {
+  const DV = dview(), busy = PULL.busy, remote = DEV.filter(d => !d.here && d.online).map(d => d.id).join(', ');
+  rule(x, y, w, 'devices', [[busy ? 'pulling ' + remote : DEV.length + ' linked · in sync', busy ? C.fg0 : C.fg2, busy]]);
+  solid(x, y + 1, w, 6);
+  if (busy && !REDUCED) { // what is on its way runs along the rule, from the far end toward the title
+    const q = clamp((NOWT - PULL.t0) / 600, 0, 1), span = w - (8 + remote.length) - 15, px = x + 11 + Math.round((1 - q) * Math.max(0, span - 3));
+    for (let i = 0; i < 3; i++) setc(px + i, y, i === 0 ? '╺' : '━', C.fg0);
+  }
+  const P = { cx: (x + 4) * 2, cy: (y + 2) * 4 + 8, R1: 8, R0: 4 };
+  ring('side', DV.devs.filter(q => q.all > 0).map(q => ({ v: q.all, color: devTone(q.d) })), P, ent(480, 480));
+  DV.devs.forEach((dx, k) => {
+    const ry = y + 2 + k, d = dx.d, dv = dx.dv, sel = S.device === dv.id, fl = pulse(d), ch = chip(d);
+    if (fl > 0.03) fillBg(x + 10, ry, w - 10, 1, mix(WATER[ry], C.bg3, fl));
+    setc(x + 10, ry, '█', devTone(d));
+    put(x + 12, ry, dv.id, sel ? C.accent : dv.here ? C.fg0 : C.fg1, null, dv.here || sel);
+    put(x + 21, ry, ch ? 'pulled now' : pullWords(d), ch ? C.fg0 : C.fg2);
+    if (ch) putR(x + w - 1, ry, ch, C.fg0, null, true); else putR(x + w - 1, ry, fmtT(roll('sd' + d, dx.all, 480, 420)), C.fg1);
+    hit(x + 10, ry, w - 10, 1, () => setDevice(sel ? 'all' : dv.id));
+  });
+  put(x + 10, y + 5, 'tailnet · pulled every 30 s', C.fg2);
+  fade(x + 10, y + 2, w - 10, 4, ent(460, 320));
+}
+function drawSide() {
+  drawLive(SX, SIDE.live, SW);
+  drawQuotas(SX, SIDE.quotas, SW);
+  drawDevs(SX, SIDE.dev, SW);
+}
+
+function drawDashboard() {
+  const V = view();
+  drawHero(V);
+  drawPie(V);
+  drawCalendar();
+  drawModels();
+  drawSide();
+}
+// drill-in on Enter: the secondary numbers that left the dashboard, and the range by device, then account
+function drillOverlay() {
+  const V = view(), DV = dview();
+  const w = 124, h = 24, x = Math.floor((COLS - w) / 2), y = 11, bg = C.bg1, [uy, uh, up] = unfold(y, h);
+  dimAll(0.66 * up);
+  box(x, uy, w, uh, bg);
+  CLIPY = [uy + 1, uy + uh - 2];
+  if (up >= 1) { CLIPY = null; put(x + 2, y, ' ' + RANGE_TITLE[S.range].toLowerCase() + ' · details ', C.fg1, bg); putR(x + w - 3, y, ' enter / esc close ', C.fg2, bg); }
+  const delta = (a, b) => { if (b == null || !b) return null; const p = (a - b) / b * 100; return (p >= 0 ? '▲ ' : '▼ ') + Math.abs(p).toFixed(0) + '%'; };
+  const rows = [['tokens', fmtT(V.total), delta(V.total, V.prevTotal)], ['cost', fmtC(V.cost), delta(V.cost, V.prevCost)], ['sessions', fmtInt(V.sessions), delta(V.sessions, V.prevSessions)], ['per day', fmtT(V.perDay), null]];
+  put(x + 4, y + 2, S.device === 'all' ? 'all ' + DEV.length + ' devices' : S.device, C.fg2, bg);
+  rows.forEach((r, i) => {
+    const ry = y + 4 + i;
+    put(x + 4, ry, r[0], C.fg2, bg); putR(x + 26, ry, r[1], C.fg0, bg, true);
+    if (r[2]) { put(x + 30, ry, r[2], C.fg1, bg); if (i === 0) put(x + 38, ry, 'vs the previous ' + (S.range === '24h' ? '24 hours' : S.range === 'all' ? 'period' : RANGE_DAYS[S.range] + ' days'), C.fg2, bg); }
+  });
+  const ratio = V.avg30Cost > 0 ? V.costToday / V.avg30Cost : 0;
+  put(x + 4, y + 10, 'cost today', C.fg1, bg); putR(x + 26, y + 10, '$' + V.costToday.toFixed(2), C.fg0, bg, true);
+  put(x + 30, y + 10, ratio.toFixed(1) + '× the 30-day daily average', C.fg2, bg);
+  const mtd = (function () { let t = 0; for (const k of V.keys) for (let di = ND - 4; di < ND - 1; di++) t += costOf(k, dayV(k, di)); return t + V.costToday; })();
+  put(x + 4, y + 11, 'december', C.fg1, bg); putR(x + 26, y + 11, fmtC(mtd), C.fg0, bg, true);
+  put(x + 30, y + 11, 'so far · on pace for ' + fmtC(mtd / 4 * 31), C.fg2, bg);
+  put(x + 4, y + 13, 'top model', C.fg1, bg);
+  const tm = V.models.filter(m => m.v > 0)[0];
+  if (tm) { putR(x + 26, y + 13, fmtT(tm.v), C.fg0, bg, true); put(x + 30, y + 13, tm.id + ' · ' + fmtC(tm.cost), C.fg2, bg); }
+  put(x + 4, y + 14, 'top project', C.fg1, bg);
+  const tp = V.projects[0];
+  if (tp) { putR(x + 26, y + 14, fmtT(tp.v), C.fg0, bg, true); put(x + 30, y + 14, tp.id, C.fg2, bg); }
+  put(x + 4, y + 17, 'More per device on 3 devices, per account on 4 accounts,', C.fg2, bg);
+  put(x + 4, y + 18, 'per model on 5 models and per project on 6 projects.', C.fg2, bg);
+  put(x + 4, y + 20, 'Costs are estimates at list prices.', C.fg2, bg);
+  // by device, then account: the rows of a device add up to its line, the devices to the tokens on the left
+  const tx = x + 74, tw2 = w - 78;
+  for (let j = y + 2; j < y + h - 2; j++) setc(tx - 3, j, '│', C.rule, bg);
+  put(tx, y + 2, 'by device, then account', C.fg2, bg); putR(tx + tw2 - 7, y + 2, rangeWords().replace('the ', ''), C.fg2, bg); putR(tx + tw2 - 1, y + 2, 'share', C.fg2, bg);
+  let ry = y + 4;
+  DV.devs.forEach(dx => {
+    if (!dx.acc.length) return;
+    const sel = S.device === dx.dv.id, off = S.device !== 'all' && !sel;
+    setc(tx, ry, '█', DEVTONE[dx.d], bg);
+    segs(tx + 2, ry, [[dx.dv.id, sel ? C.accent : off ? C.fg2 : C.fg0, !off], [dx.dv.here ? ' · this machine' : '', C.fg2]], bg);
+    putR(tx + tw2 - 7, ry, fmtT(dx.v), off ? C.fg2 : C.fg0, bg, !off); putR(tx + tw2 - 1, ry, pctStr(dx.v / (DV.v || 1)), C.fg2, bg);
+    ry++;
+    dx.acc.forEach(a => {
+      setc(tx + 2, ry, '█', off ? C.bg3 : accSeries(a.ai).color, bg); put(tx + 4, ry, ACC[a.ai].name, off ? C.fg2 : C.fg1, bg); put(tx + 14, ry, accSub(a.ai), C.fg2, bg);
+      putR(tx + tw2 - 7, ry, fmtT(a.v), off ? C.fg2 : C.fg1, bg); putR(tx + tw2 - 1, ry, pctStr(a.v / (dx.v || 1)), C.fg2, bg);
+      ry++;
+    });
+    ry++;
+  });
+  CLIPY = null;
+}
+
+// ───────────────────────────── other tabs ─────────────────────────────
+function rangeWords() { return { '24h': 'the last 24 hours', '7d': 'the last 7 days', '30d': 'the last 30 days', '90d': 'the last 90 days', all: 'all time' }[S.range]; }
+// r7: grouped by device, this machine first; inside a device, newest first
+function sessionsFiltered() {
+  const lim = { '24h': 1440, '7d': 10080, '30d': 43200, '90d': 129600, all: 1e9 }[S.range];
+  return D.sessions.map((s, i) => [s, i]).filter(([s]) => (S.harness === 'all' || s.harness === S.harness) && (S.device === 'all' || s.device === S.device) && s.startedMinAgo <= lim)
+    .sort((a, b) => a[0].di - b[0].di || a[1] - b[1]).map(q => q[0]);
+}
+function liveOf(s) { return LIVES.find(L => L.s === s); }
+function drawSessionsTab() {
+  const list = sessionsFiltered();
+  if (S.sel >= list.length) S.sel = Math.max(0, list.length - 1);
+  const det = S.detail && list[S.sel];
+  const W = det ? 128 : COLS - 4;
+  const cx = det
+    ? { title: 18, tw: 30, project: 50, account: 64, started: 84, bar: 88, bw: 25, tok: 124 }
+    : { title: 18, tw: 40, project: 62, account: 78, started: 102, bar: 108, bw: 56, tok: 175 };
+  rule(2, 3, W, 'sessions', [[list.length + ' · by device, newest first', C.fg2]]);
+  solid(1, 5, W, 41); // a table: fish pass behind it. Rows 46-50 stay water, as on every tab
+  const hy = 5;
+  put(7, hy, 'harness', C.fg2); put(cx.title, hy, 'title', C.fg2); put(cx.project, hy, 'project', C.fg2); put(cx.account, hy, 'account', C.fg2);
+  putR(cx.started, hy, 'started', C.fg2); putR(cx.tok, hy, 'tokens', C.fg2);
+  fade(2, hy, W, 1, ent(60, 240));
+  // display rows: a line per device, then its sessions
+  const rows = []; let last = -1;
+  list.forEach((s, i) => { if (s.di !== last) { if (rows.length) rows.push({ gap: 1 }); rows.push({ hdr: s.di }); last = s.di; } rows.push({ s, i }); });
+  const vis = 39, selRow = rows.findIndex(r => r.i === S.sel), top = Math.max(0, Math.min(selRow - 19, rows.length - vis));
+  const tmax = Math.max(...list.map(s => s.tokens), 1);
+  rows.slice(top, top + vis).forEach((r, k) => {
+    const ry = 7 + k, p = ent(90 + k * 9, 240);
+    if (r.gap) return;
+    if (r.hdr != null) {
+      const d = r.hdr, dv = DEV[d], ss = list.filter(s => s.di === d), nl = ss.filter(liveOf).length, sel = S.device === dv.id;
+      for (let i = 2; i < 2 + W; i++) setc(i, ry, '─', mix(C.rule, C.bg0, 0.45));
+      put(4, ry, ' ', null); setc(5, ry, '█', DEVTONE[d]);
+      const e = segs(6, ry, [[' ' + dv.id, sel ? C.accent : C.fg0, true], [dv.here ? ' · this machine ' : ' · ' + pullWords(d) + ' ', C.fg2]]);
+      const note = [[ss.length + (ss.length === 1 ? ' session' : ' sessions'), C.fg1], [nl ? ' · ' + nl + ' live' : '', C.fg1], [' · ', C.fg2], [fmtT(roll('sg' + d, sum(ss.map(s => (liveOf(s) || s).tokens)), 90 + k * 9, 300)), C.fg0, true]];
+      const nx = 2 + W - 3 - segLen(note); put(nx - 1, ry, ' ', null); segs(nx, ry, note); put(nx + segLen(note), ry, ' ', null);
+      hit(2, ry, W, 1, () => setDevice(sel ? 'all' : dv.id));
+      void e; wipe(2, ry, W, 1, p);
+      return;
+    }
+    const s = r.s, i = r.i, sel = i === S.sel, L = liveOf(s), hc = series(s.harness).color;
+    if (sel) { fillBg(2, ry, W, 1, C.bg1); setc(2, ry, '▌', C.accent, C.bg1); }
+    const bg = sel ? C.bg1 : null;
+    swatch(5, ry, series(s.harness), 1);
+    put(7, ry, HNAME[s.harness], C.fg1, bg);
+    put(cx.title, ry, trunc(s.title, cx.tw), sel ? C.fg0 : C.fg1, bg, sel);
+    put(cx.project, ry, trunc(s.project, 12), C.fg2, bg); put(cx.account, ry, s.account, C.fg2, bg);
+    if (L) putR(cx.started, ry, 'live', C.fg0, bg, true); else putR(cx.started, ry, fmtAgo(s.startedMinAgo), C.fg2, bg);
+    const tk = L ? L.tokens : s.tokens;
+    lbar(cx.bar, ry, cx.bw, tk / tmax * p, L || sel ? hc : mix(hc, C.bg0, 0.5), null);   // the bar grows as its row comes in
+    putR(cx.tok, ry, fmtT(tk), sel ? C.fg0 : C.fg1, bg, sel);
+    fade(2, ry, W, 1, p, true);
+    hit(2, ry, W, 1, () => { if (S.sel === i) S.detail = !S.detail; S.sel = i; });
+  });
+  if (!list.length) putC(90, 20, 'no sessions match the filters', C.fg1);
+  if (det) drawSessionDetail(134, list[S.sel]);
+}
+function drawSessionDetail(x, s) {
+  const w = COLS - x - 2, L = liveOf(s), st = series(s.harness), rnd = D.rng(hashStr(s.id));
+  for (let j = 3; j < ROWS - 2; j++) setc(x - 2, j, '│', C.rule);
+  solid(x - 1, 3, w + 2, ROWS - 5);
+  const words = s.title.split(' '); let line = '', ly = 3;
+  for (const wd of words) { if ((line + ' ' + wd).trim().length > w) { put(x, ly++, line.trim(), C.fg0, null, true); line = ''; } line += ' ' + wd; }
+  put(x, ly, line.trim(), C.fg0, null, true);
+  segs(x, 6, [[s.device, C.fg0, true], [DEV[s.di].here ? ' · this machine' : '', C.fg2]]);   // the device first, then the account
+  swatch(x, 7, st, 1); put(x + 2, 7, trunc(s.account + ' · ' + HNAME[s.harness] + ' · ' + shortModel(s.model) + ' · ' + s.project, w - 2), C.fg2);
+  const dur = L ? s.startedMinAgo + (NOWT - T0) / 60000 : s.durationMin;
+  segs(x, 8, [['started ' + fmtAgo(s.startedMinAgo) + ' · ran ' + fmtDur(dur) + ' · ', C.fg2], [L ? 'live' : 'done', L ? C.fg0 : C.fg1, !!L]]);
+  const tk = L ? L.tokens : s.tokens, cost = L ? L.cost : s.cost;
+  rule(x, 10, w, 'tokens', [['est. $' + cost.toFixed(2), C.fg2]]);
+  segs(x, 12, [[fmtT(tk), C.fg0, true], [' tokens', C.fg2]]);
+  rule(x, 14, w, 'activity');
+  const pts = w * 2, vals = []; let v = 0.5; for (let i = 0; i < pts; i++) { v = clamp(v + (rnd() - 0.5) * 0.35, 0.05, 1); vals.push(v * (i < 4 ? i / 4 : 1)); }
+  if (L) { const hh = L.hist.slice(-12); const hm = Math.max(...L.hist, 1); for (let i = 0; i < 12; i++) vals[pts - 12 + i] = 0.1 + hh[i] / hm * 0.9; }
+  brailleBlit(x, 16, w, 4, (dx, dy) => { const lv = vals[dx] * 15, fb = 15 - dy; return Math.abs(fb - lv) < 0.8 ? st.color : null; });
+  put(x, 20, 'start', C.fg2); putR(x + w - 1, 20, L ? 'now' : 'end', C.fg2);
+  rule(x, 22, w, L ? 'live stream' : 'files touched');
+  if (L) {
+    L.log.slice(-6).forEach((e, i) => {
+      const ry = 24 + i, ago = e.at ? Math.floor((NOWT - e.at) / 1000) : (-e.t);
+      put(x, ry, (ago < 60 ? ago + 's' : Math.floor(ago / 60) + 'm').padStart(3), C.fg2);
+      const t = e.tool === '←' ? '←' : e.tool; const e2 = put(x + 4, ry, t, C.fg1, null, true);
+      put(e2 + 1, ry, trunc(e.arg, w - 6 - t.length), C.fg2);
+    });
+  } else {
+    const files = ['src/queue/retry.ts', 'src/ws/client.ts', 'auth/passkeys.py', 'tests/e2e/checkout.spec.ts', 'README.md', 'pkg/ledger/ledger.go'];
+    for (let i = 0; i < 5; i++) { const f = files[(hashStr(s.id) + i * 3) % files.length]; put(x, 24 + i, '·', C.fg2); put(x + 2, 24 + i, f, C.fg1); }
+  }
+  rule(x, 31, w, 'resume');
+  fillBg(x, 33, w, 1, C.bg1); put(x + 1, 33, '$ ' + (s.harness === 'claude' ? 'claude --resume ' : s.harness + ' resume ') + s.id, C.fg1, C.bg1);
+  let kx = put(x, 35, 'y', C.fg0, null, true); kx = put(kx, 35, ' copy    ', C.fg2);
+  kx = put(kx, 35, 'esc', C.fg0, null, true); put(kx, 35, ' close', C.fg2);
+}
+
+// ── devices (tab 3): which machine did how much, and whether the others have been heard from ──
+function drawDevicesTab() {
+  const DV = dview(), W = COLS - 4, tot = DV.all || 1, busy = PULL.busy;
+  rule(2, 3, W, 'devices', [[DEV.length + ' linked over the tailnet · pulled every 30 s · ', C.fg2], [busy ? 'pulling' : 'in sync', busy ? C.fg0 : C.fg2, busy]]);
+  solid(1, 4, COLS - 2, 14);
+  // the share ring: every linked device by all-time tokens, this machine first
+  const live = DV.devs.filter(q => q.all > 0), foc = S.device === 'all' ? 0 : devIdx();
+  ring('devs', live.map(q => ({ v: q.all, color: devTone(q.d) })), { cx: 30, cy: 44, R1: 24, R0: 15.4 }, ent(120, 520));
+  putC(15, 10, pctStr(roll('dvh', DV.devs[foc].all / tot, 300, 420)), C.fg0, null, true); putC(15, 11, DEVID[foc], C.fg2);
+  fade(8, 10, 15, 2, ent(300, 300));
+  const tx = 33, col = { name: 36, os: 48, state: 62, last: 100, today: 112, range: 124, all: 136, bar: 140, bw: 30, pct: 176 }, hy = 5;
+  put(col.name, hy, 'device', C.fg2); put(col.os, hy, 'system', C.fg2); put(col.state, hy, 'state', C.fg2); putR(col.last, hy, 'last pull', C.fg2);
+  putR(col.today, hy, 'today', C.fg2); putR(col.range, hy, S.range === 'all' ? 'range' : S.range, C.fg2); putR(col.all, hy, 'all time', C.fg2); put(col.bar, hy, 'share of all devices', C.fg2);
+  fade(tx, hy, COLS - tx - 2, 1, ent(100, 240));
+  const amax = Math.max(...DV.devs.map(q => q.all), 1);
+  DV.devs.forEach((x, k) => {
+    const ry = 7 + k * 4, d = x.d, dv = x.dv, sel = S.device === dv.id, t0 = 160 + k * 80, p = ent(t0, 380), fl = pulse(d), ch = chip(d), run = devRunning(d);
+    if (fl > 0.03) fillBg(tx, ry, COLS - tx - 2, 2, mix(WATER[ry], C.bg3, fl));
+    if (sel) setc(tx - 1, ry, '▌', C.accent);
+    setc(tx, ry, '█', devTone(d)); setc(tx + 1, ry, '█', devTone(d));
+    put(col.name, ry, dv.id, sel ? C.accent : C.fg0, null, true);
+    put(col.os, ry, dv.os, C.fg2);
+    put(col.state, ry, (dv.here ? 'this machine' : dv.online ? 'linked' : 'asleep') + (run ? ' · ' + run + ' running' : ''), C.fg1);
+    if (ch) { putR(col.last, ry, 'now ' + ch, C.fg0, null, true); } else putR(col.last, ry, dv.here ? 'live' : syncAgo(dv.id), C.fg2);
+    putR(col.today, ry, fmtT(roll('dt' + d, x.today, t0, 380)), C.fg1);
+    putR(col.range, ry, fmtT(roll('dr' + d, x.v, t0, 380)), C.fg1);
+    putR(col.all, ry, fmtT(roll('da' + d, x.all, t0, 380)), C.fg0, null, true);
+    lbar(col.bar, ry, col.bw, x.all / amax * p, devTone(d), C.bg2);
+    putR(col.pct, ry, pctStr(x.all / tot), C.fg1);
+    // under it: its accounts, as one bar and a legend
+    if (x.acc.length) {
+      halfStack(col.name, ry + 1, 40, x.acc.map(a => ({ v: a.v / (x.v || 1) * p, color: accSeries(a.ai).color })), C.bg2);
+      let lx = col.name + 43;
+      x.acc.forEach(a => { setc(lx, ry + 1, '█', accSeries(a.ai).color); lx = put(lx + 2, ry + 1, ACCSHORT[a.ai], C.fg1); lx = put(lx + 1, ry + 1, pctStr(a.v / (x.v || 1)), C.fg2) + 3; });
+    } else put(col.name, ry + 1, 'no ' + HNAME[S.harness] + ' account on this device', C.fg2);
+    fade(tx - 1, ry, COLS - tx - 1, 2, p, fl > 0.03);
+    hit(tx - 1, ry, COLS - tx - 1, 2, () => setDevice(sel ? 'all' : dv.id));
+  });
+  // tokens per day, stacked by device: this machine at the bottom. The columns rise from the left.
+  const py0 = 19, top = py0 + 2, plotH = 20, base = top + plotH - 1, px = 4, cwid = 128;
+  const leg = []; DEV.forEach((dv, d) => leg.push(['█ ', devTone(d)], [dv.id + '   ', S.device === dv.id ? C.accent : C.fg2]));
+  rule(2, py0, cwid, 'tokens per day by device', leg.concat([['last 30 days', C.fg2]]));
+  solid(1, top, cwid + 2, plotH + 3);
+  const keys = keysNow(), vals = [];
+  for (let di = ND - 30; di < ND; di++) vals.push(DEV.map((dv, d) => sum(keys.map(k => ((isH(k) ? D.daily[di].byHarness[k] : MD[k][di])) * HDW[hOf(k)][di][d] + (di === ND - 1 && LIVE.dev[dv.id] ? (LIVE.dev[dv.id][k] || 0) : 0)))));
+  const mx = Math.max(...vals.map(sum), 1), scale = plotH / (mx * 1.04);
+  vals.forEach((v, i) => {
+    const g = ent(240 + i * 12, 400), bx = px + i * 4;
+    const parts = DEV.map((dv, d) => ({ v: v[d] * scale * g, color: devTone(d), tex: '█' }));
+    for (let c = 0; c < 3; c++) stackCol(bx + c, base, plotH, parts);
+    if ((29 - i) % 7 === 0) putC(bx + 1, base + 2, i === 29 ? 'today' : fmtShort(D.daily[ND - 30 + i].date), i === 29 ? C.accent : C.fg2);
+  });
+  for (let i = px; i < px + 120; i++) setc(i, base + 1, '─', C.rule);
+  // pulls: what each pull brought in, newest first
+  const lx = 134, lw = 44;
+  rule(lx, py0, lw, 'pulls', [['p', C.fg0, true], [' pull now', C.fg2]]);
+  solid(lx, top - 1, lw, 20);
+  if (busy) { put(lx, top, 'pulling win-desk', C.fg0, null, true); const q = clamp((NOWT - PULL.t0) / 600, 0, 1); lbar(lx + 18, top, lw - 18, q, C.fg0, C.bg2); }
+  else segs(lx, top, [['next pull in ', C.fg2], [Math.max(0, Math.ceil((PULL.next - NOWT) / 1000)) + ' s', C.fg1]]);
+  PULL.log.slice(0, 8).forEach((e, i) => {
+    const ry = top + 2 + i, ago = (NOWT - e.t) / 1000, fresh = REDUCED ? 0 : 1 - ease(clamp((NOWT - e.t) / 900, 0, 1));
+    if (fresh > 0.03) fillBg(lx, ry, lw, 1, mix(WATER[ry], C.bg3, fresh));
+    putR(lx + 6, ry, ago < 3 ? 'now' : ago < 60 ? Math.floor(ago) + 's ago' : Math.floor(ago / 60) + 'm ago', C.fg2);
+    setc(lx + 9, ry, '█', DEVTONE[e.d]); put(lx + 11, ry, DEVID[e.d], C.fg1);
+    if (e.add > 0) { put(lx + 21, ry, '+' + fmtT(e.add), i === 0 && ago < 3 ? C.fg0 : C.fg1, null, i === 0 && ago < 3); put(lx + 29, ry, e.n + (e.n === 1 ? ' session' : ' sessions'), C.fg2); }
+    else put(lx + 21, ry, 'no change', C.fg2);
+  });
+  put(lx, top + 12, 'laptop is asleep: its numbers are from', C.fg2); put(lx, top + 13, 'its last pull, ' + syncAgo('laptop') + '.', C.fg2);
+  put(lx, top + 15, 'Devices are pulled over the tailnet,', C.fg2); put(lx, top + 16, 'your own machines only.', C.fg2);
+  fade(lx, top, lw, 18, ent(300, 320), true);
+}
+
+// ── accounts (tab 4): each device and the accounts on it, then every account across its devices ──
+function drawAccountsTab() {
+  const DV = dview(), cw = 56, xs = [3, 62, 121], y = 3;
+  const sd = S.device === 'all' ? 0 : devIdx();
+  DV.devs.forEach((x, k) => {
+    const X = xs[k], d = x.d, dv = x.dv, sel = S.device === dv.id, t0 = 100 + k * 90, run = devRunning(d);
+    rule(X, y, cw, [[dv.id, sel ? C.accent : C.fg0, true]], [[(dv.here ? 'this machine · ' : '') + dv.os, C.fg2]]);
+    solid(X, y + 1, cw, 30);
+    hit(X, y, cw, 1, () => setDevice(sel ? 'all' : dv.id));
+    if (!x.acc.length) { put(X, y + 2, 'no ' + HNAME[S.harness] + ' account on this device', C.fg2); fade(X, y + 2, cw, 1, ent(t0, 300)); return; }
+    // the ring: this device's accounts, by tokens in the range
+    ring('acc' + k, x.acc.filter(a => a.v > 0).map(a => ({ v: a.v, color: accSeries(a.ai).color })), { cx: (X + 8) * 2, cy: (y + 2) * 4 + 14, R1: 13, R0: 8.5 }, ent(t0, 520));
+    putC(X + 8, y + 5, pctStr(roll('ah' + k, x.acc[0].v / (x.v || 1), t0 + 200, 400)), C.fg0, null, true);
+    const sx = X + 19;
+    putR(sx + 4, y + 2, fmtT(roll('aa' + k, x.all, t0, 500)), C.fg0, null, true); put(sx + 6, y + 2, 'tokens, all time', C.fg2);
+    putR(sx + 4, y + 3, pctStr(x.all / (DV.all || 1)), C.fg1); put(sx + 6, y + 3, 'of all linked devices', C.fg2);
+    putR(sx + 4, y + 5, fmtT(roll('ar' + k, x.v, t0, 500)), C.fg0, null, true); put(sx + 6, y + 5, 'in ' + rangeWords(), C.fg2);
+    putR(sx + 4, y + 6, fmtT(roll('at' + k, x.today, t0, 500)), C.fg1); put(sx + 6, y + 6, 'today', C.fg2);
+    const ch = chip(d);
+    segs(sx, y + 8, [[run ? run + ' running' : 'nothing running', run ? C.fg1 : C.fg2], [' · ', C.fg2], ch ? ['pulled now ' + ch, C.fg0, true] : [pullWords(d), C.fg2]]);
+    fade(sx, y + 2, cw - 19, 7, ent(t0 + 60, 320)); fade(X + 4, y + 5, 9, 1, ent(t0 + 200, 300));
+    // its accounts: tokens in the range, and each account's quota windows with this device's part lit
+    put(X, y + 10, 'accounts on ' + dv.id, C.fg2); putR(X + cw - 1, y + 10, rangeWords().replace('the ', ''), C.fg2);
+    fade(X, y + 10, cw, 1, ent(t0 + 100, 300));
+    x.acc.slice(0, 4).forEach((a, j) => {
+      const ry = y + 12 + j * 3, st = accSeries(a.ai), p = ent(t0 + 140 + j * 60, 380);
+      swatch(X, ry, st, 2); put(X + 3, ry, ACC[a.ai].name, j === 0 ? C.fg0 : C.fg1, null, j === 0); put(X + 13, ry, accSub(a.ai), C.fg2);
+      lbar(X + 29, ry, 14, a.v / (x.acc[0].v || 1) * p, st.color, C.bg2);
+      putR(X + 49, ry, fmtT(roll('av' + k + '.' + a.ai, a.v, t0 + 140 + j * 60, 380)), C.fg0); putR(X + 55, ry, pctStr(a.v / (x.v || 1)), C.fg2);
+      const qs = QUOTAS.filter(q => q.ai === a.ai);
+      if (!qs.length) put(X + 3, ry + 1, ACC[a.ai].plan === 'api' ? 'no quota · billed per token' : 'no quota window reported', C.fg2);
+      qs.forEach((q, n) => {
+        const qx = X + 3 + n * 23, u = quotaUsed(q), tn = quotaTones(u);
+        put(qx, ry + 1, q.window === 'week' ? 'wk' : q.window, C.fg2);
+        halfBar2(qx + 4, ry + 1, 11, quotaBy(q, d) / 100 * p, u / 100 * p, tn[0], tn[1], C.bg2);
+        putR(qx + 19, ry + 1, Math.round(u * p) + '%', C.fg1);
+      });
+      fade(X, ry, cw, 2, p);
+    });
+    // tokens per day, stacked by account, biggest at the bottom; it rises from the left
+    put(X, y + 25, 'tokens per day', C.fg2); putR(X + cw - 1, y + 25, 'by account', C.fg2);
+    const vals = []; for (let di = ND - 30; di < ND; di++) vals.push(x.acc.map(a => cellDay(d, a.ai, di)));
+    const mx = Math.max(...vals.map(sum), 1), pr = ent(t0 + 260, 440);
+    for (let c = 0; c < cw; c++) {
+      const t = c / (cw - 1) * 29, i0 = Math.floor(t), i1 = Math.min(29, i0 + 1), fr = t - i0, g = clamp(pr * 1.35 - c / cw * 0.35, 0, 1);
+      stackCol(X + c, y + 29, 4, x.acc.map((a, j) => ({ v: (vals[i0][j] * (1 - fr) + vals[i1][j] * fr) / mx * 3.9 * g, color: accSeries(a.ai).color, tex: '█' })));
+    }
+    put(X, y + 30, fmtShort(D.daily[ND - 30].date), C.fg2); putR(X + cw - 1, y + 30, 'today', C.accent);
+    fade(X, y + 25, cw, 1, ent(t0 + 240, 300)); fade(X, y + 30, cw, 1, ent(t0 + 240, 300));
+  });
+  // every account across its devices: the device columns add up to the account, and the quota is the account's
+  const my = 35, c = { name: 6, plan: 16, bar: 33, bw: 44, d: [92, 104, 116], all: 131, q1: 137, q2: 158 };
+  const leg = [['▄ ', C.fg1], ['from ' + DEVID[sd] + '   ', C.fg2], ['▄ ', mix(C.fg1, C.bg2, 0.62)], ['from elsewhere   ', C.fg2], ['a quota counts every device on the account, linked or not', C.fg2]];
+  rule(2, my, COLS - 4, 'every account, across its devices', leg);
+  solid(1, my + 1, COLS - 2, 10);
+  put(3, my + 2, 'account', C.fg2); put(c.bar, my + 2, 'by device', C.fg2);
+  DEV.forEach((dv, d) => { putR(c.d[d], my + 2, dv.id, S.device === dv.id ? C.accent : C.fg2); setc(c.d[d] - dv.id.length - 1, my + 2, '█', DEVTONE[d]); });
+  putR(c.all, my + 2, 'all linked', C.fg2); put(c.q1, my + 2, '5-hour', C.fg2); put(c.q2, my + 2, 'weekly', C.fg2);
+  fade(2, my + 2, COLS - 4, 1, ent(420, 300));
+  const amax = Math.max(...DV.accs.map(a => a.v), 1);
+  DV.accs.slice(0, 7).forEach((a, j) => {
+    const ry = my + 3 + j, st = accSeries(a.ai), t0 = 440 + j * 45, p = ent(t0, 380);
+    swatch(3, ry, st, 2); put(c.name, ry, ACC[a.ai].name, j < 3 ? C.fg0 : C.fg1, null, j < 3); put(c.plan, ry, accSub(a.ai), C.fg2);
+    halfStack(c.bar, ry, c.bw, a.by.map((v, d) => ({ v: v / amax * p, color: devTone(d) })), null);
+    a.by.forEach((v, d) => putR(c.d[d], ry, CELL0[d][a.ai] > 0 ? fmtT(roll('mx' + a.ai + '.' + d, v, t0, 380)) : '–', CELL0[d][a.ai] > 0 ? (DEV[d].here ? C.fg0 : C.fg1) : C.fg2));
+    putR(c.all, ry, fmtT(roll('ma' + a.ai, a.v, t0, 380)), C.fg0, null, true);
+    const qs = QUOTAS.filter(q => q.ai === a.ai), q1 = qs.find(q => q.window !== 'week'), q2 = qs.find(q => q.window === 'week');
+    [[q1, c.q1], [q2, c.q2]].forEach(([q, qx]) => {
+      if (!q) return;
+      const u = quotaUsed(q), tn = quotaTones(u);
+      putR(qx + 3, ry, Math.round(u * p) + '%', C.fg1); halfBar2(qx + 5, ry, 11, quotaBy(q, sd) / 100 * p, u / 100 * p, tn[0], tn[1], C.bg2);
+      if (q.window === 'day') put(qx + 17, ry, 'daily', C.fg2);
+    });
+    if (!qs.length) put(c.q1, ry, ACC[a.ai].plan === 'api' ? 'billed per token' : 'none reported', C.fg2);
+    fade(2, ry, 30, 1, p); fade(c.d[0] - 9, ry, COLS - c.d[0] + 6, 1, p);
+  });
+}
+
+// models: a share ring and a ranked list, then one small chart per model (small multiples: three of the top
+// five are Claude models, so overlaid lines would not tell them apart). r7: a model keeps its own step of
+// its harness colour in the ring, the list and its chart, and each row says which devices it ran on.
+function drawModelsTab() {
+  const V = view(), DV = dview();
+  rule(2, 3, COLS - 4, 'models', [['ranked by tokens · cost at list prices', C.fg2]]);
+  solid(1, 5, COLS - 2, 13);
+  const ms = V.models.filter(m => m.v > 0), mx = ms.length ? ms[0].v : 1, tot = sum(ms.map(m => m.v)) || 1;
+  const mcol = m => series(m.id).color;
+  const items = ms.slice(0, 5).map(m => ({ v: m.v, color: mcol(m) })), rest = sum(ms.slice(5).map(m => m.v));
+  if (rest > 0) items.push({ v: rest, color: C.bg3 });
+  ring('models', items, { cx: 30, cy: 44, R1: 24, R0: 15.4 }, ent(120, 520));
+  if (ms.length) { putC(15, 10, pctStr(roll('mh', ms[0].v / tot, 300, 420)), C.fg0, null, true); putC(15, 11, trunc(shortModel(ms[0].id), 13), C.fg2); fade(8, 10, 15, 2, ent(300, 300)); }
+  put(33, 5, '#', C.fg2); put(36, 5, 'model', C.fg2); put(58, 5, 'harness', C.fg2); putR(142, 5, 'tokens', C.fg2); putR(149, 5, 'share', C.fg2); put(153, 5, 'by device', C.fg2); putR(175, 5, 'cost', C.fg2);
+  fade(32, 5, COLS - 34, 1, ent(100, 240));
+  ms.slice(0, 10).forEach((m, i) => {
+    const ry = 7 + i, M = MBY[m.id], t0 = 160 + i * 35, p = ent(t0, 360);
+    put(33, ry, String(i + 1), C.fg2); put(36, ry, m.id, i < 3 ? C.fg0 : C.fg1, null, i < 3);
+    setc(58, ry, '█', mcol(m)); put(60, ry, HNAME[M.harness], C.fg2);
+    lbar(70, ry, 62, m.v / mx * p, mcol(m), C.bg2);
+    putR(142, ry, fmtT(roll('mv' + m.id, m.v, t0, 360)), C.fg0); putR(149, ry, pctStr(m.v / tot), C.fg2);
+    const hd = S.device === 'all' ? DV.hdev[M.harness] : DEV.map((_, d) => d === devIdx() ? 1 : 0);
+    halfStack(153, ry, 12, hd.map((f, d) => ({ v: f * p, color: devTone(d) })), null);
+    putR(175, ry, fmtC(m.cost), C.fg2);
+    fade(32, ry, 37, 1, p); fade(134, ry, 44, 1, p);
+  });
+  if (!ms.length) putC(100, 10, 'no model activity in range', C.fg1);
+  const top = ms.slice(0, 5), n = 60;
+  rule(2, 18, COLS - 4, 'tokens per day · top 5', [['last 60 days · one scale for all five', C.fg2]]);
+  solid(1, 20, COLS - 2, 26);
+  const cx0 = 26, cw = 136;
+  const series5 = top.map(m => { const a = []; for (let di = ND - n; di < ND; di++) a.push(dayV(m.id, di)); return { m, a }; });
+  const gmax = Math.max(1, ...series5.map(s2 => Math.max(...s2.a)));
+  series5.forEach((s2, si) => {
+    const y0 = 20 + si * 5, mm = Math.max(...s2.a, 1), col = mcol(s2.m), t0 = 260 + si * 70, p = ent(t0, 440);
+    swatch(3, y0 + 1, { color: col, tex: '█' }, 2); put(6, y0 + 1, trunc(shortModel(s2.m.id), 18), si === 0 ? C.fg0 : C.fg1, null, si === 0);
+    put(6, y0 + 2, 'peak ' + fmtT(mm), C.fg2);
+    for (let c = 0; c < cw; c++) { // an area, four rows and 32 steps tall, all five on one scale
+      const t = c / (cw - 1) * (n - 1), i0 = Math.floor(t), fr = t - i0, v = (s2.a[i0] * (1 - fr) + s2.a[Math.min(n - 1, i0 + 1)] * fr) * clamp(p * 1.35 - c / cw * 0.35, 0, 1);
+      const e = v > 0 ? clamp(Math.round(v / gmax * 32), 1, 32) : 0;
+      if (!e) { setc(cx0 + c, y0 + 3, '▁', C.bg2); continue; }
+      for (let r = 0; r < 4; r++) { const q = clamp(e - r * 8, 0, 8); if (q > 0) setc(cx0 + c, y0 + 3 - r, VB[q], col); }
+    }
+    putR(175, y0 + 2, fmtT(roll('m60' + s2.m.id, sum(s2.a), t0, 440)), si === 0 ? C.fg0 : C.fg1, null, si === 0); putR(175, y0 + 3, 'in 60 days', C.fg2);
+    fade(3, y0 + 1, 22, 2, p); fade(164, y0 + 2, 12, 2, p);
+  });
+  for (let k = 0; k < n; k += 14) { const di = ND - 1 - k, col = cx0 + Math.round((n - 1 - k) / (n - 1) * (cw - 1)); const lab = k === 0 ? 'today' : fmtShort(D.daily[di].date); (k === 0 ? putR : putC)(col, 45, lab, k === 0 ? C.accent : C.fg2); }
+}
+
+function squarify(items, X, Y, W, H) {
+  const out = []; let rect = { x: X, y: Y, w: W, h: H }; let rest = items.slice(); const total = sum(items.map(i => i.v)); const scale = W * H / total;
+  const worst = (row, short) => { const s = sum(row.map(r => r.v * scale)), side = s / short; return Math.max(...row.map(r => { const len = r.v * scale / side; return Math.max(side / len, len / side); })); };
+  while (rest.length) {
+    const short = Math.min(rect.w, rect.h); let row = [rest[0]], i = 1;
+    while (i < rest.length) { const nr = row.concat([rest[i]]); if (worst(nr, short) <= worst(row, short)) { row = nr; i++; } else break; }
+    const s = sum(row.map(r => r.v * scale)), side = s / short;
+    if (rect.w >= rect.h) { let yy = rect.y; for (const r of row) { const hh = r.v * scale / side; out.push(Object.assign({}, r, { x: rect.x, y: yy, w: side, h: hh })); yy += hh; } rect = { x: rect.x + side, y: rect.y, w: rect.w - side, h: rect.h }; }
+    else { let xx = rect.x; for (const r of row) { const ww = r.v * scale / side; out.push(Object.assign({}, r, { x: xx, y: rect.y, w: ww, h: side })); xx += ww; } rect = { x: rect.x, y: rect.y + side, w: rect.w, h: rect.h - side }; }
+    rest = rest.slice(row.length);
+  }
+  return out;
+}
+// projects: a treemap in one neutral tone (area = tokens; the trend is a word, not a colour), then the
+// split per project in series colours. r7: a tile carries its harness split along its bottom edge, the
+// tiles come up one after another, and each row says which devices the project was worked on.
+function drawProjectsTab() {
+  const V = view();
+  rule(2, 3, COLS - 4, 'projects', [['area = tokens · trend = last 7 days vs the 7 before', C.fg2]]);
+  const ps = V.projects.filter(p => p.v > 0), tot = sum(ps.map(p => p.v)) || 1;
+  const ax = 3, ay = 5, aw = 176, ah = 18;
+  const rects = squarify(ps.map(p => ({ p, v: p.v })), 0, 0, aw, ah * 2);
+  solid(ax - 1, ay, aw + 2, ah + 1);
+  rects.forEach((r, ri) => {
+    const x0 = ax + Math.round(r.x), x1 = ax + Math.round(r.x + r.w) - 2, yy0 = Math.round(r.y), yy1 = Math.round(r.y + r.h) - 1;
+    const y0 = ay + Math.floor(yy0 / 2), w = x1 - x0 + 1; if (w < 2 || yy1 - yy0 < 1) return;
+    const t = r.p.trend, a7 = sum(t.slice(7, 13)), b7 = sum(t.slice(1, 7)) || 1, tr = (a7 - b7) / b7, hRows = Math.ceil((yy1 + 1) / 2) - Math.floor(yy0 / 2);
+    halfBlit(x0, y0, w, hRows, (i2, py) => { const hy = Math.floor(yy0 / 2) * 2 + py; return hy >= yy0 && hy < yy1 ? C.bg2 : null; });
+    const ty = y0 + (yy0 % 2 ? 1 : 0), rows = Math.floor((yy1 - (yy0 % 2 ? yy0 + 1 : yy0)) / 2);
+    if (rows >= 1) put(x0 + 1, ty + (rows >= 3 ? 1 : 0), trunc(r.p.id, w - 2), C.fg0, C.bg2, true);
+    if (rows >= 3 && w >= 6) put(x0 + 1, ty + 2, trunc(Math.round(r.p.v / tot * 100) + '%', w - 2), C.fg1, C.bg2);
+    if (rows >= 4 && w >= 9) put(x0 + 1, ty + 3, trunc((tr >= 0 ? '▲ ' : '▼ ') + Math.round(Math.abs(tr) * 100) + '%', w - 2), C.fg2, C.bg2);
+    if (rows >= 5 && w >= 8) { // its split, along the bottom edge of the tile
+      const by = ty + rows - 1, parts = V.keys.map(k => ({ v: (r.p.byH[k] || 0) / (r.p.v || 1), color: series(k).color })).filter(q => q.v > 0);
+      let acc = 0, c0 = 0; for (const q of parts) { acc += q.v; const c1 = Math.min(w - 2, Math.round(acc * (w - 2))); for (let i = c0; i < c1; i++) setc(x0 + 1 + i, by, '▄', q.color, C.bg2); c0 = Math.max(c0, c1); }
+    }
+    fade(x0, y0, w, hRows, ent(90 + ri * 45, 320));
+  });
+  rule(2, 25, COLS - 4, 'split by ' + (S.harness === 'all' ? 'harness' : 'model'));
+  solid(1, 27, COLS - 2, 19);
+  const hy = 27;
+  put(3, hy, 'project', C.fg2); put(17, hy, 'split', C.fg2); putR(126, hy, 'tokens', C.fg2); putR(138, hy, 'cost', C.fg2); put(143, hy, 'by device', C.fg2); putR(175, hy, 'last active', C.fg2);
+  fade(2, hy, COLS - 4, 1, ent(300, 240));
+  ps.slice(0, 9).forEach((p, i) => {
+    const ry = 29 + i * 2, r2 = D.rng(hashStr(p.id)), t0 = 320 + i * 40, g = ent(t0, 380);
+    put(3, ry, p.id, i < 3 ? C.fg0 : C.fg1, null, i < 3);
+    const parts = V.keys.map(k => ({ v: (p.byH[k] || 0) / ps[0].v * g, color: series(k).color, tex: series(k).tex })).filter(q => q.v > 0);
+    stackRow(17, ry, 98, parts);
+    putR(126, ry, fmtT(roll('pj' + p.id, p.v, t0, 380)), C.fg0); putR(138, ry, fmtC(sum(V.keys.map(k => costOf(k, p.byH[k] || 0)))), C.fg2);
+    const pd = S.device === 'all' ? PJD[p.pi] : DEV.map((_, d) => d === devIdx() ? 1 : 0);
+    halfStack(143, ry, 14, pd.map((f, d) => ({ v: f * g, color: devTone(d) })), null);
+    putR(175, ry, fmtAgo(2 + Math.floor(r2() * 600)), C.fg2);
+    fade(2, ry, 14, 1, g); fade(118, ry, 58, 1, g);
+  });
+}
+
+// ───────────────────────────── ambient: the water and what lives in it ─────────────────────────────
+// Runs after the data has drawn, before overlays. Cells the data left on the ground colour become water: a
+// still gradient from the water token under the top bars down to bg0. Life is drawn only in cells that are
+// empty, not claimed by a section and not next to text. Everything else hides it. Fish rest only where
+// they fit in open water, and go from one water to another around the data, through the side of the
+// screen; where a path does brush a section (the ring's lower edge), the fish passes behind it.
+//
+// What swims, and why:
+//   a fish in a harness colour is a live session. Its area follows the session's tokens, it swims faster
+//   while the session is working, each batch of tokens lets out bubbles from its mouth, and it swims in
+//   when a session starts (or a filter lets it through) and out when one ends
+//   the school (fish token, no harness) grows and speeds up with the live tokens per minute
+//
+// Geometry is in world units: octant pixels, half a column by a quarter row, so they are square. Shapes are
+// stamped as rectangles into a small supersampled buffer and thresholded to the sub-cell pixels of the
+// glyph set, so the same code draws octants, sextants, quadrants or half blocks.
+const WXN = COLS * 2, WYN = ROWS * 4;
+const KX = SXN / 2, KY = SYN / 4;                 // world units -> sub-cell pixels
+const PXW = COLS * SXN, PXH = ROWS * SYN;
+const PIX = new Uint16Array(PXW * PXH);            // owner + 1 per sub-cell pixel; a later (nearer) owner overwrites
+const OWN = [];                                    // this frame's owners, far to near: [token rgb, strength]
+const OPEN = new Uint8Array(N);                    // cells where the water is empty
+const WATER = new Array(ROWS);
+function buildWater() { for (let y = 0; y < ROWS; y++) WATER[y] = mix(C.water, C.bg0, smooth(clamp((y - 2) / (ROWS - 8), 0, 1))); }
+
+// ── the rasteriser ──
+const SSN = 3, SS_ON = 4;   // 3 x 3 samples per pixel; on from 4 of 9, so a one-pixel line never drops out or doubles
+const RB = { x0: 0, y0: 0, w: 0, h: 0, buf: new Uint8Array(8192), on: new Uint8Array(1024) };
+function rasterBegin(x0, y0, x1, y1) { // bounding box in world units
+  RB.x0 = Math.floor(x0 * KX) - 1; RB.y0 = Math.floor(y0 * KY) - 1;
+  RB.w = Math.ceil(x1 * KX) + 1 - RB.x0; RB.h = Math.ceil(y1 * KY) + 1 - RB.y0;
+  const n = RB.w * RB.h * SSN * SSN;
+  if (RB.buf.length < n) RB.buf = new Uint8Array(n * 2); else RB.buf.fill(0, 0, n);
+  if (RB.on.length < RB.w * RB.h) RB.on = new Uint8Array(RB.w * RB.h * 2);
+}
+function rasterRect(x0, y0, x1, y1) {
+  const W = RB.w * SSN, H = RB.h * SSN;
+  const a = Math.max(0, Math.ceil((x0 * KX - RB.x0) * SSN - 0.5)), b = Math.min(W - 1, Math.floor((x1 * KX - RB.x0) * SSN - 0.5));
+  const c = Math.max(0, Math.ceil((y0 * KY - RB.y0) * SSN - 0.5)), d = Math.min(H - 1, Math.floor((y1 * KY - RB.y0) * SSN - 0.5));
+  if (b < a) return;
+  for (let j = c; j <= d; j++) RB.buf.fill(1, j * W + a, j * W + b + 1);
+}
+const HOLES = [], HOLEPX = [];
+// Thresholds the buffer into PIX. holes: world points to punch out, each kept only if it lies inside the
+// shape. A shape that is mostly behind the data would show as a stray sliver, so it fades instead: gone
+// when only lo of it is in open water, full from hi. Returns that strength (0..1); at 0 nothing is drawn.
+function rasterEnd(owner, holes, lo, hi) {
+  const w = RB.w, h = RB.h, W = w * SSN, on = RB.on, buf = RB.buf;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let n = 0; const o = y * SSN * W + x * SSN;
+    for (let j = 0; j < SSN; j++) for (let i = 0; i < SSN; i++) n += buf[o + j * W + i];
+    on[y * w + x] = n >= SS_ON ? 1 : 0;
+  }
+  if (holes && holes.length) {
+    HOLEPX.length = 0;
+    for (let q = 0; q < holes.length; q += 2) {
+      const ex = Math.floor(holes[q] * KX) - RB.x0, ey = Math.floor(holes[q + 1] * KY) - RB.y0, e = ey * w + ex;
+      if (ex > 0 && ey > 0 && ex < w - 1 && ey < h - 1 && on[e] && on[e - 1] && on[e + 1] && on[e - w] && on[e + w]) HOLEPX.push(e);
+    }
+    for (const e of HOLEPX) on[e] = 0;
+  }
+  let tot = 0, vis = 0;
+  for (let y = 0; y < h; y++) {
+    const Y = RB.y0 + y, row = Y >= 0 && Y < PXH ? ((Y / SYN) | 0) * COLS : -1;
+    for (let x = 0; x < w; x++) if (on[y * w + x]) { tot++; const X = RB.x0 + x; if (row >= 0 && X >= 0 && X < PXW && OPEN[row + ((X / SXN) | 0)]) vis++; }
+  }
+  const s = tot ? smooth(clamp((vis / tot - lo) / (hi - lo), 0, 1)) : 0;
+  if (s <= 0.02) return 0;
+  for (let y = 0; y < h; y++) {
+    const Y = RB.y0 + y; if (Y < 0 || Y >= PXH) continue;
+    for (let x = 0; x < w; x++) if (on[y * w + x]) { const X = RB.x0 + x; if (X >= 0 && X < PXW) PIX[Y * PXW + X] = owner + 1; }
+  }
+  return s;
+}
+function owner(tok, a) { OWN.push([rgb(C[tok]), a, tok, 0]); return OWN.length - 1; }
+function sprite(rows, x, y, flip, tok, a) { // rows of '#'; (x, y): the centre, snapped to whole pixels so the shape never changes
+  const w = rows[0].length, h = rows.length; x = Math.round(x - w / 2); y = Math.round(y - h / 2);
+  if (x > WXN || y > WYN || x + w < 0 || y + h < 0) return;
+  rasterBegin(x, y, x + w, y + h);
+  for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) if (rows[j][flip ? w - 1 - i : i] === '#') rasterRect(x + i, y + j, x + i + 1, y + j + 1);
+  const o = owner(tok, a), s = rasterEnd(o, null, 0.8, 1);
+  if (s > 0) OWN[o][1] = a * s; else OWN.pop();
+}
+
+// ── a fish ──
+// A body plan is a handful of fractions of the body length L: the back and belly profile, the fins and the
+// tail. The fish is built along its spine. Every point of the spine has a yaw (0 faces right, π faces
+// left): the head's yaw leads, the tail's follows, and a wave of yaw runs down the body as it swims. What
+// we see is the side view: a stretch of spine at yaw ψ covers cos ψ of its length, so a tail sweeping
+// toward us shortens, and a fish turning around folds through a head-on view instead of flipping. The
+// view is from slightly above, so whatever swings toward us also sinks a little.
+const PLANS = {
+  // ht, hb: back and belly height · pk: where the body is deepest · ub: where the tail fin starts
+  // ped: the tail stem · dors, anal, pelv: [from, to, height] · tail: [half span, fork depth, flare, notch]
+  round: { ht: .15, hb: .14, pk: .32, ub: .70, ped: .03, nose: .6, dors: [.27, .62, .11], anal: [.50, .68, .07], pelv: [.28, .42, .06], tail: [.21, .62, .75, .5], eye: [.13, .38] },
+  dart: { ht: .105, hb: .10, pk: .30, ub: .74, ped: .026, nose: .75, dors: [.36, .58, .085], anal: [.56, .72, .055], pelv: [.28, .40, .04], tail: [.19, .8, .9, .55], eye: [.11, .3] },
+  sail: { ht: .2, hb: .18, pk: .40, ub: .76, ped: .04, nose: .55, dors: [.20, .74, .17], anal: [.40, .76, .14], pelv: [.24, .36, .06], tail: [.16, .4, .8, .5], eye: [.13, .3] },
+  veil: { ht: .15, hb: .13, pk: .30, ub: .56, ped: .034, nose: .6, dors: [.22, .54, .11], anal: [.42, .56, .10], pelv: [.24, .36, .07], tail: [.25, .5, .6, .45], eye: [.12, .3] },
+  blunt: { ht: .16, hb: .16, pk: .26, ub: .74, ped: .045, nose: .45, dors: [.40, .70, .08], anal: [.50, .70, .07], pelv: [.26, .38, .05], tail: [.16, .25, .7, .5], eye: [.12, .3] },
+};
+const HPLAN = { claude: 'round', opencode: 'dart', codex: 'sail', muse: 'veil', gemini: 'blunt' };
+// a fin: a steep leading edge, then a long slope back
+const FIN_A = 0.35, FIN_B = 1.05, FIN_N = Math.pow(FIN_A / (FIN_A + FIN_B), FIN_A) * Math.pow(FIN_B / (FIN_A + FIN_B), FIN_B);
+function fin(u, f) { if (!f || u <= f[0] || u >= f[1]) return 0; const s = (u - f[0]) / (f[1] - f[0]); return f[2] * Math.pow(s, FIN_A) * Math.pow(1 - s, FIN_B) / FIN_N; }
+const PO = { top: 0, bot: 0, dor: 0, ana: 0, pel: 0, tin: 0, tout: 0 };
+function planAt(P, u) {
+  const o = PO, ub = P.ub;
+  if (u <= ub) {
+    let sh;
+    if (u < P.pk) { const t = 1 - u / P.pk; sh = Math.pow(1 - t * t, P.nose); }
+    else { const t = (u - P.pk) / (ub - P.pk); sh = Math.pow(Math.cos(t * Math.PI / 2), 1.25); }
+    o.top = P.ped + (P.ht - P.ped) * sh; o.bot = P.ped + (P.hb - P.ped) * sh; o.tin = o.tout = 0;
+  } else {
+    const t = (u - ub) / (1 - ub), f0 = 1 - P.tail[1];
+    o.top = o.bot = 0;
+    o.tout = P.ped + (P.tail[0] - P.ped) * Math.pow(t, P.tail[2]);
+    o.tin = t <= f0 ? 0 : P.tail[0] * P.tail[3] * (t - f0) / (1 - f0);
+  }
+  o.dor = fin(u, P.dors); o.ana = fin(u, P.anal); o.pel = fin(u, P.pelv);
+  return o;
+}
+const CAM = (() => { const v = parseFloat(P0.get('cam')); return isNaN(v) ? 0.4 : v; })(), UC = 0.38;  // the view's tilt; the point of the spine a fish's position refers to
+const SPX = new Float32Array(160), SPZ = new Float32Array(160), SPC = new Float32Array(160), SPS = new Float32Array(160);
+// f: { x, y, len, plan, psiH, psiT, phi, ph, amp }. Stamps the fish and leaves its mouth in f.hx, f.hy.
+function fishRaster(f, tok, a) {
+  const P = f.plan, L = f.len, n = Math.min(150, Math.max(12, Math.ceil(L * 1.7))), ds = L / n;
+  // The body turns as one piece (yaw psiH), with the swimming wave on top. What we see of its length is
+  // cos psiH: turning around, the fish narrows to a slim front view and widens again facing the other way,
+  // and its fins and tail fold flat against it on the way through. Only the wave swings the body toward
+  // the viewer, which shows as the tail lifting and dropping.
+  let psi0 = f.psiH; { const c = Math.cos(psi0); if (Math.abs(c) < 0.3) psi0 = Math.acos(c < 0 ? -0.3 : 0.3) * (Math.sin(psi0) < 0 ? -1 : 1); } // never end-on: at its narrowest it is still a short fish with a tail, then it flips
+  const cH = Math.cos(psi0), aH = Math.abs(cH), sH = Math.sqrt(1 - aH * aH), fold = 0.25 + 0.75 * aH, tfold = 0.4 + 0.6 * aH;
+  let X = 0, Z = 0;
+  for (let i = 0; i <= n; i++) {
+    const u = i / n, w = f.amp * aH * (0.1 + 0.9 * u * u) * Math.sin(f.ph - 5.0 * u);
+    const c = Math.cos(psi0 + w);
+    SPC[i] = c; SPX[i] = X; SPZ[i] = Z; X += c * ds; Z += Math.sin(w) * ds;
+  }
+  const ic = Math.round(UC * n), X0 = SPX[ic], Z0 = SPZ[ic], sp = Math.sin(f.phi), cp = Math.cos(f.phi);
+  const ext = L * 0.75 + 3;
+  rasterBegin(f.x - ext, f.y - L * 0.6 - 3, f.x + ext, f.y + L * 0.6 + 3);
+  const flick = 0.55 + 0.45 * Math.sin(f.ph * 0.5 + 1); // the paired fins open and close at half the tail's pace
+  for (let i = 0; i <= n; i++) {
+    const u = i / n, o = planAt(P, u), ac = Math.abs(SPC[i]);
+    const wx = f.x + (X0 - SPX[i]) * cp, wy = f.y + sp * (UC - u) * L * aH + CAM * (SPZ[i] - Z0);
+    const hw = ac * ds / 2 + 0.2;
+    if (u <= P.ub) {
+      const top = o.top * L, bot = o.bot * L;
+      rasterRect(wx - hw, wy - top, wx + hw, wy + bot);
+      if (o.dor > 0) rasterRect(wx - hw, wy - top - o.dor * L * fold, wx + hw, wy - top + 0.3);
+      const low = Math.max(o.ana, o.pel * flick) * fold;
+      if (low > 0) rasterRect(wx - hw, wy + bot - 0.3, wx + hw, wy + bot + low * L);
+    } else {
+      const a = o.tin * L * tfold, b = o.tout * L * tfold;
+      if (a <= 0.01) rasterRect(wx - hw, wy - b, wx + hw, wy + b);
+      else { rasterRect(wx - hw, wy - b, wx + hw, wy - a); rasterRect(wx - hw, wy + a, wx + hw, wy + b); }
+    }
+  }
+  if (sH > 0.2) { // the front of the body: a slim upright lens, as wide as the body is thick
+    const i = Math.round(P.pk * n), top = P.ht * L, bot = P.hb * L, wx = f.x + (X0 - SPX[i]) * cp, wy = f.y + sp * (UC - P.pk) * L * aH + CAM * (SPZ[i] - Z0);
+    const hh = (top + bot) / 2, yc = wy + (bot - top) / 2, hwid = sH * 0.44 * hh;
+    for (let v = -hh + 0.25; v < hh; v += 0.5) { const w = hwid * Math.sqrt(Math.max(0, 1 - (v / hh) * (v / hh))) + 0.15; rasterRect(wx - w, yc + v - 0.25, wx + w, yc + v + 0.25); }
+  }
+  f.hx = f.x + X0 * cp; f.hy = f.y + sp * UC * L * aH + CAM * (SPZ[0] - Z0);
+  const eu = P.eye[0], ie = Math.round(eu * n), oe = planAt(P, eu);
+  // details are holes, so they work in any cell: an eye, and on a bigger fish the edge of the gill cover
+  HOLES.length = 0;
+  if (SYN >= 3 && Math.abs(SPC[ie]) > 0.6) {
+    const at = (u, v) => { const i = Math.round(u * n); HOLES.push(f.x + (X0 - SPX[i]) * cp, f.y + sp * (UC - u) * L * aH + CAM * (SPZ[i] - Z0) + v * L); };
+    if (L >= 12) at(eu, -oe.top * (L < 18 ? 0.1 : P.eye[1]));
+    if (L >= 20) { const ug = eu + 0.1, og = planAt(P, ug); for (let v = -og.top * 0.5; v <= og.bot * 0.62; v += 0.8 / L) at(ug + 0.035 * (1 - Math.pow(v / og.bot, 2)), v); }
+  }
+  const o = owner(tok, a), s = rasterEnd(o, HOLES, 0.12, 0.36);
+  if (s > 0) OWN[o][1] = a * s; else OWN.pop();
+}
+// a session's fish: 10 columns long when the session is new, 20 at 33M tokens (it grows with the square root)
+function fishLen(tok) { return clamp(20 + 20 * Math.sqrt(tok / 33e6), 20, 40); }
+
+// ── the school: small sprites, two tail frames and a head-on frame for the turn ──
+const MINNOW = [
+  { a: ['#..###.', '.######', '#..###.'], b: ['...###.', '#######', '...###.'], t: ['.#.', '###', '.#.'] },   // far
+  { a: ['#...###..', '##.###.#.', '.########', '##.#####.', '#...###..'],                                   // near: a forked tail and an eye
+    b: ['....###..', '#..###.#.', '#########', '#..#####.', '....###..'], t: ['.#.', '###', '###', '###', '.#.'] },
+];
+const BUBBLE = [['#'], ['.#.', '#.#', '.#.'], ['.##.', '#..#', '#..#', '.##.']];
+
+// ── seagrass along the bottom: tufts of blades that sway on a slow travelling wave, tips last ──
+const GRASS = (() => {
+  const r = D.rng(4242), tufts = [];
+  for (let x = 3; x < WXN - 2;) {
+    const edge = Math.min(x, WXN - x) / (WXN / 2), blades = [];        // thicker toward the corners
+    const nb = 2 + Math.floor(r() * 2.4), ph = r() * 6.28;
+    for (let i = 0; i < nb; i++) blades.push({ dx: (i - (nb - 1) / 2) * 2, h: 4 + r() * (edge < 0.3 ? 10 : 6), lean: (i - (nb - 1) / 2) * 2.2 + (r() - 0.5), ph: ph + r() * 0.8, k: 0.85 + 0.3 * r() });
+    tufts.push({ x, blades, a: 0.3 });
+    x += 12 + r() * (edge < 0.3 ? 14 : 34);
+  }
+  return tufts;
+})();
+function grassDraw() {
+  const t = LIFE.t / 1000, base = (ROWS - 1) * 4;
+  for (const T of GRASS) {
+    rasterBegin(T.x - 8, base - 16, T.x + 8, base);
+    for (const b of T.blades) for (let y = 0; y < b.h; y++) {
+      const s = (y + 0.5) / b.h, x = T.x + b.dx + b.lean * s * s + (1 + 0.14 * b.h) * Math.pow(s, 1.4) * Math.sin(t * 0.9 * b.k - 2.2 * s + b.ph);
+      rasterRect(x - 0.5, base - y - 1, x + 0.5, base - y);
+    }
+    const o = owner('fish', T.a), s = rasterEnd(o, null, 0.6, 1);
+    if (s > 0) OWN[o][1] = T.a * s; else OWN.pop();
+  }
+}
+
+// ── where to rest: open pools ──
+const OSUM = new Int32Array((COLS + 1) * (ROWS + 1));
+function buildOpenSum() {
+  for (let y = 0; y < ROWS; y++) { let run = 0; for (let x = 0; x < COLS; x++) { run += OPEN[y * COLS + x]; OSUM[(y + 1) * (COLS + 1) + x + 1] = OSUM[y * (COLS + 1) + x + 1] + run; } }
+}
+function openFrac(cx, cy, w, h) { // the share of open cells in a w x h box of cells centred on (cx, cy); off-screen counts as closed
+  const x0 = Math.round(cx - w / 2), y0 = Math.round(cy - h / 2), a = clamp(x0, 0, COLS), b = clamp(x0 + w, 0, COLS), c = clamp(y0, 0, ROWS), d = clamp(y0 + h, 0, ROWS);
+  const W1 = COLS + 1; return (OSUM[d * W1 + b] - OSUM[c * W1 + b] - OSUM[d * W1 + a] + OSUM[c * W1 + a]) / (w * h);
+}
+// how clear the way is from a side of the screen to a wc x hr box at (x, y), in cells: [left, right]
+function sideAccess(x, y, wc, hr) {
+  const a = x + wc / 2, b = COLS - (x - wc / 2);
+  return [openFrac(a / 2, y, Math.round(a), hr), openFrac(COLS - b / 2, y, Math.round(b), hr)];
+}
+// Resting places for something wc x hr cells big, in world units, grouped into waters: stretches of open
+// water at one height (the tank, the band under the number, a gap in the side column, a nook in a margin).
+// A place counts only if the way to it from a side of the screen is clear, so nothing has to cross the data.
+function poolsFor(wc, hr) {
+  const key = wc + 'x' + hr; let p = LIFE.pools.get(key); if (p) return p;
+  p = [];
+  for (let y = 2 + hr / 2; y <= ROWS - 1 - hr / 2; y += 0.5) for (let x = 3 + wc / 2; x <= COLS - 3 - wc / 2; x += 2) {
+    const f = openFrac(x, y, wc, hr); if (f < 0.86) continue;
+    const acc = sideAccess(x, y, wc, hr), best = Math.max(acc[0], acc[1]); if (best < 0.9) continue;
+    p.push({ x: x * 2, y: y * 4, s: f * f * (0.5 + 0.5 * openFrac(x, y, Math.round(wc * 2.5), hr)), side: acc[0] >= acc[1] ? -1 : 1, both: Math.min(acc[0], acc[1]) >= 0.9, band: 0 });
+  }
+  const ys = [...new Set(p.map(q => q.y))].sort((a, b) => a - b), bands = [];
+  for (const y of ys) { const B = bands[bands.length - 1]; if (B && y - B.y1 <= 4.01) B.y1 = y; else bands.push({ y0: y, y1: y, n: 0 }); }
+  for (const q of p) { q.band = bands.findIndex(B => q.y >= B.y0 && q.y <= B.y1); bands[q.band].n++; }
+  p.bands = bands;
+  LIFE.pools.set(key, p); return p;
+}
+// Picks a water, then a place in it. A big water is likelier, the one it is in is likelier still, and one
+// that others already use is less likely, so the fish spread over the screen instead of sharing the tank.
+function pickPool(wc, hr, fx, fy, taken) {
+  const ps = poolsFor(wc, hr), r = LIFE.rng;
+  if (!ps.length) return null;
+  const bw = ps.bands.map(B => {
+    let v = Math.min(B.n, 40); if (fy >= B.y0 - 6 && fy <= B.y1 + 6) v *= 2.5;
+    for (const o of taken) if (o.ty >= B.y0 - 6 && o.ty <= B.y1 + 6) v *= 0.3;
+    return v;
+  });
+  let q = r() * sum(bw), bi = 0; for (; bi < bw.length - 1; bi++) { q -= bw[bi]; if (q <= 0) break; }
+  let tot = 0; const cand = ps.filter(p => p.band === bi);
+  const w = cand.map(p => {
+    const dx = Math.abs(p.x - fx); let v = p.s * p.s * (0.2 + Math.min(1, dx / 110));
+    if (dx < 30 && Math.abs(p.y - fy) < 10) v *= 0.05;
+    // not onto another's place, and not past another on the way there (from where it is, or from the side it comes in by)
+    const from = Math.abs(p.y - fy) <= 8 ? fx : (p.both ? p.x < WXN / 2 : p.side < 0) ? 0 : WXN;
+    for (const o of taken) {
+      if (Math.abs(o.ty - p.y) < 14 && Math.abs(o.tx - p.x) < 90) v *= 0.03;
+      if (Math.abs(o.y - p.y) < 14 && (o.x - from) * (o.x - p.x) < 0) v *= 0.03;
+      if (Math.abs(o.ty - p.y) < 14 && (o.tx - from) * (o.tx - p.x) < 0) v *= 0.03;
+    }
+    tot += v; return v;
+  });
+  q = r() * tot; for (let i = 0; i < cand.length; i++) { q -= w[i]; if (q <= 0) return cand[i]; }
+  return cand[cand.length - 1];
+}
+
+const LIFE = { ready: false, fish: [], flocks: [], bubbles: [], rng: D.rng(1618), t: 0, evT: 0, I: 0.4, rate: 0, mask: -1, pools: new Map(), tab: -1, quiet: 1 };
+const FISH_FORCE = (() => { const v = P0.get('life'); if (v == null) return null; const f = parseFloat(v); return isNaN(f) ? null : clamp(f, 0, 1); })();
+// live tokens per minute -> 0..1 on a log scale: about 1M a minute is quiet water, 5.6M a minute is busy
+function lifeTarget() {
+  if (FISH_FORCE != null) return FISH_FORCE;
+  const r = LIFE.rate; if (r <= 0) return 0.05;
+  return clamp((Math.log10(r) - 6.0) / 0.75, 0.08, 1);
+}
+function fishBox(f) { return [Math.ceil(f.L / 2) + 2, Math.max(2, Math.ceil(f.L * 0.36 / 4) + 1)]; }
+// Where to next. Another place in the same water: swim there. Another water: leave through the side of the
+// screen and come back in at the new height, so a fish is cut only by the edge of the screen and never
+// swims across the data. With no open water at all (a full tab) it waits out of sight.
+function fishRetarget(f) {
+  const [wc, hr] = fishBox(f), p = pickPool(wc, hr, f.x, f.y, LIFE.fish.filter(o => o !== f && o.mode !== 'out'));
+  f.rest = 0; f.poolVer = LIFE.mask; f.next = null;
+  if (!p) { f.tx = f.x < WXN / 2 ? -1.6 * f.L : WXN + 1.6 * f.L; f.ty = f.y; f.away = true; return; }
+  const on = f.x > -f.L * 0.7 && f.x < WXN + f.L * 0.7;
+  if (!on || f.away) { fishPlace(f, p); return; }                                  // already out of sight
+  if (Math.abs(p.y - f.y) <= 8) { f.tx = p.x; f.ty = p.y; return; }
+  if (openFrac(f.x / 2, f.y / 4, wc, hr) < 0.3) { fishPlace(f, p); return; }       // its water got covered: reappear from the side
+  const acc = sideAccess(f.x / 2, f.y / 4, wc, hr), side = Math.abs(acc[0] - acc[1]) > 0.08 ? (acc[0] > acc[1] ? -1 : 1) : (f.x < WXN / 2 ? -1 : 1);
+  f.next = p; f.tx = side < 0 ? -1.6 * f.L : WXN + 1.6 * f.L; f.ty = f.y;
+}
+function fishPlace(f, p) { // just outside the screen, level with p, heading in
+  const side = p.both ? (p.x < WXN / 2 ? -1 : 1) : p.side;
+  f.x = side < 0 ? -0.95 * f.L : WXN + 0.95 * f.L; f.y = p.y + (LIFE.rng() - 0.5) * 3; f.vy = 0; f.phi = 0;
+  f.face = -side; f.psiH = f.psiT = side < 0 ? 0 : Math.PI; f.turn = null; f.sp = 9;
+  f.tx = p.x; f.ty = p.y; f.next = null; f.away = false; f.rest = 0; f.hx = f.x; f.hy = f.y;
+}
+function newFish(Lv) {
+  const s = Lv.s, r = D.rng(hashStr(s.id) ^ 0x51ed);
+  const f = { id: s.id, live: Lv, harness: s.harness, plan: PLANS[HPLAN[s.harness]] || PLANS.round, z: 0.3 * r(), L: fishLen(Lv.tokens), len: 0,
+    x: -200, y: 0, tx: 0, ty: 0, vy: 0, sp: 0, e: 0, burst: true, face: 1, psiH: 0, psiT: 0, turn: null, lastTurn: -1e9, phi: 0, ph: r() * 6.28, amp: 0.4,
+    mode: 'roam', rest: 0, work: 0, seed: r() * 100, hx: 0, hy: 0, poolVer: -1, next: null, away: true };
+  return f;
+}
+// a turn: slow out of the side view, quick through the front view, slow into the other side view
+function turnEase(p) { return p * p * p * (p * (p * 6 - 15) + 10); }
+function fishStep(f, dt, t) {
+  f.L += (fishLen(f.live.tokens) - f.L) * Math.min(1, dt * 0.5);
+  const L = f.L;
+  let recent = 0; for (const e of RECENT) if (e.sid === f.id && e.t > t - 4000 && e.t <= t) recent += e.add;
+  f.work += (clamp(recent / 90e3, 0, 1) - f.work) * Math.min(1, dt * 1.2);
+  if (f.mode === 'roam' && f.poolVer !== LIFE.mask) { f.poolVer = LIFE.mask; if (f.away || (!f.next && openFrac(f.tx / 2, f.ty / 4, ...fishBox(f)) < 0.5)) fishRetarget(f); } // the layout changed
+  if (f.mode === 'roam' && f.next && (f.x < -0.9 * L || f.x > WXN + 0.9 * L)) fishPlace(f, f.next);                        // out of sight: come back in at the new height
+  const dxT = f.tx - f.x, dyT = f.ty - f.y, far = Math.abs(dxT) > L * 0.7;
+  if (f.mode === 'roam') {
+    if (!f.rest && !far && !f.next && !f.away && Math.abs(dyT) < 5) f.rest = t + (5 + 8 * LIFE.rng()) * (1 - 0.55 * f.work) * 1000;
+    if (f.rest && t > f.rest) fishRetarget(f);
+  }
+  // speed: lazy at rest, brisk between pools, and faster the harder the session works
+  const cruise = 3 + 0.13 * L, trip = Math.abs(dxT) > L * 2.2;
+  const vT = f.mode === 'out' ? cruise * 4.5 : f.next ? cruise * (3 + 1.5 * f.work) : trip ? cruise * (1.5 + 3.2 * f.work) : cruise * (0.5 + 1.3 * f.work);
+  // turning: the head leads through a head-on view, the tail follows
+  const want = far ? (dxT > 0 ? 1 : -1) : f.face;
+  if (!f.turn && want !== f.face && t - f.lastTurn > 1200) {
+    f.turn = { t0: t, dur: (500 + L * 6) / (1 + 0.3 * f.work), from: f.psiH, to: f.psiH + (LIFE.rng() < 0.5 ? Math.PI : -Math.PI) }; f.face = want;
+  }
+  if (f.turn) {
+    const p = clamp((t - f.turn.t0) / f.turn.dur, 0, 1);
+    f.psiH = f.turn.from + (f.turn.to - f.turn.from) * turnEase(p);
+    if (p >= 1) { const home = f.face === 1 ? 0 : Math.PI; f.psiT += home - f.psiH; f.psiH = home; f.turn = null; f.lastTurn = t; }
+  }
+  f.psiT += (f.psiH - f.psiT) * (1 - Math.exp(-dt / (0.2 + L / 110)));
+  // burst and coast: beat the tail until a little over the speed it wants, then glide
+  if (f.sp < vT * 0.86) f.burst = true; else if (f.sp > vT * 1.14) f.burst = false;
+  f.e += ((f.burst ? 1 : 0.1) - f.e) * Math.min(1, dt * 5);
+  f.sp += (f.e * vT * 2.2 - f.sp) * 0.6 * dt;
+  f.amp = 0.2 + 0.5 * f.e;
+  f.ph += dt * 2 * Math.PI * clamp(f.sp / (0.55 * L), 0.5, 3) * (0.55 + 0.75 * f.e);
+  const vx = f.sp * Math.cos(f.psiH), vyT = clamp(dyT * 0.55, -0.4 * f.sp - 0.5, 0.4 * f.sp + 0.5) + 0.35 * Math.sin(t / 1000 * 0.8 + f.seed);
+  f.vy += (vyT - f.vy) * Math.min(1, dt * 1.6);
+  f.x += vx * dt; f.y += f.vy * dt;
+  if (f.away) f.x = clamp(f.x, -2 * L, WXN + 2 * L);
+  f.phi += (clamp(Math.atan2(f.vy, Math.max(2.5, Math.abs(vx))), -0.4, 0.4) - f.phi) * Math.min(1, dt * 2.5);
+}
+
+// the school: boids (keep apart, line up, stay together), a place to be, and a wide berth around big fish
+function newFlock(near) {
+  return { near, m: [], tx: 0, ty: 0, side: -1, until: 0, seed: LIFE.rng() * 100, wc: near ? 32 : 18, hr: near ? 4 : 2, poolVer: -1 };
+}
+function flockTarget(F, t, cx, cy) {
+  const p = pickPool(F.wc, F.hr, cx, cy, LIFE.flocks.filter(o => o !== F)) || { x: 20 + LIFE.rng() * (WXN - 40), y: 12 + LIFE.rng() * (WYN - 28), both: true };
+  if (Math.abs(p.y - cy) > 10) { // another water: this school leaves through the side, and comes in again at the new height
+    const acc = sideAccess(cx / 2, cy / 4, F.wc, F.hr), dir = Math.abs(acc[0] - acc[1]) > 0.08 ? (acc[0] > acc[1] ? -1 : 1) : (cx < WXN / 2 ? -1 : 1);
+    for (const a of F.m) if (!a.out) { a.out = true; a.dir = dir; }
+  }
+  F.side = p.both ? (p.x < WXN / 2 ? -1 : 1) : p.side; F.tx = p.x; F.ty = p.y; F.until = t + 9000 + 10000 * LIFE.rng(); F.poolVer = LIFE.mask;
+}
+function flockWant(F) { return Math.round((F.near ? 5 + 10 * LIFE.I : 5 + 10 * LIFE.I) * LIFE.quiet); }
+function newMinnow(F, x, y, dir) { const r = LIFE.rng; return { x, y, vx: dir * 6, vy: 0, face: dir, flip: 0, done: false, ph: r() * 6.28, k: 0.85 + 0.3 * r(), wa: r() * 6.28, out: false }; }
+function flockStep(F, dt, t) {
+  const v0 = (F.near ? 6.5 + 8 * LIFE.I : 3.6 + 4 * LIFE.I), m = F.m, r = LIFE.rng;
+  let cx = 0, cy = 0, n = 0; for (const a of m) if (!a.out) { cx += a.x; cy += a.y; n++; }
+  if (n) { cx /= n; cy /= n; } else { cx = F.tx; cy = F.ty; }
+  if (t > F.until || (F.poolVer !== LIFE.mask && openFrac(F.tx / 2, F.ty / 4, F.wc, F.hr) < 0.5)) flockTarget(F, t, cx, cy);
+  // the school follows the live token rate: more fish come in from the side, or the last ones leave
+  const want = flockWant(F);
+  if (n < want && r() < dt * 2.5) { const left = F.side < 0; m.push(newMinnow(F, left ? -6 - r() * 10 : WXN + 6 + r() * 10, clamp(F.ty + (r() - 0.5) * F.hr * 2.4, 12, WYN - 8), left ? 1 : -1)); }
+  if (n > want && r() < dt * 0.8) { const a = m.find(q => !q.out); if (a) a.out = true; }
+  const ox = F.tx + Math.cos(t / 1000 * 0.45 + F.seed) * 14, oy = F.ty + Math.sin(t / 1000 * 0.7 + F.seed) * 3;
+  const R2 = F.near ? 60 * 60 : 44 * 44, SR = F.near ? 17 : 11.5;
+  for (const a of m) {
+    let ax = 0, ay = 0;
+    if (a.out) { ax = (a.dir || (a.x < WXN / 2 ? -1 : 1)) * v0 * 2; }
+    else {
+      let sx = 0, sy = 0, svx = 0, svy = 0, k = 0;
+      for (const b of m) {
+        if (b === a || b.out) continue;
+        const dx = b.x - a.x, dy = (b.y - a.y) * 2.2, d2 = dx * dx + dy * dy;
+        if (d2 > R2) continue;
+        sx += b.x; sy += b.y; svx += b.vx; svy += b.vy; k++;
+        if (d2 < SR * SR) { const d = Math.sqrt(d2) + 0.01; ax -= dx / d * (SR - d) * 9; ay -= dy / d * (SR - d) * 4; }
+      }
+      if (k) { ax += (sx / k - a.x) * 0.22 + (svx / k - a.vx) * 2.2; ay += (sy / k - a.y) * 0.22 + (svy / k - a.vy) * 2.2; }
+      const gx = ox - a.x, gy = oy - a.y, gd = Math.hypot(gx, gy) + 0.01, pull = v0 * 1.1 * Math.min(1, gd / 40);
+      ax += gx / gd * pull; ay += gy / gd * pull;
+    }
+    for (const f of LIFE.fish) { // big fish part the school
+      const dx = a.x - f.x, dy = (a.y - f.y) * 1.5, d = Math.hypot(dx, dy) + 0.01, rad = f.L * 0.62 + 7;
+      if (d < rad) { ax += dx / d * (rad - d) * 8; ay += dy / d * (rad - d) * 6; }
+    }
+    a.wa += (r() - 0.5) * dt * 5; ax += Math.cos(a.wa) * 1.6; ay += Math.sin(a.wa) * 0.9;
+    a.vx += ax * dt; a.vy += ay * dt;
+    a.vy *= 1 - Math.min(1, dt * 1.4);
+    const sp = Math.hypot(a.vx, a.vy) + 0.001, st = sp + (v0 * a.k * (a.out ? 1.6 : 1) - sp) * Math.min(1, dt * 2.5);
+    a.vx *= st / sp; a.vy *= st / sp;
+    if (Math.abs(a.vy) > 0.5 * st) a.vy = Math.sign(a.vy) * 0.5 * st;
+    a.x += a.vx * dt; a.y += a.vy * dt;
+    a.y = clamp(a.y, 9, WYN - 6);
+    const face = a.vx >= 0 ? 1 : -1;
+    if (!a.flip && face !== a.face && Math.abs(a.vx) > 0.3 * v0) { a.flip = 0.0001; a.done = false; }
+    if (a.flip) { a.flip += dt / 0.3; if (a.flip >= 0.5 && !a.done) { a.face = -a.face; a.done = true; } if (a.flip >= 1) a.flip = 0; }
+    a.ph += dt * (1.6 + st * 0.22) * 6.283;
+  }
+  F.m = m.filter(a => !(a.out && (a.x < -14 || a.x > WXN + 14)));
+}
+
+function lifeInit() {
+  const r = LIFE.rng = D.rng(1618);
+  LIFE.fish = []; LIFE.bubbles = [];
+  LIFE.tab = S.tab; LIFE.quiet = S.tab === 0 ? 1 : 0.55;
+  LIFE.rate = liveRatePerMin(); LIFE.I = lifeTarget();
+  for (const Lv of liveFiltered()) { const f = newFish(Lv); LIFE.fish.push(f); fishRetarget(f); if (!f.away) { f.x = f.tx + (r() - 0.5) * 10; f.y = f.ty; f.face = r() < 0.5 ? 1 : -1; f.psiH = f.psiT = f.face === 1 ? 0 : Math.PI; f.hx = f.x; f.hy = f.y; } }
+  LIFE.flocks = [newFlock(false), newFlock(true)];
+  for (const F of LIFE.flocks) {
+    flockTarget(F, 0, WXN * r(), WYN * r());
+    const n = flockWant(F), dir = r() < 0.5 ? 1 : -1;
+    for (let i = 0; i < n; i++) F.m.push(newMinnow(F, F.tx + (r() - 0.5) * (F.near ? 110 : 70), F.ty + (r() - 0.5) * (F.near ? 12 : 6), dir));
+  }
+  LIFE.ready = true;
+  // let it settle: a few seconds of swimming before the first frame, replaying the recent token events
+  const W = 6;
+  LIFE.t = NOWT - W * 1000; LIFE.evT = LIFE.t;
+  for (let i = 1; i <= W * FPS; i++) lifeAdvance(NOWT - W * 1000 + i * 1000 / FPS, true);
+}
+function lifeAdvance(t, warm) {
+  const dt = clamp((t - LIFE.t) / 1000, 0, 0.2); LIFE.t = t;
+  if (!warm) LIFE.rate = liveRatePerMin();
+  LIFE.I += (lifeTarget() - LIFE.I) * (1 - Math.exp(-dt / 2.5));
+  // a fish for every live session the filters let through
+  const want = liveFiltered();
+  for (const Lv of want) {
+    let f = LIFE.fish.find(q => q.id === Lv.s.id);
+    if (!f) { f = newFish(Lv); LIFE.fish.push(f); fishRetarget(f); }
+    else if (f.mode === 'out') { f.mode = 'roam'; fishRetarget(f); }
+  }
+  for (const f of LIFE.fish) if (f.mode !== 'out' && !want.includes(f.live)) { const acc = sideAccess(f.x / 2, f.y / 4, ...fishBox(f)), left = Math.abs(acc[0] - acc[1]) > 0.08 ? acc[0] > acc[1] : f.x < WXN / 2; f.mode = 'out'; f.next = null; f.tx = left ? -3 * f.L : WXN + 3 * f.L; f.ty = f.y; f.rest = 0; }
+  for (const f of LIFE.fish) fishStep(f, dt, t);
+  LIFE.fish = LIFE.fish.filter(f => !(f.mode === 'out' && (f.x < -1.5 * f.L || f.x > WXN + 1.5 * f.L)));
+  for (const F of LIFE.flocks) flockStep(F, dt, t);
+  // every batch of tokens lets out bubbles at the mouth of that session's fish
+  for (const e of RECENT) {
+    if (e.t <= LIFE.evT || e.t > t) continue;
+    const f = LIFE.fish.find(q => q.id === e.sid); if (!f || f.mode === 'out') continue;
+    const n = e.add > 70e3 ? 3 : e.add > 28e3 ? 2 : 1, r = LIFE.rng;
+    for (let i = 0; i < n; i++) LIFE.bubbles.push({ x: f.hx + f.face * 1.5 + (r() - 0.5) * 1.5, y: f.hy - 1 - i * 3, s: i === 0 && e.add > 70e3 ? 2 : i === 0 && e.add > 28e3 ? 1 : 0, v: 2.5, ph: r() * 6.28, k: 0.8 + 0.4 * r(), t0: t, life: 3200 + 2200 * r() });
+  }
+  LIFE.evT = t;
+  for (const b of LIFE.bubbles) { const vt = (6.5 + 3 * b.s) * b.k; b.v += (vt - b.v) * Math.min(1, dt * 2); b.y -= b.v * dt; b.ph += dt * (3.4 - 0.6 * b.s); b.x += Math.cos(b.ph) * (0.9 + 0.3 * b.s) * dt; }
+  LIFE.bubbles = LIFE.bubbles.filter(b => b.y > 3 && t - b.t0 < b.life); // a bubble thins out and is gone within a few seconds
+}
+function lifeStep(t) { if (LIFE.ready && !FISHTEST) lifeAdvance(t, false); }
+
+const FISHTEST = P0.get('fishtest') === '1';
+function lifeDraw() {
+  PIX.fill(0); OWN.length = 0;
+  if (FISHTEST) fishTest();
+  else { // far to near
+    grassDraw();
+    for (const F of LIFE.flocks) {
+      const M = MINNOW[F.near ? 1 : 0], al = F.near ? 0.82 : 0.5;
+      for (const a of F.m) sprite(a.flip > 0.3 && a.flip < 0.7 ? M.t : Math.sin(a.ph) > 0 ? M.a : M.b, a.x, a.y, a.face < 0, 'fish', al);
+    }
+    for (const b of LIFE.bubbles) sprite(BUBBLE[b.s], b.x, b.y, false, 'bubble', (0.5 + 0.12 * b.s) * smooth(clamp((1 - (LIFE.t - b.t0) / b.life) / 0.4, 0, 1)));
+    for (const f of LIFE.fish.slice().sort((a, b) => b.z - a.z)) { f.len = f.L * (1 - 0.22 * f.z); fishRaster(f, f.harness, 0.96 - 0.3 * f.z); }
+  }
+  // Sub-cell pixels -> cells. A cell holds two colours: the nearest owner in it is the foreground. If the
+  // rest of the cell is all one other owner, that is the background; otherwise the water is, and anything
+  // else in the cell gives way.
+  const col = (o, wr) => { const a = o[1], t = o[0]; return hex3(wr[0] + (t[0] - wr[0]) * a, wr[1] + (t[1] - wr[1]) * a, wr[2] + (t[2] - wr[2]) * a); };
+  const cls = new Map(); for (const o of OWN) { const key = o[2] + Math.round(o[1] * 40); if (!cls.has(key)) cls.set(key, cls.size + 1); o[3] = cls.get(key); } // owners of one colour merge
+  for (let Y = Math.max(2, SURFY + 1); Y < ROWS - 1; Y++) {
+    const wr = rgb(WATER[Y]);
+    for (let X = 0; X < COLS; X++) {
+      const k = Y * COLS + X; if (!OPEN[k]) continue;
+      const base = Y * SYN * PXW + X * SXN; let top = 0, sec = 0, empty = 0;
+      for (let r = 0; r < SYN; r++) for (let c = 0; c < SXN; c++) { const v = PIX[base + r * PXW + c]; if (!v) empty++; else if (v > top) top = v; }
+      if (!top) continue;
+      let bits = 0; const tc = OWN[top - 1][3];
+      for (let r = 0; r < SYN; r++) for (let c = 0; c < SXN; c++) { const v = PIX[base + r * PXW + c]; if (!v) continue; if (OWN[v - 1][3] === tc) bits |= 1 << (r * SXN + c); else if (v > sec) sec = v; }
+      GC[k] = mosaicChar(bits); GW[k] = 0; GF[k] = col(OWN[top - 1], wr);
+      if (sec && !empty) GB[k] = col(OWN[sec - 1], wr);
+    }
+  }
+}
+// review aid (?fishtest=1): every body plan at three sizes, a turn, a tail beat, the school and the bubbles
+function fishTest() {
+  const still = (plan, L, x, y, psiH, psiT, ph, amp, tok) => fishRaster({ x, y, len: L, plan: PLANS[plan], psiH, psiT, phi: 0, ph, amp }, tok || 'claude', 0.96);
+  const names = Object.keys(PLANS);
+  names.forEach((p, i) => { const y = 26 + i * 22, tok = Object.keys(HPLAN).find(h => HPLAN[h] === p); [32, 24, 17, 12].forEach((L, j) => still(p, L, 40 + j * 44, y, 0, 0, 1.2, 0.45, tok)); });
+  for (let k = 0; k <= 8; k++) still('round', 30, 20 + k * 38, 140, Math.PI * turnEase(k / 8), 0, k * 0.7, 0.5);
+  for (let k = 0; k < 8; k++) still('round', 26, 20 + k * 38, 162, 0, 0, k / 8 * 6.283, 0.75);
+  for (let k = 0; k < 8; k++) fishRaster({ x: 20 + k * 38, y: 184, len: 22, plan: PLANS.round, psiH: 0, psiT: 0, phi: (k - 3.5) * 0.11, ph: k, amp: 0.4 }, 'claude', 0.96);
+  ['a', 'b', 't'].forEach((fr, i) => { sprite(MINNOW[1][fr], 240 + i * 12, 30, false, 'fish', 0.66); sprite(MINNOW[1][fr], 240 + i * 12, 38, true, 'fish', 0.66); sprite(MINNOW[0][fr], 240 + i * 12, 46, false, 'fish', 0.4); sprite(MINNOW[0][fr], 240 + i * 12, 52, true, 'fish', 0.4); });
+  BUBBLE.forEach((b, i) => sprite(b, 240 + i * 10, 62, false, 'bubble', 0.7));
+  LIFE.t = NOWT; grassDraw();
+}
+
+let SURFY = -1; // the opening: the row the water's surface is in; life shows only below it (-1: the tank is full)
+function ambient() {
+  // 0) the opening: the water rises from the bottom, an eighth of a row at a time; above it is bare ground
+  const lv = opn(0, 1200, easeIO), surf = 2 + (1 - lv) * (ROWS - 3), sy = Math.floor(surf), se = Math.round((1 - (surf - sy)) * 8);
+  SURFY = lv >= 1 ? -1 : sy;
+  // 1) water behind everything the data left on the ground colour; the cells that stay open
+  let hsh = 0;
+  for (let k = 0; k < N; k++) {
+    const y = (k / COLS) | 0; let open = 0;
+    if (GB[k] === C.bg0) {
+      if (GC[k] === ' ' && !SOLID[k] && y >= 2 && y < ROWS - 1) open = 1;
+      if (lv >= 1 || y > sy) GB[k] = WATER[y];
+      else if (y === sy && y >= 2 && y < ROWS - 1) {
+        if (GC[k] !== ' ') { if (se >= 4) GB[k] = WATER[y]; }
+        else if (se >= 8) GB[k] = WATER[y];
+        else if (se > 0) { GC[k] = VB[se]; GF[k] = mix(WATER[y], C.fish, 0.1); }
+      }
+    }
+    OPEN[k] = open;
+  }
+  // 2) text keeps a one-cell margin on both sides
+  for (let y = 2; y < ROWS - 1; y++) for (let x = 0; x < COLS; x++) {
+    const k = y * COLS + x, ch = GC[k]; if (ch === ' ' || ch.charCodeAt(0) >= 0x2500) continue;
+    if (x > 0) OPEN[k - 1] = 0; if (x < COLS - 1) OPEN[k + 1] = 0;
+  }
+  for (let k = 0; k < N; k++) if (OPEN[k]) hsh = (hsh + Math.imul(k + 1, 2654435761)) | 0;
+  if (hsh !== LIFE.mask) { LIFE.mask = hsh; LIFE.pools.clear(); buildOpenSum(); }
+  if (LIFE.ready && REDUCED && LIFE.tab !== S.tab) LIFE.ready = false;
+  if (LIFE.tab !== S.tab) { LIFE.tab = S.tab; LIFE.quiet = S.tab === 0 ? 1 : 0.55; }
+  if (!LIFE.ready) lifeInit();
+  lifeDraw();
+}
+// ───────────────────────────── overlays ─────────────────────────────
+// one even veil over everything: fg and bg sink toward the ground by the same amount
+function dimAll(t) { t = t == null ? 0.66 : t; if (t <= 0) return; for (let i = 0; i < N; i++) { GF[i] = mix(GF[i], C.bg0, t); GB[i] = mix(GB[i], C.bg0, t); } }
+function helpOverlay() {
+  const w = 84, h = 40, x = Math.floor((COLS - w) / 2), y = Math.floor((ROWS - h) / 2), bg = C.bg1, [uy, uh, up] = unfold(y, h);
+  dimAll(0.66 * up);
+  box(x, uy, w, uh, bg);
+  if (up < 1) CLIPY = [uy + 1, uy + uh - 2];
+  else { put(x + 2, y, ' keys ', C.fg1, bg); putR(x + w - 3, y, ' q / esc close ', C.fg2, bg); }
+  put(x + 4, y + 3, 'mntr', C.fg0, bg, true); put(x + 10, y + 3, 'monitoring', C.fg2, bg);
+  put(x + 4, y + 5, 'Tokens, quotas and live sessions for every AI coding agent, on every', C.fg1, bg);
+  put(x + 4, y + 6, 'device, and under each device its accounts.', C.fg1, bg);
+  const col = (cx, cy, title, rows) => { put(cx, cy, title, C.fg2, bg); rows.forEach(([k, d], i) => { put(cx, cy + 1 + i, k, C.fg0, bg, true); put(cx + 11, cy + 1 + i, d, C.fg1, bg); }); };
+  col(x + 4, y + 9, 'navigate', [['1 - 6', 'switch tab'], ['tab', 'next tab'], ['click', 'tabs, filters, days, devices'], ['?', 'toggle this help'], ['q  esc', 'close overlay / details']]);
+  col(x + 46, y + 9, 'filter', [['v', 'all devices, then each'], ['h  H', 'next / previous harness'], ['a', 'all harnesses'], ['t  T', 'next / previous range'], ['d', 'charts: daily ⇄ hourly']]);
+  col(x + 4, y + 16, 'dashboard', [['← →', 'a week back or forward'], ['↑ ↓', 'a day back or forward'], ['enter', 'range details, by device']]);
+  col(x + 46, y + 16, 'devices and motion', [['p', 'pull linked devices now'], ['r', 'replay the opening'], ['M', 'motion: full ⇄ still']]);
+  put(x + 4, y + 21, 'devices first', C.fg2, bg);
+  put(x + 4, y + 22, 'Every total is the sum of its devices, this machine first. A quota is', C.fg1, bg);
+  put(x + 4, y + 23, 'account-wide: it counts every device on the account, linked or not, so it', C.fg1, bg);
+  put(x + 4, y + 24, 'can be far more than this machine used. Each bar lights this machine\'s part.', C.fg1, bg);
+  put(x + 4, y + 26, 'colour', C.fg2, bg);
+  put(x + 4, y + 27, 'A harness colour only ever means that harness; an account is a step of its', C.fg1, bg);
+  put(x + 4, y + 28, 'harness. Devices are steps of grey. The accent marks what is selected.', C.fg1, bg);
+  put(x + 4, y + 30, 'the water', C.fg2, bg);
+  put(x + 4, y + 31, 'Each live session is a fish in its harness colour; the school grows with', C.fg1, bg);
+  put(x + 4, y + 32, 'the live tokens per minute.', C.fg1, bg);
+  put(x + 4, y + 34, 'motion', C.fg2, bg);
+  put(x + 4, y + 35, 'Things draw in when a tab opens, numbers roll to new values, and a pulled', C.fg1, bg);
+  put(x + 4, y + 36, 'device lights up. With motion still, every change is simply there.', C.fg1, bg);
+  put(x + 4, y + 38, 'All data is made up. Live activity is simulated from the shared demo feed.', C.fg2, bg);
+  CLIPY = null;
+}
+let toast = null;
+function drawToast() {
+  if (!toast || NOWT > toast.until) { toast = null; return; }
+  const w = toast.text.length + 4, x = COLS - w - 2, y = ROWS - 5;
+  box(x, y, w, 3, C.bg1);
+  put(x + 2, y + 1, toast.text, C.fg1, C.bg1);
+}
+
+// ───────────────────────────── actions ─────────────────────────────
+function filtersChanged() { S.focusSlice = null; VCACHE = null; GCACHE = null; CALC = null; DVC = null; if (REDUCED) LIFE.ready = false; }
+function setTab(i) { if (S.tab === i) return; A.tabFrom = S.tab; A.tabDir = i > S.tab ? 1 : -1; A.tabT = NOWT; S.tab = i; S.drill = false; enter(false); }
+function setHarness(h) { if (S.harness !== h) { S.harness = h; filtersChanged(); } }
+function cycleHarness(d) { const i = FILTER_ORDER.indexOf(S.harness); setHarness(FILTER_ORDER[(i + d + FILTER_ORDER.length) % FILTER_ORDER.length]); }
+function setRange(r) { if (S.range !== r) { S.range = r; filtersChanged(); } }
+function cycleRange(d) { const i = RANGES.indexOf(S.range); setRange(RANGES[(i + d + RANGES.length) % RANGES.length]); }
+function setView(v) { if (S.view !== v) { S.view = v; GCACHE = null; } }
+function setDevice(d) { if (S.device !== d) { S.device = d; filtersChanged(); } }
+function cycleDevice() { const opts = ['all'].concat(DEVID); setDevice(opts[(opts.indexOf(S.device) + 1) % opts.length]); }
+function showToast(t) { toast = { text: t, until: NOWT + 2600 }; }
+function replay() { enter(true); FLASH.key = ''; }   // the opening again, from the first frame
+function toggleMotion() { const u = new URL(location.href); u.searchParams.set('still', REDUCED ? '0' : '1'); location.href = u.toString(); }
+
+let BATCH = false; // ?at=: keys are pressed inside the frame loop, which draws on its own
+function onKey(e) {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  const k = e.key; let handled = true;
+  if (S.help && k !== '?') { if (k === 'q' || k === 'Escape') S.help = false; else handled = false; }
+  else switch (k) {
+    case '1': case '2': case '3': case '4': case '5': case '6': setTab(+k - 1); break;
+    case 'Tab': setTab((S.tab + (e.shiftKey ? 5 : 1)) % 6); break;
+    case 'h': cycleHarness(1); break;
+    case 'H': cycleHarness(-1); break;
+    case 'a': setHarness('all'); break;
+    case 't': cycleRange(1); break;
+    case 'T': cycleRange(-1); break;
+    case 'd': setView(S.view === 'daily' ? 'hourly' : 'daily'); break;
+    case 'v': cycleDevice(); break;
+    case 'p': pullNow(); break;
+    case 'r': replay(); break;
+    case 'M': toggleMotion(); break;
+    case '?': S.help = !S.help; S.overT = NOWT; break;
+    case 'Escape': case 'q':
+      if (S.tab === 0 && S.drill) S.drill = false;
+      else if (S.tab === 0 && S.cursor != null) S.cursor = null;
+      else if (S.tab === 1 && S.detail) S.detail = false;
+      else if (S.device !== 'all' && k === 'Escape') setDevice('all');
+      else showToast(k === 'q' ? 'q quits mntr · disabled in this mockup' : 'nothing to close');
+      break;
+    case 'ArrowLeft': if (S.tab === 0) calMove(-7); break;
+    case 'ArrowRight': if (S.tab === 0) calMove(7); break;
+    case 'ArrowUp': case 'k': if (S.tab === 1) S.sel = Math.max(0, S.sel - 1); else if (S.tab === 0) calMove(-1); break;
+    case 'ArrowDown': case 'j': if (S.tab === 1) S.sel = Math.min(sessionsFiltered().length - 1, S.sel + 1); else if (S.tab === 0) calMove(1); break;
+    case 'Enter': if (S.tab === 1) S.detail = !S.detail; else if (S.tab === 0) { S.drill = !S.drill; S.overT = NOWT; } break;
+    case 'y': if (S.tab === 1) showToast('copied: claude --resume ' + (sessionsFiltered()[S.sel] || {}).id); break;
+    default: handled = false;
+  }
+  if (handled) { if (e.preventDefault) e.preventDefault(); if (!BATCH) frame(); }
+}
+window.addEventListener('keydown', onKey);
+function cellAt(e) { const r = cv.getBoundingClientRect(); return [Math.floor((e.clientX - r.left) / r.width * COLS), Math.floor((e.clientY - r.top) / r.height * ROWS)]; }
+cv.addEventListener('mousedown', e => {
+  const [cx, cy] = cellAt(e);
+  if (S.help) { S.help = false; frame(); return; }
+  if (S.drill) { S.drill = false; frame(); return; }
+  for (let i = HITS.length - 1; i >= 0; i--) { const [x, y, w, h, fn] = HITS[i]; if (cx >= x && cx < x + w && cy >= y && cy < y + h) { fn(cx - x, cy - y); frame(); return; } }
+});
+cv.addEventListener('mousemove', e => { const [cx, cy] = cellAt(e); cv.style.cursor = HITS.some(([x, y, w, h]) => cx >= x && cx < x + w && cy >= y && cy < y + h) ? 'pointer' : 'default'; });
+
+// ───────────────────────────── main loop ─────────────────────────────
+const TABDRAW = [drawDashboard, drawSessionsTab, drawDevicesTab, drawAccountsTab, drawModelsTab, drawProjectsTab];
+function draw() {
+  clearAll(); RULES = 0; CLIPY = null;
+  topBar(); filterBar();
+  if (PIETEST) pieTest();
+  else if (!FISHTEST) { TABDRAW[S.tab](); tabNudge(); }
+  keyHints();
+  ambient();
+  if (S.tab === 0 && S.drill) drillOverlay();
+  if (S.help) helpOverlay();
+  drawToast();
+}
+// ?fixdt=1 steps time by exactly one frame per frame (for frame-by-frame review); otherwise the clock decides
+const AT = P0.get('at');
+const FIXDT = P0.get('fixdt') === '1' || AT != null; let FRAMES = 0;
+function frame() { step(FIXDT ? T0 + (FRAMES++) * 1000 / FPS : performance.now()); draw(); present(); }
+// URL params: ?tab=sessions&harness=claude&range=7d&view=hourly&device=win-desk&day=2026-11-20&help=1&sel=3&detail=1
+// (also accepted in the #hash)
+function readParams() {
+  const P = new URLSearchParams(location.search + '&' + location.hash.replace(/^#/, ''));
+  const tab = (P.get('tab') || '').toLowerCase(); const ti = TABS.findIndex(t => t === tab); if (ti >= 0) S.tab = ti; else if (/^[1-6]$/.test(tab)) S.tab = +tab - 1;
+  const h = P.get('harness'); if (h && FILTER_ORDER.includes(h)) S.harness = h;
+  const r = P.get('range'); if (r && RANGES.includes(r)) S.range = r;
+  const v = P.get('view'); if (v === 'hourly' || v === 'daily') S.view = v;
+  const d = P.get('device'); if (d && DEVID.includes(d)) S.device = d;
+  const day = P.get('day'); if (day && DAY_IDX.has(day)) S.cursor = DAY_IDX.get(day);
+  if (P.get('help') === '1') S.help = true;
+  if (P.get('sel')) { S.sel = +P.get('sel') || 0; S.detail = true; }
+  if (P.get('detail') === '1') { if (S.tab === 0) S.drill = true; else S.detail = true; }
+}
+document.body.style.background = C.bg0;
+buildWater();
+readParams();
+window.addEventListener('hashchange', () => { readParams(); filtersChanged(); frame(); });
+layout();
+NOWT = FIXDT ? T0 : performance.now();
+enter(true);
+window.addEventListener('resize', () => { layout(); if (AT != null) { draw(); present(); } else frame(); }); // ?at= stays on its frame
+// review aids:
+//   ?at=800               draws the frame 800 ms after the opening began and stops there (a film strip, one shot at a time)
+//   ?keys=3@1000,p@2000   presses keys at those times (ms after load); left, right, up, down and enter by name
+//   ?bump=3000            a large batch of tokens arrives in a pull from win-desk then, so the number can be seen rolling
+//   ?leave=2000  ?arrive=6000   ends, or starts, the newest live session then, so its fish swims out or in
+//   ?still=1              motion: still (?still=0 forces full) · ?life=0..1 fixes the token-rate level · ?fishtest=1 the fish sheet
+const KEYNAMES = { enter: 'Enter', left: 'ArrowLeft', right: 'ArrowRight', up: 'ArrowUp', down: 'ArrowDown', esc: 'Escape' };
+const SCHED = (P0.get('keys') || '').split(',').filter(Boolean).map(kv => { const [k, ms] = kv.split('@'); return { ms: +ms || 0, fn: () => onKey({ key: KEYNAMES[k] || k }) }; });
+const bump = () => { PEND[1].push({ ai: 2, h: 'claude', m: 'claude-opus-5-5', add: 24e6, c: 9.6, sid: LIVES[1].s.id }); pullNow(); };
+if (P0.get('bump')) SCHED.push({ ms: +P0.get('bump') || 3000, fn: bump });
+if (P0.get('arrive') && !P0.get('leave')) LIVES[0].ended = true;
+if (P0.get('leave')) SCHED.push({ ms: +P0.get('leave') || 0, fn: () => { LIVES[0].ended = true; } });
+if (P0.get('arrive')) SCHED.push({ ms: +P0.get('arrive') || 0, fn: () => { LIVES[0].ended = false; } });
+if (AT != null) { // every frame up to that moment is stepped and drawn, the last one is shown
+  BATCH = true; SCHED.sort((a, b) => a.ms - b.ms);
+  const n = Math.round(+AT / (1000 / FPS)), perf = P0.get('perf') === '1', tb = performance.now();
+  for (let i = 0; i <= n; i++) {
+    while (SCHED.length && SCHED[0].ms <= i * 1000 / FPS) SCHED.shift().fn();
+    step(T0 + (FRAMES++) * 1000 / FPS); draw(); if (perf) present();
+  }
+  const msf = (performance.now() - tb) / (n + 1);
+  present();
+  if (P0.get('dump')) { // review: the grid as text (and one row's colours with ?dump=row), read with --dump-dom
+    const pre = document.createElement('pre'); pre.id = 'dump'; pre.hidden = true; let out = '';
+    for (let y = 0; y < ROWS; y++) { let ln = ''; for (let x = 0; x < COLS; x++) ln += GC[y * COLS + x]; out += ln.replace(/\s+$/, '') + '\n'; }
+    const dr = +P0.get('dump'); if (dr > 1) for (let x = 0; x < COLS; x += 6) out += x + ':' + GC[dr * COLS + x] + ' fg ' + GF[dr * COLS + x] + ' bg ' + GB[dr * COLS + x] + '\n';
+    if (perf) out += 'ms per frame, drawn and painted: ' + msf.toFixed(2) + '\n';
+    pre.textContent = out; document.body.appendChild(pre);
+  }
+} else {
+  SCHED.forEach(s => setTimeout(() => { s.fn(); if (REDUCED) frame(); }, s.ms));
+  if (REDUCED) frame(); // one complete still frame
+  else { frame(); setInterval(frame, 1000 / FPS); }
+}
+cv.focus();
+})();
+</script>
+</body>
+</html>
