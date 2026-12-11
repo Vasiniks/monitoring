@@ -27,7 +27,7 @@ from agentmon.tui.calendar import draw_calendar
 from agentmon.tui.cells import Buffer
 from agentmon.tui.hero import draw_device_strip, draw_hero, draw_odometer, hero_size, hero_text
 from agentmon.tui.layout import dashboard_layout
-from agentmon.tui.model import PRIVATE_FIELDS, PullEvent
+from agentmon.tui.model import PRIVATE_FIELDS, PullEvent, quota_names
 from agentmon.tui.modelchart import draw_model_charts
 from agentmon.tui.motion import OPENING_K, OVERLAY_MS, PULSE_MS, Motion, Roller, unfold
 from agentmon.tui.palette import HARNESS, C, mix
@@ -37,6 +37,7 @@ from agentmon.tui.side import (ACCOUNT_WIDE, ELSEWHERE, PULL_MS, RING_PX, TABS, 
 from agentmon.tui.state import DASHBOARD, UiState, apply_key, opened, pull_began, pulled
 from agentmon.tui.views import dashboard as dashboard_module
 from agentmon.tui.views import draw_screen
+from agentmon.tui.views.tabs import account_windows
 from agentmon.tui.views.dashboard import (DETAILS_DIM, account_colours, draw_details, live_names, pull_chips, quota_rows,
                                           scope_tones)
 
@@ -1202,7 +1203,7 @@ def test_one_device_and_no_link_shows_no_empty_groups(vm):
     assert "mntr link" not in dump(screen(demo))
 
 
-def test_an_account_with_no_usage_anywhere_claims_no_split(vm):
+def test_quota_rows_carry_the_accounts_name_colour_and_where_it_is_used(vm):
     rows = quota_rows(vm)
     assert {r["account"] for r in rows} == {q["account"] for q in vm.quotas} and all(r["on"] for r in rows)
     assert [r["here_frac"] for r in rows] == [q["here_frac"] for q in vm.quotas]
@@ -1211,11 +1212,6 @@ def test_an_account_with_no_usage_anywhere_claims_no_split(vm):
     assert colours["claude:alex"] == HARNESS["claude"] != colours["claude:work"]                # the second of a harness: a step
     assert colours["codex:plus"] == HARNESS["codex"] and {r["colour"] for r in rows} <= set(colours.values())
     assert live_names(vm) == {"claude:alex": "alex@", "claude:work": "work@acme"}               # only where a harness has several
-    bare = copy.copy(vm)                                                 # nothing counted for work@acme, here or elsewhere
-    bare.matrix = [m for m in vm.matrix if m.account != "claude:work"]
-    bare.accounts = [{**a, "alltime": 0} if a["key"] == "claude:work" else a for a in vm.accounts]
-    rows = {(r["account"], r["window"]): r for r in quota_rows(bare)}
-    assert rows[("work@acme", "weekly")]["here_frac"] is None and rows[("alex@", "weekly")]["here_frac"] is not None
     away = copy.copy(vm)                                                 # used on another device only
     away.matrix = [m for m in vm.matrix if not (m.account == "codex:plus" and m.is_self)]
     rows = {r["account"]: r for r in quota_rows(away)}
@@ -1223,6 +1219,65 @@ def test_an_account_with_no_usage_anywhere_claims_no_split(vm):
     b = screen(away)
     y = row_of(b, "only on other devices", 136)
     assert text(b, y + 1, 136).startswith("█ codex plus") and row_of(b, "on macbook · this machine", 136) < y - 2
+
+
+def unseen(vm, here_frac, by_device):
+    """The view model with nothing counted for work@acme in the range, on any linked device, and its
+    windows split as given: what the model works out when the account was used somewhere it cannot see."""
+    out = copy.copy(vm)
+    out.matrix = [m for m in vm.matrix if m.account != "claude:work"]
+    out.accounts = [{**a, "alltime": 0, "tokens": 0} if a["key"] == "claude:work" else a for a in vm.accounts]
+    out.quotas = [{**q, "here_frac": here_frac, "by_device": dict(by_device)} if q["account"] == "work@acme" else q
+                  for q in vm.quotas]
+    return out
+
+
+def bars_of(buf: Buffer, account: str) -> list[set[str]]:
+    """The tones of the fill of each of an account's quota bars in the dashboard's side column."""
+    y = row_of(buf, "█ " + account, 136)
+    out = []
+    while text(buf, y, 136).startswith("█ " + account) or (out and text(buf, y, 136, 138) == "  " and "%" in text(buf, y, 170)):
+        out.append({buf.get(x, y).fg for x in range(150, 174) if buf.get(x, y).ch in "▄▖"} - {C["bg2"]})
+        y += 1
+    return out
+
+
+def test_a_window_no_linked_device_used_is_all_elsewhere_as_on_the_accounts_tab(vm):
+    """An account used only on the web or on a machine that is not linked: no linked device has a token of it.
+    The model says 0.0 for it, which is a split: none of it from here. It is not the account-wide tone."""
+    web = unseen(vm, 0.0, {})
+    rows = [r for r in quota_rows(web) if r["account"] == "work@acme"]
+    assert [r["here_frac"] for r in rows] == [0.0, 0.0] and len(rows) == 2
+    account = next(a for a in web.accounts if a["key"] == "claude:work")
+    assert [w["here"] for w in account_windows(web, account, quota_names(web.accounts))] == [0.0, 0.0]     # the tab's reading
+    b = screen(web)
+    tones = bars_of(b, "work@acme")
+    assert tones == [{quota_tones(82)[1]}, {quota_tones(88)[1]}]         # 5h at 82%, weekly at 88%: dim, tips too
+    assert quota_tones(88)[2] not in tones[1] and quota_tones(88)[0] not in tones[1]
+    top = row_of(b, "── quotas", 136)
+    assert text(b, top, 136, 178).rstrip().endswith("─ account-wide ──") and "▄" not in text(b, top, 136, 178)   # no bar is neutral
+    assert text(b, top + 3, 136, 178).rstrip() == "▄ ≈0 from macbook   ▄ 88 elsewhere"
+    unknown = unseen(vm, None, {})                                       # and only None is the tone that is neither
+    assert bars_of(screen(unknown), "work@acme") == [{quota_tones(82)[2]}, {quota_tones(88)[2]}]
+    assert text(screen(unknown), top, 136, 178).rstrip().endswith(" ▄ account-wide ──")
+
+
+def test_a_window_the_device_in_scope_used_none_of_is_all_elsewhere(vm):
+    """win-desk in scope, and an account last used on this machine, before the range began: nothing of it in the
+    range on any device, and the scope's all-time is nothing too. The window's shares give win-desk none of it."""
+    st = UiState(device="win-desk", range="24h")
+    scoped = unseen(vm_with(st), 1.0, {"": 1.0})
+    rows = [r for r in quota_rows(scoped, "win-desk") if r["account"] == "work@acme"]
+    assert [r["here_frac"] for r in rows] == [0.0, 0.0]
+    account = next(a for a in scoped.accounts if a["key"] == "claude:work")
+    tab = account_windows(scoped, account, quota_names(scoped.accounts), "win-desk")
+    assert [w["here"] for w in tab] == [0.0, 0.0]                        # as the accounts tab reads it for that device
+    b = screen(scoped, st)
+    assert bars_of(b, "work@acme") == [{quota_tones(82)[1]}, {quota_tones(88)[1]}]
+    top = row_of(b, "── quotas", 136)
+    assert text(b, top + 3, 136, 178).rstrip() == "▄ ≈0 from win-desk   ▄ 88 elsewhere"
+    assert [r["here_frac"] for r in quota_rows(scoped) if r["account"] == "work@acme"] == [1.0, 1.0]    # this machine: all of it
+    assert bars_of(screen(scoped, UiState(range="24h")), "work@acme") == [{quota_tones(82)[0]}, {quota_tones(88)[0]}]
 
 
 # ── the details ──

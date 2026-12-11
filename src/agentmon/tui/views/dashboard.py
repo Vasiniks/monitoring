@@ -159,15 +159,15 @@ def quota_rows(vm: ViewModel, device: str = "") -> list[dict]:
 
     Each has its account's ``short`` name and ``colour``, and ``on``, false for an account that
     the device has no usage of in the range while another device has. ``here_frac`` is the
-    device's part of the window: this machine's as the view model has it, another device's from
-    the window's shares ``by_device`` (none of it where the device is not among them), and only
-    where this machine's is known too. It is ``None``, whatever was worked out, for a window
-    with no shares to read and for an account with no usage on any device: there is no split
-    to show, and its bar is account-wide."""
+    device's part of the window, as the accounts tab reads it (``tabs.account_windows``): this
+    machine's as the view model has it, another device's from the window's shares ``by_device``
+    (none of it where the device is not among them), and only where this machine's is known
+    too. 0.0 is a window none of which came from the device, whether the account has tokens in
+    the range, on any linked device, or not: its bar is all elsewhere. It is ``None`` only
+    where the view model has no split: there the bar is account-wide."""
     names = quota_names(vm.accounts)
     key_of = {name: key for key, name in names.items()}
     colours = account_colours(vm.accounts)
-    alltime = {a["key"]: a.get("alltime") or 0 for a in vm.accounts}
     here = {m.account for m in vm.matrix if m.device_id == device and m.tokens > 0}
     away = {m.account for m in vm.matrix if m.device_id != device and m.tokens > 0}
     out = []
@@ -177,8 +177,6 @@ def quota_rows(vm: ViewModel, device: str = "") -> list[dict]:
         if device:
             by = q.get("by_device")
             part = by.get(device, 0.0) if isinstance(by, dict) and isinstance(part, (int, float)) else None
-        if key not in here and key not in away and not alltime.get(key):
-            part = None
         out.append({**q, "short": q.get("account"), "colour": colours.get(key, C["fg2"]),
                     "on": not (key in away and key not in here), "here_frac": part})
     return out
