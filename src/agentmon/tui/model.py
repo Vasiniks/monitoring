@@ -130,6 +130,38 @@ def peer_safe(s: dict) -> dict:
     return out
 
 
+def peer_live_map(peers: dict[str, list[dict]]) -> dict[str, dict]:
+    """The linked devices' live sessions (``puller.peer_live()``) as entries of a live map.
+
+    A session of another device is stored as ``<device id>/<its uid there>``, so that is its
+    key here too. Its entry says which device it runs on and nothing a collector of this
+    device would add: no name, no folder, no step.
+    """
+    return {f"{device}/{r['uid']}": {"harness": r.get("harness"), "since": r.get("since"), "device": device}
+            for device, rows in peers.items() if device for r in rows}
+
+
+def _live(q: Query, live_map: dict, devices: list[dict]) -> list[dict]:
+    """The live sessions, this device's and the linked devices', newest first.
+
+    One of a linked device has that device's id and name (``device``, ``device_name``) and is
+    cut down like every row from there (``peer_safe``). It may not be in the index yet: then
+    it is its harness and its device alone. One of a device that is not linked any more is
+    left out.
+    """
+    names = {d["id"]: str(d.get("name") or d["id"]) for d in devices}
+    out = []
+    for s in q.live(live_map):
+        device = s.get("device") or (s.get("live") or {}).get("device") or ""
+        if device:
+            if device not in names:
+                continue
+            s = peer_safe({**s, "device": device})
+            s["device_name"] = names[device]
+        out.append(s)
+    return out
+
+
 def _detail(q: Query, uid: str, live_map: dict, accounts: list[dict], devices: list[dict]) -> dict | None:
     """The session ``uid`` for its details: its models and timeline, and the names to write."""
     s = q.session(uid)
@@ -182,7 +214,7 @@ def build_view_model(q: Query, st, live_map: dict, tracker: LiveTracker, demo: b
     uid = getattr(st, "detail", None)
     return ViewModel(
         now=now, alltime=alltime, ring_items=ring, daily=q.daily(f, 385, now),
-        models=q.model_series(f, st.view, now), live=q.live(live_map), quotas=quotas, accounts=accounts,
+        models=q.model_series(f, st.view, now), live=_live(q, live_map, devices), quotas=quotas, accounts=accounts,
         sessions=sessions, projects=projects, devices=devices,
         tokens_per_min=tracker.per_min, demo=demo, harnesses=_harnesses(q),
         sessions_matched=matched, sessions_total=total,

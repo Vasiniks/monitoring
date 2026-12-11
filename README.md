@@ -151,6 +151,7 @@ mntr serve --wait        # wait for Tailscale to come up instead of exiting
 read-only and only over your tailnet with the key. Prompts, file paths and account emails never leave the device.
 
 In the dashboard, the Devices tab (`4`) lists the linked devices, `v` filters by device and `p` pulls now.
+While it is open the dashboard pulls every 30 s too, unless this device's `mntr serve` is running and does it already.
 
 **Check it on your own devices** (say `mac-mini` and `win-desk`, both signed in to the same Tailscale account):
 

@@ -74,7 +74,8 @@ _CHIP_LEAST = 6                             # and this much before the chip itse
 
 _NAME_W = 11                                # an account's name in the quota rows
 _WINDOW_MAX = 14                            # the widest the window column gets
-_DEVICE_W = 12                              # a device's name in the sync rows
+_DEVICE_W = 12                              # a device's name in the sync rows and in a live session's line
+_PROJECT_KEEP = 8                           # a live session's project keeps this much beside a device's name
 _STEP_INK = C["fg1"]                        # the tool or model of a live session's step row (bold), as the mockup
 _DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 _SPAN = re.compile(r"^(\d+)\s*-?\s*([hd])(?:ours?|ays?)?(?:\s+window)?$")   # 5h, 5h window, 5-hour, 30d window
@@ -432,6 +433,9 @@ def draw_live(buf: Buffer, x: int, y: int, w: int, live: list[dict], *, harness:
     without one the row shows the model, the session's tokens and how long ago it last
     wrote. Harness colour is on the swatch only.
 
+    A session of a linked device (``device`` and ``device_name``) has that device's name
+    before the harness's, ``win-desk · claude``, where the column has room for it.
+
     Three sessions are listed, or as many as ``max_rows`` has room for; the rule says how
     many run. With none running the section says so, for ``harness`` if that filter is on,
     and names the ``last`` session's title. Returns the rows used.
@@ -467,6 +471,11 @@ def _live_session(buf: Buffer, x: int, y: int, w: int, s: dict, now: float) -> N
     h = s.get("harness") or info.get("harness")
     buf.set(x, y, "█", harness_color(h))
     hx = buf.put_right(x + w - 1, y, str(h or ""), C["fg2"], maxw=max(0, min(12, w - 3)))
+    device = str(s.get("device_name") or s.get("device") or "") if s.get("device") else ""
+    room = hx - 4 - (x + 2 + _PROJECT_KEEP)                 # for the name, with the project's share left
+    if device and room >= 3:                                # a session of a linked device says which
+        buf.set(hx - 2, y, "·", C["fg2"])
+        hx = buf.put_right(hx - 4, y, device, C["fg1"], maxw=min(_DEVICE_W, room))
     buf.put(x + 2, y, short_project(s.get("project")), C["fg0"], bold=True, maxw=max(0, min(24, hx - x - 3)))
     title = s.get("title") or info.get("name") or s.get("first_prompt") or "untitled"
     buf.put(x + 2, y + 1, title, C["fg1"], maxw=max(0, w - 2))

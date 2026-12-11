@@ -22,9 +22,15 @@ set of live sessions changes.
 On demo data the live sessions work: ``demo.DemoLive`` writes a made-up batch of tokens to
 one of them every few seconds, off the same one-second tick as the clock.
 
-A toast is a short note at the bottom right: what ``y`` copied, or that a label could not be
-saved. It goes away by itself after ``TOAST_SECONDS``. It is not motion, so it shows with
-``motion = "still"`` too.
+A toast is a short note at the bottom right: what ``y`` copied, what ``p`` pulled, or that a
+label could not be saved. It goes away by itself after ``TOAST_SECONDS``. It is not motion, so
+it shows with ``motion = "still"`` too.
+
+Linked to other devices (``mntr link``), the app pulls their rows every ``PULL_SECONDS`` and
+when ``p`` is pressed, in a thread with a ``Store`` of its own. It does not pull while this
+device's ``mntr serve`` runs, which pulls into the same index. After a pull the data is read
+again, and the sessions live on the other devices join this device's: in the live panel under
+their device's name, and in the water as fish. The demo pulls nothing.
 """
 
 from __future__ import annotations
@@ -33,7 +39,7 @@ import os
 import sys
 import time
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 
 from textual import events, work
 from textual.app import App, ComposeResult
@@ -43,13 +49,14 @@ from .. import config
 from ..collectors import build, live_sessions, scan_all
 from ..query import Query
 from ..store import Store
+from ..sync import LinkConfig, puller, tailscale
 from .calendar import day_span
 from .canvas import Canvas
 from .cells import Buffer
 from .glyphs import detect_glyphs, detect_hero_font
 from .hero import DigitFlash, hero_text
 from .layout import dashboard_layout
-from .model import LiveTracker, ViewModel, build_view_model
+from .model import LiveTracker, ViewModel, build_view_model, peer_live_map
 from .modelchart import TodayGrow
 from .palette import C
 from .state import DASHBOARD, SESSIONS, UiState, apply_action, apply_key, apply_paste
@@ -62,6 +69,68 @@ WATER_FPS = 15
 WATER_WARM = 6.0        # seconds the water has swum before its first frame, so the fish are in place
 QUIET_SCHOOL = 0.55     # the share of the school on show off the dashboard
 TOAST_SECONDS = 2.6
+PULL_SECONDS = 30       # between two pulls from the linked devices, like ``mntr serve``
+
+
+@dataclass(frozen=True)
+class Pulled:
+    """What a pull came to. It never holds the key, an address or the text of an error."""
+
+    status: str                 # "pulled", "unlinked" (no key), "serve" (mntr serve pulls here) or "failed"
+    devices: int = 0            # the linked devices
+    reached: int = 0            # those that answered
+    rows: int = 0               # the rows they sent
+    live: dict[str, list[dict]] = field(default_factory=dict)   # their live sessions, by device id
+
+    def words(self) -> str:
+        """The toast after ``p``."""
+        if self.status == "unlinked":
+            return "not linked · run mntr link"
+        if self.status == "serve":
+            return "mntr serve is already pulling"
+        if self.status != "pulled":
+            return "pull failed"
+        if not self.devices:
+            return "no linked devices found"
+        if not self.reached:
+            return "no linked device answered"
+        of = f" of {self.devices}" if self.reached < self.devices else ""
+        return f"pulled {self.reached}{of} device{'' if self.devices == 1 else 's'}"
+
+
+def serve_answers(key: str, device_id: str) -> bool:
+    """This device's own ``mntr serve`` runs: it answers a hello on this device's Tailscale address.
+
+    ``mntr serve`` listens there on ``sync_port`` and pulls every 30 s into the same index. The
+    hello is the puller's: the key goes in the ``Authorization`` header, to a Tailscale address
+    only, within 1.5 s, and no failure is raised. An answer under another device id is another
+    index's server: not ours.
+    """
+    ip = tailscale.tailscale_ip()
+    if not ip:
+        return False
+    hello = puller._hello({"ip": ip}, key, puller._open, puller.is_tailnet, config.load().sync_port)
+    return bool(hello) and hello.get("id") == device_id
+
+
+def pull_linked(store: Callable[[], Store], device_id: str) -> Pulled:
+    """Pull from the linked devices once, for the device ``device_id``. ``store`` gives the
+    ``Store`` to write to, and is asked for it only when there is a pull to do. Run it off the
+    UI thread: it waits for Tailscale and the network.
+
+    Not linked, it asks nobody: no Tailscale and no network call.
+    """
+    link = LinkConfig.load()
+    key = link.key
+    if not key:
+        return Pulled("unlinked")
+    if serve_answers(key, device_id):
+        return Pulled("serve")
+    into = store()
+    rows = puller.pull_all(into, link, key)
+    synced = {r[0] for r in into.conn.execute("SELECT id FROM devices WHERE state='synced'")}
+    live = {pid: found for pid, found in puller.peer_live().items() if pid in rows and found}
+    return Pulled("pulled", len(rows), len(synced & set(rows)), sum(rows.values()), live)
 
 
 class AgentMon(App):
@@ -89,6 +158,11 @@ class AgentMon(App):
         self.collectors = collectors if collectors is not None else build(self.cfg)
         self.q = Query(self.store.reader(), self._labels())
         self.live_map: dict[str, dict] = live or {}
+        self.peer_live: dict[str, list[dict]] = {}      # the linked devices' live sessions, as last pulled
+        self.pulling = False
+        self._pull_asked = False                        # ``p`` waits for the pull under way: it gets a toast
+        self._pull_status = "unlinked"                  # what the last pull came to; none yet is no link yet
+        self._pull_store: Store | None = None           # the puller's own connection, never the scanner's
         self.scanning = False
         self.progress_msg = ""
         self.scan_error: dict = {}
@@ -133,6 +207,9 @@ class AgentMon(App):
             self._water_timer = self.set_interval(1 / WATER_FPS, self._swim)
         if self.collectors:
             self.action_rescan()
+        if not self.demo:
+            self.set_interval(PULL_SECONDS, self._pull_due)
+            self._pull_due()
 
     def on_canvas_resized(self) -> None:
         self._draw()
@@ -174,8 +251,53 @@ class AgentMon(App):
         self.scan_error = report.get("errors") or {}
         self._rebuild()
 
+    # ------------------------------------------------------------------ pulling
     def action_pull(self) -> None:
-        """Pull from the linked devices now. Linking is not built yet, so there is nothing to pull."""
+        """``p``: pull from the linked devices now, and say in a toast what came of it."""
+        if self.demo:
+            self._show_toast("the demo has nothing to pull")
+            return
+        self._pull_asked = True
+        self._show_toast("pulling…")
+        self._pull_due()
+
+    def _pull_due(self) -> None:
+        """Start a pull unless one is under way. Every ``PULL_SECONDS``, and at once for ``p``."""
+        if self.demo or self.pulling:
+            return
+        self.pulling = True
+        self._pull()
+
+    @work(thread=True, group="pull", exit_on_error=False)
+    def _pull(self) -> None:
+        try:
+            result = pull_linked(self._puller_store, self.store.device_id)
+        except Exception:  # noqa: BLE001 - never the detail: it could hold the key or a peer's data
+            result = Pulled("failed")
+        try:
+            self.call_from_thread(self._pull_done, result)
+        except Exception:  # noqa: BLE001 - the app is closing
+            self.pulling = False
+
+    def _puller_store(self) -> Store:
+        """The puller's own ``Store`` on the app's index, opened in its thread at the first pull."""
+        if self._pull_store is None:
+            self._pull_store = Store(self.store.path, device_id=self.store.device_id)
+        return self._pull_store
+
+    def _pull_done(self, result: Pulled) -> None:
+        """Back on the UI thread. A pull changes the rows, the devices' states and who is live
+        there, so the data is read again, as after a scan; so it is while ``mntr serve`` pulls
+        in this app's place. Peers' live sessions are those of this pull only: when it did not
+        happen they are not known, and none is shown."""
+        asked, self.pulling, self._pull_asked = self._pull_asked, False, False
+        changed = (result.status in ("pulled", "serve") or result.status != self._pull_status
+                   or result.live != self.peer_live)
+        self._pull_status, self.peer_live = result.status, result.live
+        if changed:
+            self._rebuild()
+        if asked:
+            self._show_toast(result.words())
 
     def _status(self) -> str:
         """A note for the dashboard's title rule: a scan that failed, or the first scan running."""
@@ -188,7 +310,8 @@ class AgentMon(App):
     # ------------------------------------------------------------------ data and frame
     def _rebuild(self) -> None:
         """Read the data for the current state again, then draw."""
-        self.vm = build_view_model(self.q, self.st, self.live_map, self.tracker, self.demo)
+        live = {**peer_live_map(self.peer_live), **self.live_map}       # this device's own win a clash of uids
+        self.vm = build_view_model(self.q, self.st, live, self.tracker, self.demo)
         self.vm.now = self.clock()
         batches = self.tracker.update({s["uid"]: s.get("tokens") or 0 for s in self.vm.live}, self.vm.now)
         self.vm.tokens_per_min = self.tracker.per_min
