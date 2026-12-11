@@ -589,7 +589,8 @@ def test_details_alone_where_the_table_has_no_room(vm_fixture):
     for cols, rows in ((99, 30), (80, 24), (64, 40)):
         b = screen(vm, st, cols, rows)
         text = text_of(b)
-        assert "── sessions" not in text and "│" not in text and text.split("\n")[3][2:].startswith(s["title"][:30])
+        body = "\n".join(text.split("\n")[2:])                           # under the bars: the filter bar has a divider of its own
+        assert "── sessions" not in text and "│" not in body and text.split("\n")[3][2:].startswith(s["title"][:30])
         assert f"$ {s['resume']}" in text and "esc close" in text
         assert max(len(row.rstrip()) for row in text.split("\n")[3:rows - 1]) <= 2 + 60
 
@@ -849,11 +850,17 @@ def test_the_dashboards_quotas_read_as_the_mockups(vm_fixture):
     rows = [row[136:178].rstrip() for row in text_of(screen(vm_fixture, UiState())).split("\n")]
     at = next(y for y, row in enumerate(rows) if row.startswith("── quotas ─"))
     monday = reset_words(next(q["resets_at"] for q in vm_fixture.quotas if q["window"] == "weekly"), vm_fixture.now)
-    assert rows[at + 2] == f"88%  work@acme · weekly  {monday}" and monday.startswith("resets ")
-    listed = [(row[:11].rstrip(), row[12:15].rstrip(), row[-4:].strip()) for row in rows[at + 4:at + 13]]
-    assert listed == [("work@acme", "5h", "82%"), ("", "wk", "88%"), ("", "", ""), ("codex plus", "5h", "75%"), ("", "", ""),
-                      ("alex@", "5h", "18%"), ("", "wk", "59%"), ("", "", ""), ("gemini free", "day", "22%")]
-    assert rows[at + 13] == "" and "none" not in "\n".join(rows[at:at + 14])
+    assert rows[at].endswith(" account-wide ──")                                      # r7: a quota is its account's
+    assert rows[at + 2] == f"88%  work@acme · weekly{monday:>19}" and monday.startswith("resets ")
+    hot = next(q for q in vm_fixture.quotas if q["account"] == "work@acme" and q["window"] == "weekly")
+    mine = min(88, int(88 * hot["here_frac"] + 0.5))                                  # the demo's split follows the clock
+    rest = f"{88 - mine} elsewhere" if mine < 88 else "none seen elsewhere"
+    assert rows[at + 3] == f"▄ ≈{mine} from macbook   ▄ {rest}"                       # an estimate, and no claim to all of it
+    assert rows[at + 5] == "on macbook · this machine"
+    listed = [(row[:13].rstrip(), row[14:17].rstrip(), row[-4:].strip()) for row in rows[at + 6:at + 12]]
+    assert listed == [("█ work@acme", "5h", "82%"), ("", "wk", "88%"), ("█ codex plus", "5h", "75%"),
+                      ("█ alex@", "5h", "18%"), ("", "wk", "59%"), ("█ gemini free", "day", "22%")]
+    assert rows[at + 12] == "" and "only on other devices" not in "\n".join(rows)    # every account is on this machine
 
 
 # ── help ──
@@ -1208,7 +1215,8 @@ async def test_clicks_select_a_session_and_an_account(tmp_path):
         await pilot.click(offset=(40, 10))
         assert app.st.detail is None and app.st.sel == 2
         await pilot.click(offset=(40, 7))                                # the device's line: the filter goes to the device
-        assert app.st.device == "" and "device: macbook ×" in app.query_one(Canvas).text_dump().split("\n")[1]
+        bar = app.query_one(Canvas).text_dump().split("\n")[1]          # the filter bar's devices say the scope: no chip for it
+        assert app.st.device == "" and "device: macbook ×" not in bar and bar.startswith("  all devices   █ macbook ")
         await pilot.press("c", "4")
         await pilot.click(offset=(130, 43))                              # the sixth account, in the table
         frame = app.query_one(Canvas).frame
@@ -1351,7 +1359,9 @@ def test_enter_on_a_device_filters_by_it(vm_fixture):
     assert st.device == vm_fixture.devices[1]["id"] == "win-desk" and st.chips == ()
     b = screen(vm_with(st), st)
     text = text_of(b)
-    assert "device: win-desk ×" in text and "3 linked over the tailnet · pulled every 30 s · 1 asleep ──" in text
+    assert "device: win-desk ×" not in text and "3 linked over the tailnet · pulled every 30 s · 1 asleep ──" in text
+    x = text.split("\n")[1].index("win-desk")                           # the filter bar's devices say the scope: no chip for it
+    assert b.get(x, 1).fg == C["accent"] and b.get(x, 1).bold and b.hit_at(x, 1) == "device:win-desk"
     names = {name: (x, y) for y in range(7, 17) for name in ("macbook", "win-desk", "win-laptop")
              if (x := b.row_text(y).find(f"██ {name} ")) >= 0}
     assert [y for _, y in names.values()] == [7, 11, 15]                 # the device in scope: its name in the accent,

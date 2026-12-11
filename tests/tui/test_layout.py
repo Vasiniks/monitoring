@@ -215,13 +215,13 @@ def test_demo_frame_follows_the_notes_table(demo_vm):
     text = rows_text(buf)
     assert text[0].lstrip().startswith("mntr") and "1 dashboard" in text[0] and "6 projects" in text[0]
     assert text[1].lstrip().startswith("all") and "range 30d" in text[1] and "daily" in text[1]
-    assert text[3][4:].startswith("── all time ─") and "since " in text[3][:132]
+    assert text[3][4:].startswith("── all time · all 3 devices ─") and "since " in text[3][:132]     # r7: the scope
     assert text[19][4:].startswith("── activity ─") and "less" in text[19] and "more" in text[19]
     assert text[29][4:].startswith("── models ─") and "tokens per day · each row to its own peak" in text[29]
     assert text[45][22:132].rstrip().endswith("today") and not text[45][:22].strip()    # the axis, on the last row
     assert all(not text[y].strip() for y in range(46, 51))                               # the tank is open water
     assert text[51].lstrip().startswith("1-6 tabs") and "? help" in text[51]
-    for y, title in ((3, "live"), (19, "quotas"), (37, "sync")):                         # the side column
+    for y, title in ((3, "live"), (19, "quotas"), (37, "devices")):                      # the side column
         assert text[y][136:].startswith(f"── {title} ─"), (y, text[y][136:])
         assert text[y][132:136] == "    "
     assert any(buf.get(x, 5).ch != " " for x in range(4, 16)) and not text[4][:82].strip()   # the number: from row 5
@@ -232,9 +232,12 @@ def test_demo_frame_follows_the_notes_table(demo_vm):
     assert text[10][95 - 2:95 + 3].strip().endswith("%")                                 # the share in the hole
     mask = buf.open_mask()
     assert all(mask[y][x] for y in range(47, 50) for x in range(180))                    # the tank, clear of text
-    assert all(mask[46][x] for x in range(22)) and all(mask[50][x] for x in range(130, 160))
+    assert all(mask[46][x] for x in range(22)) and all(mask[50][x] for x in range(142, 160))
     assert not mask[46][120] and not mask[50][4]                                         # a cell next to text is not
-    assert all(mask[y][x] for y in (16, 17) for x in range(82))                          # the water under the number
+    assert set(text[16][4:78]) == {"▄", " "} and text[17][4:].startswith("macbook · this machine ")
+    assert not text[15][:82].strip() and not text[18][:82].strip()                       # r7: the device strip, a row off the number
+    assert not any(mask[y][x] for y in range(15, 19) for x in range(3, 79))              # it has the water's rows under the number
+    assert all(mask[y][x] for y in (15, 16, 17) for x in range(79, 82))                  # (one device alone leaves them open)
     assert not any(mask[y][x] for y in range(4, 19) for x in range(82, 109))             # the ring keeps its column
 
 
@@ -247,6 +250,10 @@ def test_text_stays_inside_its_section(demo_vm, cols, rows, font):
     draw_screen(buf, demo_vm, UiState(day=date(2026, 12, 1)), "octant", font)
     L = dashboard_layout(cols, rows)
     rects = [r for r in L.values() if r]
+    if L["hero"]:                                           # the device strip has the rows of water under the number
+        hx, hy, hw, hh = L["hero"]
+        below = min((L[name][1] for name in ("calendar", "models", "tank") if L[name]), default=rows - 1)
+        rects.append((hx, hy + hh, hw, max(0, below - hy - hh)))
     title_row = L["hero"][1] if L["hero"] else -1
     for y in range(rows):
         if y in (0, 1, rows - 1, title_row):
@@ -274,9 +281,10 @@ def test_sections_shown_at_each_size(demo_vm, cols, rows):
     hx, _, hw, hh = L["hero"]
     marks = "▀▄█" if hh == 12 else "┏┓┃━╺"                  # the demo's number fits in blocks wherever its rows do
     assert any(buf.get(x, 5).ch in marks for x in range(hx, hx + hw))
-    if hh < 12:                                             # line digits: three rows, then an empty one
+    if hh < 12:                                             # line digits: three rows, then the device strip
         main = [row[hx:hx + hw] for row in text]
-        assert main[7].strip() and not main[8].strip() and not any(ch in "".join(main[4:9]) for ch in "▀▄█")
+        assert main[7].strip() and set(main[8]) == {"▄", " "} and main[9].startswith("macbook")
+        assert not any(ch in "".join(main[4:8]) for ch in "▀▄█")
     ring = any(buf.get(x, 10).ch.strip() for x in range(L["ring"][0], L["ring"][0] + 25)) if L["ring"] else None
     assert ring in (None, True)
     key_bar = text[rows - 1]
@@ -287,7 +295,8 @@ def test_hero_falls_back_to_lines_when_blocks_do_not_fit(demo_vm):
     buf = Buffer(60, 30)                                    # a main column of 56: the demo's blocks need 60
     draw_screen(buf, demo_vm, UiState(), "octant", "blocks")
     assert any(buf.get(x, 5).ch in "┏┓┃━╺" for x in range(60))
-    assert not buf.row_text(9).strip()                      # three rows of line digits, then nothing
+    assert set(buf.row_text(8).strip()) == {"▄", " "} and buf.row_text(9).strip().startswith("macbook")
+    assert not buf.row_text(10).strip()                     # three rows of line digits, the device strip, then nothing
 
 
 def test_empty_store_draws_every_section(tmp_path):

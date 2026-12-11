@@ -27,8 +27,14 @@ rings of the mockup's test sheet the pixels are the same, in every glyph set.
 Geometry is in world units, which are octant pixels: half a column by a quarter row. They are
 square, so the ring is round in every glyph set; a coarser set only has bigger pixels.
 
+A ring can sweep in (``draw_ring(progress=)``): the raster also keeps, for every pixel, how far
+round the clock it lies from 12 o'clock, and a sweep at progress p shows the pixels the hand has
+passed. The raster is made once for a set of amounts and kept; a frame of the sweep is a compare
+per pixel of the kept cells, never a new raster.
+
 Ported from mockups/v4/r6-fish/index.html: PIE, pieAngles, pieBand, pieSnap, pieSide and
-pieRaster (lines 855-953), the hole and the legend from drawPie (966-991), pctStr (830).
+pieRaster (lines 855-953), the hole and the legend from drawPie (966-991), pctStr (830); the
+sweep from mockups/v4/r7-motion/index.html (``pieRaster``'s angles and ``ring``, lines 1194-1220).
 """
 
 from __future__ import annotations
@@ -189,7 +195,8 @@ def _snapped(phi: float, wx: float, wy: float, gx: float, gy: float, mid: float)
 
 # ── pixels ──
 
-Cells = tuple[tuple[int, int, int, int], ...]   # cell column, cell row, pattern, slice
+# cell column, cell row, pattern, slice, and the sweep: (how far round the clock, that pixel's bit), the first passed first
+Cells = tuple[tuple[int, int, int, int, tuple[tuple[float, int], ...]], ...]
 
 
 def _raster(geo: list[tuple[float, float]], gs: str, cw: int, ch: int, r1: float, r0: float) -> tuple[Cells, tuple[int, ...]]:
@@ -294,20 +301,23 @@ def _raster(geo: list[tuple[float, float]], gs: str, cw: int, ch: int, r1: float
                     if keep < 0 or count[k] > count[keep]:
                         keep = k
             if keep >= 0:
-                bits = 0
+                bits, sweep = 0, []
                 for i, k in enumerate(held):
                     if k == keep:
                         bits |= 1 << i
-                cells.append((cell_x, cell_y, bits, keep))
+                        px, py, _ = ring[base + (i // sx) * fw + i % sx]
+                        turn = math.atan2(px, -py) / _TWO_PI     # clockwise from 12 o'clock, as a part of the circle
+                        sweep.append((turn + 1.0 if turn < 0 else turn, 1 << i))
+                cells.append((cell_x, cell_y, bits, keep, tuple(sorted(sweep))))
     return tuple(cells), tuple(b.nt for b in bands)
 
 
 @lru_cache(maxsize=64)
 def _ring(values: tuple[float, ...], gs: str, cw: int, ch: int, rot: float | None,
-          radius: float | None) -> tuple[Cells, tuple[int, ...]]:
+          radius: float | None, inner: float | None = None) -> tuple[Cells, tuple[int, ...]]:
     """The cells and gap widths of a ring of these amounts (all above zero; none: the bare track)."""
     r1 = float(radius) if radius else float(min(cw, 2 * ch))
-    r0 = R0 if r1 == R1 else r1 * R0 / R1
+    r0 = float(inner) if inner else R0 if r1 == R1 else r1 * R0 / R1
     # two pixels of colour and two of gap at mid radius, and never under the 11.6 degrees
     least = max(MIN_DEG / 360, (_VIS + _PAD) / ((r0 + r1) / 2) / _TWO_PI)
     geo, _ = _angles(list(values), least, rot) if values else ([(0.0, _TWO_PI)], 0.0)
@@ -315,18 +325,19 @@ def _ring(values: tuple[float, ...], gs: str, cw: int, ch: int, rot: float | Non
 
 
 def _cells(values: list[float], gs: str, cw: int, ch: int, rot: float | None,
-           radius: float | None) -> tuple[list[int], Cells, tuple[int, ...]]:
+           radius: float | None, inner: float | None = None) -> tuple[list[int], Cells, tuple[int, ...]]:
     """The items that get a slice, the ring's cells (their slice counts along those items) and its gaps."""
     if cw <= 0 or ch <= 0:
         return [], (), ()
     amounts = [_amount(v) for v in values]
     index = [i for i, a in enumerate(amounts) if a]
-    cells, gaps = _ring(tuple(amounts[i] for i in index), gs, cw, ch, rot, radius if radius and radius > 0 else None)
+    cells, gaps = _ring(tuple(amounts[i] for i in index), gs, cw, ch, rot, radius if radius and radius > 0 else None,
+                        inner if inner and inner > 0 else None)
     return index, cells, gaps
 
 
 def ring_pixels(values: list[float], gs: str, cells_w: int, cells_h: int, *, rot: float | None = None,
-                radius: float | None = None) -> dict[tuple[int, int], int]:
+                radius: float | None = None, inner: float | None = None) -> dict[tuple[int, int], int]:
     """Every pixel of the ring and the slice it belongs to, as an index into ``values``.
 
     The ring is centred in a box of ``cells_w`` x ``cells_h`` cells of glyph set ``gs`` and
@@ -335,12 +346,13 @@ def ring_pixels(values: list[float], gs: str, cells_w: int, cells_h: int, *, rot
     zero or less get no slice. With nothing to show, every pixel of the track maps to -1.
 
     ``rot`` sets the angle of the first slice's start (see ``slice_angles``); ``radius`` sets
-    the outer radius in world units (octant pixels) instead of filling the box.
+    the outer radius in world units (octant pixels) instead of filling the box, and ``inner``
+    the inner one instead of keeping the ratio.
     """
-    index, cells, _ = _cells(values, gs, cells_w, cells_h, rot, radius)
+    index, cells, _ = _cells(values, gs, cells_w, cells_h, rot, radius, inner)
     sx, sy = GLYPH_SETS[gs]
     out = {}
-    for cell_x, cell_y, bits, k in cells:
+    for cell_x, cell_y, bits, k, _ in cells:
         who = index[k] if index else -1
         for i in range(sx * sy):
             if bits >> i & 1:
@@ -354,28 +366,64 @@ def ring_gaps(values: list[float], gs: str, cells_w: int, cells_h: int, *, rot: 
     return list(_cells(values, gs, cells_w, cells_h, rot, radius)[2])
 
 
+def ring_turns(values: list[float], gs: str, cells_w: int, cells_h: int, *, radius: float | None = None,
+               inner: float | None = None) -> dict[tuple[int, int], float]:
+    """Every pixel of the ring and how far round the clock it lies: 0 at 12 o'clock, going clockwise up to 1.
+
+    These are what a sweep compares with its progress: ``draw_ring(progress=p)`` shows the pixels
+    at ``p`` or under. Pixels are in the glyph set's own grid, as in ``ring_pixels``.
+    """
+    sx, _ = GLYPH_SETS[gs]
+    out = {}
+    for cell_x, cell_y, _, _, sweep in _cells(values, gs, cells_w, cells_h, None, radius, inner)[1]:
+        for turn, bit in sweep:
+            i = bit.bit_length() - 1
+            out[(cell_x * sx + i % sx, cell_y * GLYPH_SETS[gs][1] + i // sx)] = turn
+    return out
+
+
 # ── drawing ──
 
 def draw_ring(buf: Buffer, x: int, y: int, w: int, h: int, items: list[Item], gs: str, center: tuple[str, str],
-              *, radius: float | None = None) -> None:
+              *, radius: float | None = None, inner: float | None = None, progress: float = 1.0) -> None:
     """Draw the ring of ``items`` (label, value, colour) in the box, and ``center`` in its hole.
 
     Each slice is its item's colour on the background already there. ``center`` is plain
     text: a share in fg0 bold on the box's middle row and a name in fg2 under it, each cut to
     what the hole has room for. With no value above zero the whole track is drawn in bg2.
     The box is claimed, so the water stays out of the hole.
+
+    ``radius`` and ``inner`` set the outer and the inner radius in world units (octant pixels);
+    left out, the ring fills the box and keeps the mockup's ratio. ``progress`` is the sweep: at
+    0 nothing of the ring is there, at 1 (the default) all of it, and in between the part a hand
+    going clockwise from 12 o'clock has passed. The raster is the kept one at every progress;
+    the box is claimed and the hole's text is placed as for the whole ring.
     """
     if w <= 0 or h <= 0:
         return
-    index, cells, _ = _cells([it[1] for it in items], gs, w, h, None, radius)
-    for cell_x, cell_y, bits, k in cells:
-        buf.set(x + cell_x, y + cell_y, mosaic_char(gs, bits), items[index[k]][2] if index else C["bg2"])
+    index, cells, _ = _cells([it[1] for it in items], gs, w, h, None, radius, inner)
+    colours = [items[i][2] for i in index] if index else None
+    put = buf.set
+    if progress >= 1.0:
+        for cell_x, cell_y, bits, k, _ in cells:
+            put(x + cell_x, y + cell_y, mosaic_char(gs, bits), colours[k] if colours else C["bg2"])
+    elif progress > 0.0:
+        for cell_x, cell_y, bits, k, sweep in cells:
+            if sweep[0][0] > progress:              # the hand has not reached this cell
+                continue
+            if sweep[-1][0] > progress:             # it is in it: the pixels it has passed
+                bits = 0
+                for turn, bit in sweep:
+                    if turn > progress:
+                        break
+                    bits |= bit
+            put(x + cell_x, y + cell_y, mosaic_char(gs, bits), colours[k] if colours else C["bg2"])
     buf.claim(x, y, w, h)
     for row, text, fg, bold in ((h // 2, center[0], C["fg0"], True), (h // 2 + 1, center[1], C["fg2"], False)):
         if not text or row >= h:
             continue
         # the hole on this row: the cells between the ring's two sides, less one of air next to each
-        taken = [cell_x for cell_x, cell_y, _, _ in cells if cell_y == row]
+        taken = [cell[0] for cell in cells if cell[1] == row]
         left = max((cx for cx in taken if 2 * cx + 1 <= w), default=-1)
         right = min((cx for cx in taken if 2 * cx + 1 >= w), default=w)
         s = truncate(text, right - left - 3)

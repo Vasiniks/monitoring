@@ -22,10 +22,11 @@ kind of ``account``, ``model``, ``project`` or ``day`` (an ISO date); there is o
 kind. The filter bar draws the device and the search as chips too.
 
 The state also holds the clocks of the motion (``motion.py``): the moments the screen opened, the
-tab on show came in, the tab was switched, an overlay opened and a pull from a device landed. A key
-or a click that does one of these sets its clock to ``ctx["now"]``. With no ``now`` no clock is
-set, and a state without clocks is drawn complete. The clocks are not data: ``data_key`` leaves
-them out.
+tab on show came in, the tab was switched, an overlay opened (help, or the dashboard's details), a
+pull started and a pull from a device landed. A key or a click that does one of these sets its
+clock to ``ctx["now"]``; the app notes the pulls (``pull_began``, ``pull_ended``, ``pulled``). With
+no ``now`` no clock is set, and a state without clocks is drawn complete. The clocks are not data:
+``data_key`` leaves them out.
 """
 
 from __future__ import annotations
@@ -58,6 +59,7 @@ class UiState:
     day: date | None = None         # the day the calendar's cursor is on
     sel: int = 0                    # the selected row of a tab that lists rows
     help: bool = False
+    details: bool = False           # the dashboard's details are open: the range's figures, by device then account
     detail: str | None = None       # the uid of the session whose details are open
     device: str = "all"             # "all" or a device id; "" is this device
     chips: tuple[tuple[str, str], ...] = ()
@@ -71,8 +73,10 @@ class UiState:
     switched_at: float | None = None    # the tab was switched
     switch_dir: int = 1                 # 1: the new tab is to the right of the one that was left; -1: to the left
     switch_from: int | None = None      # the tab that was left
-    overlay_at: float | None = None     # an overlay opened
+    overlay_at: float | None = None     # an overlay opened: help, or the dashboard's details
     pulled_at: dict[str, float] = field(default_factory=dict, hash=False)   # a pull landed, by device id
+    pulling: bool = False               # a pull from the linked devices is under way
+    pulling_at: float | None = None     # and when it started
 
     @property
     def searching(self) -> bool:
@@ -131,10 +135,11 @@ def opened(st: UiState, now: float | None) -> UiState:
 
 def at_rest(st: UiState) -> UiState:
     """``st`` with no clock running: what motion still shows."""
-    if (st.opened_at, st.entered_at, st.switched_at, st.overlay_at) == (None, None, None, None) and not st.pulled_at:
+    if ((st.opened_at, st.entered_at, st.switched_at, st.overlay_at, st.pulling_at) == (None,) * 5
+            and not st.pulled_at):
         return st
     return replace(st, opened_at=None, entered_at=None, switched_at=None, switch_from=None, overlay_at=None,
-                   pulled_at={})
+                   pulled_at={}, pulling_at=None)
 
 
 def pulled(st: UiState, device: str, now: float | None) -> UiState:
@@ -142,9 +147,21 @@ def pulled(st: UiState, device: str, now: float | None) -> UiState:
     return st if now is None else replace(st, pulled_at={**st.pulled_at, device: now})
 
 
+def pull_began(st: UiState, now: float | None) -> UiState:
+    """A pull from the linked devices started at ``now``. With no ``now`` (still) it is under way all the same."""
+    return replace(st, pulling=True, pulling_at=now)
+
+
+def pull_ended(st: UiState) -> UiState:
+    """The pull is over, whatever came of it. What landed is noted by ``pulled``."""
+    return replace(st, pulling=False, pulling_at=None) if st.pulling or st.pulling_at is not None else st
+
+
 def _clocked(old: UiState, new: UiState, now: float | None) -> UiState:
     """``new`` with the clocks of what changed since ``old`` started at ``now``: another tab is a
-    switch and an entrance, help opening is an overlay. With no ``now`` no clock is touched."""
+    switch and an entrance, help or the dashboard's details opening is an overlay. Help opens
+    over the details and closes back to them: they are open already. With no ``now`` no clock
+    is touched."""
     if new is old or now is None:
         return new
     clocks: dict = {}
@@ -152,12 +169,14 @@ def _clocked(old: UiState, new: UiState, now: float | None) -> UiState:
         clocks.update(switched_at=now, switch_dir=1 if new.tab > old.tab else -1, switch_from=old.tab, entered_at=now)
     if new.help != old.help:
         clocks["overlay_at"] = now if new.help else None
+    elif new.details != old.details:
+        clocks["overlay_at"] = now if new.details else None
     return replace(new, **clocks) if clocks else new
 
 
 def _to_tab(st: UiState, tab: int) -> UiState:
     """Another tab starts at its top, with nothing open."""
-    return st if tab == st.tab else replace(st, tab=tab, sel=0, detail=None)
+    return st if tab == st.tab else replace(st, tab=tab, sel=0, detail=None, details=False)
 
 
 def _with_chip(st: UiState, kind: str, value: str) -> UiState:
@@ -222,6 +241,12 @@ def apply_key(st: UiState, key: str, ctx: dict) -> tuple[UiState, Effect]:
     selected (on the dashboard), then the chips with the device and the search; with nothing
     left it quits.
 
+    ``v`` moves the device scope on by one: all devices, this machine, then each linked device
+    (``ctx["devices"]``), and round again. ``esc`` and ``c`` clear it with the other filters.
+    On the dashboard ``enter`` opens the details of the range, and ``enter`` or ``esc`` closes
+    them; with a day selected in the calendar it shows that day's sessions instead. The
+    filters still answer while the details are open, which show their figures; the arrows wait.
+
     ``r`` plays the opening again (``"replay"``), which is nothing while motion is still. ``M``
     switches motion between full and still (``"motion"``): that is the app's setting, not the
     state's. ``R`` scans again. A key that changes the tab or opens help starts that clock at
@@ -257,19 +282,20 @@ def _key(st: UiState, key: str, ctx: dict) -> tuple[UiState, Effect]:
     if key == "c":
         return replace(st, harness="all", device="all", search="", chips=()), None
 
+    details = st.details and st.tab == DASHBOARD
     if key in _ARROWS:
-        return _arrow(st, _ARROWS[key], ctx), None
+        return (st, None) if details else (_arrow(st, _ARROWS[key], ctx), None)
     if key == "enter":
         if st.tab != DASHBOARD:
             return _pick_row(st, ctx.get("row")), None
-        if st.day is None:
-            return st, None
+        if details or st.day is None:
+            return replace(st, details=not details), None
         chips = (*(c for c in st.chips if c[0] != "day"), ("day", st.day.isoformat()))
         return replace(st, tab=SESSIONS, sel=0, detail=None, chips=chips), None     # that day's sessions
 
     if key == "slash":
         line = InputLine(SEARCH_PROMPT, st.search, len(st.search))
-        return replace(st, tab=SESSIONS, sel=0, detail=None, input=line, rename=None), None
+        return replace(st, tab=SESSIONS, sel=0, detail=None, details=False, input=line, rename=None), None
     if key == "e":
         row = ctx.get("row")
         if st.tab != ACCOUNTS or not row or row[0] != "account":
@@ -292,6 +318,8 @@ def _key(st: UiState, key: str, ctx: dict) -> tuple[UiState, Effect]:
     if key == "q":
         return st, "quit"
     if key == "escape":
+        if details:
+            return replace(st, details=False), None
         if st.detail is not None:
             return replace(st, detail=None), None
         if st.day is not None and st.tab == DASHBOARD:
@@ -329,10 +357,11 @@ def apply_action(st: UiState, action: str, ctx: dict) -> tuple[UiState, Effect]:
     """The state after a click on a target registered as ``action``, and a side effect, like ``apply_key``.
 
     ``tab:N``, ``harness:H``, ``view:V``, ``range:R``, ``metric:M`` and ``day:YYYY-MM-DD`` set
-    that value; ``device:ID`` sets the device filter, or clears it when it is that device;
-    ``chip:KIND`` takes that filter off. ``row:N`` selects row N of the tab; on the session
-    that is selected already it opens the details, or closes them. A click closes help, and
-    does nothing while an input is open. An action that names nothing known changes nothing.
+    that value; ``device:ID`` sets the device filter, or clears it when it is that device
+    (``device:all`` clears it); ``chip:KIND`` takes that filter off. ``row:N`` selects row N of
+    the tab; on the session that is selected already it opens the details, or closes them. A
+    click closes help or the dashboard's details, and does nothing while an input is open. An
+    action that names nothing known changes nothing.
     A click that changes the tab starts that clock at ``ctx["now"]``, as a key does.
     """
     new, effect = _action(st, action, ctx)
@@ -344,6 +373,8 @@ def _action(st: UiState, action: str, ctx: dict) -> tuple[UiState, Effect]:
         return st, None
     if st.help:
         return replace(st, help=False), None
+    if st.details:
+        return replace(st, details=False), None
     kind, sep, value = action.partition(":")
     if kind == "tab":
         return (_to_tab(st, int(value)), None) if value.isdigit() and int(value) < len(TABS) else (st, None)

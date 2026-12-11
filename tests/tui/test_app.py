@@ -6,6 +6,7 @@ Only made-up data: the demo store, or an empty one in a temporary folder.
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 
 import pytest
@@ -22,7 +23,7 @@ from agentmon.tui.cells import Buffer
 from agentmon.tui.inputline import InputLine
 from agentmon.tui.layout import dashboard_layout
 from agentmon.tui.palette import C
-from agentmon.tui.state import UiState, apply_action, apply_key
+from agentmon.tui.state import DASHBOARD, SESSIONS, UiState, apply_action, apply_key, at_rest, pull_began, pull_ended
 
 DEMO_GAP = DemoLive.GAP
 
@@ -186,7 +187,51 @@ def test_enter():
 
     st, _ = apply_key(UiState(day=date(2026, 12, 3)), "enter", {})                   # the calendar's day: its sessions
     assert st.tab == 1 and st.chips == (("day", "2026-12-03"),) and st.day == date(2026, 12, 3)
-    assert apply_key(UiState(), "enter", {})[0] == UiState()
+
+
+def test_enter_opens_the_dashboards_details_and_enter_or_escape_closes_them():
+    st, effect = apply_key(UiState(), "enter", {})
+    assert st == UiState(details=True) and effect is None
+    assert apply_key(st, "enter", {})[0] == UiState() and apply_key(st, "escape", {}) == (UiState(), None)
+    held = UiState(details=True, device="win-desk", chips=(("model", "m"),))
+    assert apply_key(held, "escape", {})[0] == replace(held, details=False)          # escape closes them first, alone
+    assert apply_key(st, "down", {"span": (date(2026, 1, 1), date(2026, 12, 3))})[0] == st     # the arrows wait
+    assert apply_key(st, "t", {})[0] == UiState(details=True, range="90d")           # the filters still answer
+    assert apply_key(st, "v", {"devices": ["", "win-desk"]})[0] == UiState(details=True, device="")
+    assert apply_key(st, "2", {})[0] == UiState(tab=SESSIONS) and apply_key(st, "tab", {})[0] == UiState(tab=SESSIONS)   # a tab closes them
+    assert apply_key(st, "slash", {})[0].details is False
+    assert apply_action(st, "tab:2", {}) == (UiState(), None)                        # a click closes them, and does no more
+    assert apply_action(st, "details:close", {}) == (UiState(), None)
+    over, _ = apply_key(st, "question_mark", {})                                     # help opens over them,
+    assert over.help and over.details
+    back, _ = apply_key(over, "escape", {})
+    assert back.details and not back.help                                            # and closes back to them
+
+
+def test_v_cycles_the_device_scope_and_escape_clears_it():
+    ctx = {"devices": ["", "win-desk", "win-laptop"]}
+    seen, st = [], UiState()
+    for _ in range(4):
+        st, effect = apply_key(st, "v", ctx)
+        seen.append(st.device)
+        assert effect is None
+    assert seen == ["", "win-desk", "win-laptop", "all"]                              # this machine first, then round again
+    for tab in range(6):                                                             # on every tab
+        assert apply_key(UiState(tab=tab), "v", ctx)[0].device == ""
+    assert apply_key(UiState(), "v", {})[0].device == "all"                          # no devices known: nothing to step to
+    scoped = UiState(device="win-desk")
+    assert apply_key(scoped, "escape", {}) == (UiState(), None) and apply_key(scoped, "c", {})[0] == UiState()
+    assert apply_key(scoped, "v", ctx)[0].data_key() != scoped.data_key()            # another scope is other data
+
+
+def test_pulls_are_noted_in_the_state_and_are_no_data():
+    st = pull_began(UiState(), 5.0)
+    assert st.pulling and st.pulling_at == 5.0 and st.data_key() == UiState().data_key()
+    assert pull_began(UiState(), None).pulling and pull_began(UiState(), None).pulling_at is None    # still: no clock
+    assert pull_ended(st) == UiState() and pull_ended(UiState()) is not None
+    idle = UiState()
+    assert pull_ended(idle) is idle                                                  # nothing under way: the same state
+    assert at_rest(st).pulling and at_rest(st).pulling_at is None                    # still stops the clock, not the pull
 
 
 def test_escape_closes_one_thing_at_a_time():
@@ -299,7 +344,7 @@ def test_any_keys_at_any_size_draw_without_error():
     pool = (list("123456htdmvcaeyHTjk") + ["left", "right", "up", "down", "enter", "enter", "escape", "slash", "tab",
             "question_mark", "x", "space", "backspace", "left", "down", "down"])
     sizes = [(180, 52), (140, 45), (120, 40), (100, 30), (80, 24), (64, 18), (200, 60)]
-    st, vms, seen = UiState(), {}, set()
+    st, vms, seen, details = UiState(), {}, set(), set()
     for step in range(400):
         key = st.data_key()
         if key not in vms:
@@ -311,7 +356,9 @@ def test_any_keys_at_any_size_draw_without_error():
         buf = Buffer(cols, rows)
         draw_screen(buf, vm, st, ("octant", "sextant", "half")[step % 3], ("blocks", "lines")[step % 2],
                     flash=[rng.random()] * 8, grow=rng.random(), toast="copied: x" if step % 5 == 0 else "")
-        bar = mix(C["bg1"], C["bg0"], 0.66) if st.help else C["bg1"]     # help dims the bars with the rest
+        bar = C["bg1"]
+        for veil in (st.details and st.tab == DASHBOARD, st.help):               # the details and help dim the bars with the rest
+            bar = mix(bar, C["bg0"], 0.66) if veil else bar
         assert buf.row_text(0).lstrip().startswith("mntr") and buf.get(0, rows - 1).bg == bar
         listed = tab_rows(vm, st.tab)
         row = listed[min(st.sel, len(listed) - 1)] if listed else None
@@ -324,8 +371,10 @@ def test_any_keys_at_any_size_draw_without_error():
         assert 0 <= st.tab <= 5 and st.sel >= 0
         seen.add((st.tab, bool(st.chips), st.device != "all", st.input is not None, st.help, st.day is not None,
                   st.detail is not None))
+        details.add((st.details, st.device != "all", st.help))
     assert len(seen) > 25 and {t for t, *_ in seen} == set(range(6))        # the walk went places
     assert {(tab, help_, detail) for tab, _, _, _, help_, _, detail in seen} >= {(1, False, True), (2, True, False)}
+    assert {d[0] for d in details} == {False, True}                         # and into the dashboard's details
 
 
 # ── the canvas ──
@@ -444,10 +493,15 @@ async def test_keys_change_the_state_and_the_frame(tmp_path):
         assert app.st.harness == "claude"                                # the first harness the data has
         await pilot.press("H")
         assert app.st.harness == "all"
-        await pilot.press("v")
-        assert app.st.device == "" and "device: macbook ×" in canvas.text_dump() and "on macbook" in canvas.text_dump()
+        await pilot.press("v")                                           # the scope: named in the title rule, lit in the bar
+        assert app.st.device == "" and "── all time · macbook · this machine ─" in canvas.text_dump()
+        assert "device:" not in canvas.text_dump()                       # no chip: the filter bar's devices say it
         await pilot.press("c")
-        assert app.st.device == "all" and "device:" not in canvas.text_dump()
+        assert app.st.device == "all" and "── all time · all 3 devices ─" in canvas.text_dump()
+        await pilot.press("enter")                                       # the details of the range, over the dashboard
+        assert app.st.details and "by device, then account" in canvas.text_dump()
+        await pilot.press("escape")
+        assert not app.st.details and "by device, then account" not in canvas.text_dump() and app.is_running
 
         await pilot.press("left", "left", "up")                          # arrows reach the calendar
         today = date.today()
@@ -500,7 +554,7 @@ async def test_clicks_go_through_the_hit_map(tmp_path):
         assert app.st.tab == 0
         await pilot.click(offset=(bar[1].index("codex") + 1, 1))
         assert app.st.harness == "codex"
-        await pilot.click(offset=(bar[1].index("all"), 1))
+        await pilot.click(offset=(bar[1].index("all harnesses"), 1))
         await pilot.click(offset=(bar[1].index("hourly") + 1, 1))
         assert app.st.harness == "all" and app.st.view == "hourly"
         await pilot.click(offset=(bar[1].index("range") + 1, 1))
@@ -510,10 +564,19 @@ async def test_clicks_go_through_the_hit_map(tmp_path):
         monday = date.today() - timedelta(days=date.today().weekday())
         assert app.st.day == monday
         row = next(y for y in range(38, 46) if "win-desk" in bar[y][136:])
-        await pilot.click(offset=(bar[row].index("win-desk", 136) + 2, row))    # its line in the sync section
+        await pilot.click(offset=(bar[row].index("win-desk", 136) + 2, row))    # its line among the devices
         assert app.st.device == "win-desk"
-        chip = canvas.text_dump().split("\n")[1].index("device: win-desk")
-        await pilot.click(offset=(chip + 3, 1))                          # the chip takes the filter off
+        await pilot.click(offset=(bar[1].index("win-desk") + 3, 1))      # again, in the filter bar, takes the scope off
+        assert app.st.device == "all"
+        await pilot.click(offset=(bar[1].index("win-laptop") + 3, 1))
+        assert app.st.device == "win-laptop"
+        await pilot.click(offset=(bar[1].index("all devices") + 3, 1))
+        assert app.st.device == "all"
+        await pilot.click(offset=(bar[17].index("win-desk") + 1, 17))    # its label under the number's strip
+        assert app.st.device == "win-desk"
+        await pilot.click(offset=(bar[16].index("▄") + 1, 16))           # the strip's first segment: this machine
+        assert app.st.device == ""
+        await pilot.click(offset=(bar[1].index("all devices") + 3, 1))
         assert app.st.device == "all"
         mx, my, _, _ = dashboard_layout(180, 52)["models"]
         await pilot.click(offset=(mx + 40, my + 2))                      # a chart opens the models tab
@@ -576,7 +639,7 @@ async def test_scan_done_rebuilds_the_frame(tmp_path):
         await pilot.pause()
         canvas = app.query_one(Canvas)
         assert "no usage yet" in canvas.text_dump() and "0 live" in canvas.text_dump().split("\n")[0]
-        assert canvas.text_dump().split("\n")[51].rstrip().endswith("nothing running")   # no live session, no rate
+        assert canvas.text_dump().split("\n")[51].rstrip().endswith("nothing running   motion full")   # no live session, no rate
         writer = Store(app.store.path)
         writer.add_usage("claude:s1", "claude", "claude:work", "claude-opus-5-5", time.time() - 60, input=1_500_000)
         writer.upsert_session("claude:s1", harness="claude", sid="s1", account="claude:work", project="~/code/demo",
@@ -587,15 +650,15 @@ async def test_scan_done_rebuilds_the_frame(tmp_path):
         text = canvas.text_dump()
         rows = text.split("\n")
         assert "1 live" in rows[0] and "codex scan failed" in rows[3] and "Made-up session" in text
-        assert rows[51].rstrip().endswith(" tokens/min")                 # a live session: a rate
+        assert rows[51].rstrip().endswith(" tokens/min   motion full")   # a live session: a rate
         app.tracker.per_min = 0.0                                        # and when it is idle, a rate of 0
         app._rebuild()
-        assert canvas.text_dump().split("\n")[51].rstrip().endswith("   0 tokens/min")
+        assert canvas.text_dump().split("\n")[51].rstrip().endswith("   0 tokens/min   motion full")
         assert "opus-5-5" in text and "no usage in this range" not in text
         assert app.vm.harnesses == ["claude"] and not app.scanning
         app._scan_done({"touched": 0, "errors": {}}, {})
         assert "scan failed" not in canvas.text_dump() and "0 live" in canvas.text_dump().split("\n")[0]
-        assert canvas.text_dump().split("\n")[51].rstrip().endswith("nothing running")
+        assert canvas.text_dump().split("\n")[51].rstrip().endswith("nothing running   motion full")
 
 
 # ── the demo's live sessions at work ──
@@ -670,7 +733,7 @@ async def test_demo_live_sessions_advance(tmp_path, demo_runs):
         canvas = app.query_one(Canvas)
         rate = app.vm.tokens_per_min                                     # the demo opens with work under way
         assert rate == app.demo_live.typical_rate and len(app.vm.live) == 3
-        assert canvas.text_dump().split("\n")[51].rstrip().endswith(f"   {fmt_tokens(rate)} tokens/min")
+        assert canvas.text_dump().split("\n")[51].rstrip().endswith(f"   {fmt_tokens(rate)} tokens/min   motion full")
         before = {s["uid"]: s["tokens"] for s in app.vm.live}
         total, frames = app.vm.alltime["tokens"], set()
         for _ in range(30):                                              # half a minute, a second at a time
@@ -685,7 +748,7 @@ async def test_demo_live_sessions_advance(tmp_path, demo_runs):
         assert app.vm.now == now[0] and app.vm.tokens_per_min != rate and app.vm.tokens_per_min > 0
         assert len(frames) >= 6                                          # the rate moved on the key bar
         text = canvas.text_dump()
-        assert text.split("\n")[51].rstrip().endswith(f"   {fmt_tokens(app.vm.tokens_per_min)} tokens/min")
+        assert text.split("\n")[51].rstrip().endswith(f"   {fmt_tokens(app.vm.tokens_per_min)} tokens/min   motion full")
         for uid, n in after.items():                                     # and the live rows show the new counts
             assert f" {fmt_tokens(n)} tokens · " in text, uid
         assert "3 live" in text.split("\n")[0] and "3 running" in text

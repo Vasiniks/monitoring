@@ -67,7 +67,19 @@ from .model import LiveTracker, ViewModel, build_view_model, peer_live_map, pull
 from .modelchart import TodayGrow
 from .motion import FILL_MS, OVERLAY_MS, Motion, Roller, progress
 from .palette import C
-from .state import DASHBOARD, SESSIONS, UiState, apply_action, apply_key, apply_paste, at_rest, opened
+from .state import (
+    DASHBOARD,
+    SESSIONS,
+    UiState,
+    apply_action,
+    apply_key,
+    apply_paste,
+    at_rest,
+    opened,
+    pull_began,
+    pull_ended,
+    pulled,
+)
 from .views import draw_screen, tab_rows
 from .views.tabs import HELP_DIM, device_name
 from .water import World, draw_water, ground_colors, surface
@@ -279,6 +291,9 @@ class AgentMon(App):
         if self.demo or self.pulling:
             return
         self.pulling = True
+        if self._pull_status in ("pulled", "serve"):    # linked, as far as the last pull knew: the devices say so
+            self.st = pull_began(self.st, self._now())
+            self._draw()
         self._pull()
 
     @work(thread=True, group="pull", exit_on_error=False)
@@ -307,10 +322,15 @@ class AgentMon(App):
         changed = (result.status in ("pulled", "serve") or result.status != self._pull_status
                    or result.live != self.peer_live)
         self._pull_status, self.peer_live = result.status, result.live
+        was, self.st = self.st, pull_ended(self.st)
         if result.tokens:
             record_pulls(self.pull_log, result.tokens, self.clock())
+            for device in result.tokens:                # what landed: the device's line lights up
+                self.st = pulled(self.st, device, self._now())
         if changed:
             self._rebuild()
+        elif self.st is not was:
+            self._draw()
         if asked:
             self._show_toast(result.words())
 
@@ -435,13 +455,15 @@ class AgentMon(App):
         self._paint_water()
 
     def _paint_water(self) -> None:
-        """Draw the water into its layer. Open help sinks it toward the ground with everything else,
-        as far as help has unfolded. At the opening the tank fills from the bottom."""
+        """Draw the water into its layer. Open help, or the dashboard's details, sinks it toward the
+        ground with everything else, as far as it has unfolded. At the opening the tank fills from
+        the bottom."""
         canvas, world = self._canvas, self.world
         if canvas is None or world is None or canvas.water is None or self._open is None:
             return
         water, st, now = canvas.water, self.st, self._now()
-        dim = HELP_DIM * progress(st.overlay_at, now, 0, OVERLAY_MS) if st.help else 0.0
+        veil = 1.0 if st.help and st.details else progress(st.overlay_at, now, 0, OVERLAY_MS)   # help over the details: sunk already
+        dim = HELP_DIM * veil if st.help or st.details else 0.0
         fill = progress(st.opened_at, now, 0, FILL_MS, "inout")
         key = (water.rows, dim, surface(water.rows, fill))
         if self._ground_key != key:

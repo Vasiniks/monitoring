@@ -11,11 +11,14 @@ The plot starts after the same gutter as the activity squares and leaves ten cel
 for the totals. A column shows the line between the two points around it. With more points than
 columns it shows the largest of the points it covers, so a peak is never skipped.
 
-One thing moves: when tokens land, today's end of every chart grows to the new height over
-180 ms (``TodayGrow``).
+Two things move. When tokens land, today's end of every chart grows to the new height over
+180 ms (``TodayGrow``). And with a ``Motion`` the rows rise from their baseline as the tab comes
+in, one row 70 ms after the one above it, each from the left, while its labels fade in and its
+total counts up.
 
 Ported from mockups/v4/r6-fish/index.html: ``getGraph`` (its ticks and notes; the series come
-from ``Query.model_series``), ``grownToday`` and ``drawModels`` (lines 1048-1122), ``shortModel``.
+from ``Query.model_series``), ``grownToday`` and ``drawModels`` (lines 1048-1122), ``shortModel``;
+the rise from mockups/v4/r7-motion/index.html (``drawModels``, lines 1366-1399).
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ from datetime import date, datetime
 from ..query import fmt_tokens
 from .calendar import GUTTER
 from .cells import Buffer, rule
+from .motion import REST, Motion
 from .palette import C, harness_color
 from .ring import pct_str
 
@@ -167,7 +171,8 @@ def _draw_axis(buf: Buffer, x: int, y: int, width: int, n: int, ticks: list[Tick
 
 def draw_model_charts(buf: Buffer, x: int, y: int, w: int, rows: list[dict], bins: Sequence[float], n: int,
                       own_scale: bool, today_grow: float = 1.0, *, unit: str = "tokens per day",
-                      fmt: Callable[[float], str] = fmt_tokens, lit_from: int = 0, now: float | None = None) -> int:
+                      fmt: Callable[[float], str] = fmt_tokens, lit_from: int = 0, now: float | None = None,
+                      motion: Motion = REST) -> int:
     """Draw the charts of the first ``n`` of ``rows`` from (x, y), ``w`` cells wide; return the rows used.
 
     ``rows`` and ``bins`` are ``Query.model_series``'s: a row has ``model``, ``harness``, ``series``,
@@ -181,6 +186,10 @@ def draw_model_charts(buf: Buffer, x: int, y: int, w: int, rows: list[dict], bin
 
     The block is ``2 + 3 * models`` rows; with no rows it is the rule and ``no usage in this
     range``, 3 rows. The charts are claimed, and each answers a click with the models tab.
+
+    With ``motion`` the rule draws itself and the rows rise: row ``i`` over 440 ms from 300 + 70 i
+    ms into the tab's entrance, its left end ahead of its right, the baseline there from the
+    start. Its name and its numbers fade in with it and its total counts up.
     """
     top = rows[:max(0, n)]
     px, pw, xr, y0 = x + GUTTER, max(0, w - GUTTER - RIGHT), x + w - 1, y + 2
@@ -193,7 +202,7 @@ def draw_model_charts(buf: Buffer, x: int, y: int, w: int, rows: list[dict], bin
         note.append("each row to its own peak")
     elif len(top) > 1:
         note.append("one scale for " + _HOW_MANY.get(len(top), f"all {len(top)}"))
-    rule(buf, x, y, w, "models", " · ".join(note))
+    rule(buf, x, y, w, "models", " · ".join(note), motion.rule())
 
     if not top:
         mx = px if pw else x
@@ -213,11 +222,15 @@ def draw_model_charts(buf: Buffer, x: int, y: int, w: int, rows: list[dict], bin
         buf.put(x + 3, ry, short_model(r.get("model")), ink, bold=first, maxw=label_w)
         buf.put(x + 3, ry + 1, "peak " + fmt(peaks[i]), C["fg2"], maxw=label_w)
 
+        rise = motion.entrance(300 + i * 70, 440)
         points = [v or 0 for v in r["series"]]
         if points:
             points[-1] *= grow
         for c, e in enumerate(area_levels(points, pw, peaks[i] if own_scale else shared)):
             cx = px + c
+            if e and rise < 1.0:            # on its way up: the left end leads
+                up = min(1.0, max(0.0, rise * 1.35 - c / pw * 0.35))
+                e = max(1, _round(e * up)) if up > 0 else 0
             if not e:
                 buf.set(cx, ry + 1, "▁", C["bg2"])
                 continue
@@ -227,8 +240,13 @@ def draw_model_charts(buf: Buffer, x: int, y: int, w: int, rows: list[dict], bin
                 buf.set(cx, ry, VB[e - 8], shade)
 
         if pw:
-            buf.put_right(xr, ry, fmt(r.get("value", r.get("tokens", 0))), ink, bold=first, maxw=RIGHT - 1)
+            value = r.get("value", r.get("tokens", 0)) or 0
+            buf.put_right(xr, ry, fmt(motion.roll(("model", r.get("model")), value, 300 + i * 70, 440)), ink,
+                          bold=first, maxw=RIGHT - 1)
             buf.put_right(xr, ry + 1, pct_str(r.get("share") or 0), C["fg2"])
+        if rise < 1.0:
+            buf.fade(x, ry, min(GUTTER, w), 2, rise)
+            buf.fade(xr - RIGHT + 2, ry, RIGHT - 1, 2, rise)
         buf.hit(x, ry, w, 2, f"tab:{MODELS_TAB}")
 
     if pw and bins:

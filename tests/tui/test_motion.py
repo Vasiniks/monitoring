@@ -5,6 +5,7 @@ Only made-up data: the demo store. Time is a number the test sets; nothing here 
 
 from __future__ import annotations
 
+import re
 from dataclasses import replace
 from datetime import date
 
@@ -73,8 +74,33 @@ def screen(st: UiState, now: float | None, cols: int = 180, rows: int = 52, roll
     return buf, motion
 
 
+def setting_at(buf: Buffer) -> int:
+    """Where the key bar starts to say how motion is set, with the rate before it; the width where it says nothing.
+
+    ``motion still`` is a cell longer than ``motion full``, so a still frame's rate starts a cell
+    further left than a moving frame's: the cut is the same in both.
+    """
+    said = re.search(r"\S+ (tokens/min|running) +motion (full|still)", buf.row_text(buf.rows - 1))
+    return buf.cols if said is None else said.start() - (1 if said.group(2) == "full" else 0)
+
+
+def line(buf: Buffer, y: int) -> str:
+    """A row's text; the key bar's up to where it says how motion is set."""
+    return buf.row_text(y)[:setting_at(buf)] if y == buf.rows - 1 else buf.row_text(y)
+
+
+def open_cells(buf: Buffer) -> list[list[bool]]:
+    """The open mask, but for the cells beside the end of the key bar (the water keeps a cell off text)."""
+    mask, cut = buf.open_mask(), setting_at(buf) - 2
+    return [row if y < buf.rows - 2 else row[:cut] for y, row in enumerate(mask)]
+
+
 def cells(buf: Buffer) -> list[tuple]:
-    return [(buf.get(x, y), buf.claimed(x, y)) for y in range(buf.rows) for x in range(buf.cols)]
+    """Every cell and whether it is claimed, but for the end of the key bar: how motion is set is the one
+    thing in which a still frame and a frame whose clocks have run out differ."""
+    cut = setting_at(buf) if buf.rows > 1 else buf.cols
+    return [(buf.get(x, y), buf.claimed(x, y)) for y in range(buf.rows) for x in range(buf.cols)
+            if y < buf.rows - 1 or x < cut]
 
 
 async def frames(pilot, n: int = 4) -> None:
@@ -415,7 +441,8 @@ def test_the_chrome_arrives_at_the_opening():
     assert m.busy and b.row_text(0)[:last + 3].strip() == "mntr"                        # no tab yet
     assert {b.get(x, 0).bg for x in range(180)} == {C["bg1"]}                           # the bar itself is there
     assert b.get(clock_x, 0).fg == C["bg1"] and b.get(clock_x, 0).ch == rest.get(clock_x, 0).ch     # the clock: not to be seen
-    assert b.row_text(1) == rest.row_text(1) and b.row_text(51) == rest.row_text(51)    # a fade moves nothing
+    assert b.row_text(1) == rest.row_text(1) and line(b, 51) == line(rest, 51)            # a fade moves nothing
+    assert b.row_text(51).rstrip().endswith("motion full") and rest.row_text(51).rstrip().endswith("motion still")
     assert {b.get(x, 1).fg for x in range(180) if b.get(x, 1).ch != " "} == {C["bg0"]}  # on ground the water has not reached
     assert {b.get(x, 51).fg for x in range(180) if b.get(x, 51).ch != " "} == {C["bg1"]}
 
@@ -432,8 +459,12 @@ def test_the_chrome_arrives_at_the_opening():
     b, m = screen(st, 50.7)
     assert b.get(clock_x, 0).fg == rest.get(clock_x, 0).fg and b.get(2, 1).fg == rest.get(2, 1).fg
     assert b.get(2, 51).fg not in (C["bg1"], rest.get(2, 51).fg) and m.busy             # the key bar comes last
-    b, m = screen(st, 50.98)
-    assert not m.busy and cells(b) == cells(rest)                                       # 980 ms: all there, and it stays
+    b, m = screen(st, 50.98)                                                            # 980 ms: the bars are all there,
+    bars = [(b.get(x, y), b.claimed(x, y)) for y in (0, 1, 51) for x in range(setting_at(b))]
+    assert bars == [(rest.get(x, y), rest.claimed(x, y)) for y in (0, 1, 51) for x in range(setting_at(rest))]
+    assert m.busy                                                                       # and the dashboard is still arriving
+    b, m = screen(st, 51.8)
+    assert not m.busy and cells(b) == cells(rest)                                       # 1.8 s: all there, and it stays
     b, m = screen(st, 5000.0)
     assert not m.busy and cells(b) == cells(rest)
 
@@ -456,7 +487,7 @@ def test_the_tab_nudge_moves_the_body_twelve_columns_and_settles():
         assert b.row_text(y) == " " * 12 + there.row_text(y)[:-12], y                   # 12 columns toward the new tab
         assert [b.claimed(x, y) for x in range(180)] == [False] * 12 + [rest.claimed(x, y) for x in range(168)]
     for y in (0, 1, 2, 51):
-        assert b.row_text(y) == rest.row_text(y)                                        # the bars stay where they are
+        assert line(b, y) == line(rest, y)                                              # the bars stay where they are
     ground = ground_colors(52)
     inked = [(x, y) for y in body for x in range(180) if b.get(x, y).ch != " "]
     assert inked and all(b.get(x, y).fg == (ground[y] if b.get(x, y).bg == C["bg0"] else b.get(x, y).bg)
@@ -533,10 +564,10 @@ def test_help_unfolds_from_its_middle_row():
     assert b.row_text(24)[48:132] == "╭" + "─" * 82 + "╮" and b.row_text(26)[48:132] == "╰" + "─" * 82 + "╯"
     assert b.row_text(25)[48:132] == rest.row_text(25)[48:132]                          # its own row of the text, in place
     for y in (*range(0, 24), *range(27, 52)):
-        assert b.row_text(y) == under.row_text(y), y                                    # nothing of help anywhere else
-        assert all(b.get(x, y) == under.get(x, y) for x in range(180)), y               # and no veil yet
+        assert line(b, y) == line(under, y), y                                          # nothing of help anywhere else
+        assert all(b.get(x, y) == under.get(x, y) for x in range(len(line(b, y)))), y    # and no veil yet
     assert "keys" not in b.row_text(24)                                                 # the words on the border come last
-    assert b.open_mask() == under.open_mask() and b.hit_at(5, 5) == "help:close"
+    assert open_cells(b) == open_cells(under) and b.hit_at(5, 5) == "help:close"
 
     b, m = screen(st, 50.066)                                                           # an early frame
     p = progress(50.0, 50.066, 0, OVERLAY_MS)
@@ -545,7 +576,7 @@ def test_help_unfolds_from_its_middle_row():
     for y in range(top + 1, top + open_ - 1):
         assert b.row_text(y)[48:132] == rest.row_text(y)[48:132]
     for y in (*range(0, top), *range(top + open_, 52)):
-        assert b.row_text(y) == under.row_text(y), y
+        assert line(b, y) == line(under, y), y
     assert b.get(2, 0).fg == mix(under.get(2, 0).fg, C["bg0"], HELP_DIM * p)            # the veil deepens with it
     assert b.get(0, 51).bg == mix(C["bg1"], C["bg0"], HELP_DIM * p) != rest.get(0, 51).bg
 
@@ -581,7 +612,9 @@ def test_still_draws_the_end_state_on_the_first_frame():
     assert not m.busy and "╭─ keys " in rest.row_text(4)
     plain = Buffer(180, 52)
     draw_screen(plain, vm_of(1), st, "octant", "blocks")                                # no motion given at all
-    assert cells(plain) == cells(rest)
+    assert [plain.row_text(y) for y in range(51)] == [rest.row_text(y) for y in range(51)]
+    assert "motion" not in plain.row_text(51) and "r replay" not in plain.row_text(51)  # then the key bar cannot say how it is set
+    assert rest.row_text(51).rstrip().endswith("motion still") and "r replay" in rest.row_text(51)
     clocks = replace(st, opened_at=1.0, entered_at=1.0, switched_at=1.0, switch_from=0, overlay_at=1.0)
     same, m = screen(clocks, None)                                                      # clocks, but no time: still
     assert not m.busy and cells(same) == cells(rest)
@@ -676,16 +709,19 @@ async def test_the_motion_timer_stops_when_the_opening_has_ended(monkeypatch):
         row, eighths = surface(52, progress(100.0, 100.5, 0, FILL_MS, "inout"))
         water = canvas.water_text_dump().split("\n")
         assert all(line.strip() == "" for line in water[:row]) and "".join(water[row + 1:]).strip()
-        steady.t = 101.0                                                                # the bars are in; the tank still fills
+        steady.t = 101.0                                                                # the bars are in; the tank still fills,
+        await frames(pilot)                                                             # and the dashboard is still arriving
+        assert app._anim is not None and app._water_timer is not None
+        assert surface(52, progress(100.0, 101.0, 0, FILL_MS, "inout")) is not None and canvas.ground[2] == C["bg0"]
+        steady.t = 101.2                                                                # full
+        await frames(pilot)
+        assert canvas.ground == ground_colors(52) and app._anim is not None
+        steady.t = 101.8                                                                # the last bar has grown, the last number counted
         await frames(pilot)
         assert app._anim is None and app._water_timer is not None
-        assert surface(52, progress(100.0, 101.0, 0, FILL_MS, "inout")) is not None and canvas.ground[2] == C["bg0"]
-        steady.t = 101.2                                                                # full, carried by the water's timer
-        await frames(pilot)
-        assert canvas.ground == ground_colors(52) and app._anim is None
         rest = Buffer(180, 52)
-        draw_screen(rest, app.vm, app.st, app.gs, app.hero_font)
-        assert canvas.text_dump() == "\n".join(rest.row_text(y) for y in range(52))     # and the frame is the still one
+        draw_screen(rest, app.vm, app.st, app.gs, app.hero_font, motion=Motion(app.st, None))
+        assert [line(canvas.frame, y) for y in range(52)] == [line(rest, y) for y in range(52)]  # and the frame is the still one
         steady.t = 500.0
         app._draw()
         assert app._anim is None                                                        # it stays stopped

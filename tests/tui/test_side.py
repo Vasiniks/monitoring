@@ -1,4 +1,4 @@
-"""The chrome and the side column: top bar, filter bar, key bar, live, quotas, sync.
+"""The chrome and the side column: top bar, filter bar, key bar, live, quotas, devices.
 
 The goldens come from the mockup itself: ``topBar``, ``filterBar``, ``keyHints`` (lines 768-816),
 ``drawLive``, ``drawQuotas`` and ``drawSync`` (lines 1124-1195) of mockups/v4/r6-fish/index.html,
@@ -11,9 +11,14 @@ The six tabs are in r7's order, devices before accounts (mockups/v4/r7-motion): 
 goldens were laid out again for it, each label keeping the colours the mockup gave its place.
 
 Where the app differs from the mockup on purpose, the test says so and checks the rest:
-the sync footer names the tailnet, the key bar lists more keys, the range's click target also
-covers its label, a section claims only the rows it uses, and the live rule says
-``3 of 4 running`` when it cannot list them all.
+the key bar lists more keys, the range's click target also covers its label, a section claims
+only the rows it uses, and the live rule says ``3 of 4 running`` when it cannot list them all.
+
+r7 made the side column device first. The goldens are r6's and still hold for what one device
+alone shows: the flat live list and the one-tone quotas. The device-first drawings (the
+devices in the filter bar, live by device, the two-tone quotas, the devices' panel, which
+replaced r6's sync section and its goldens) are checked against mockups/v4/r7-motion by hand
+written expectations here and in test_devicefirst.py.
 """
 
 from __future__ import annotations
@@ -28,8 +33,8 @@ import pytest
 from agentmon.tui.cells import Buffer
 from agentmon.tui.inputline import InputLine
 from agentmon.tui.palette import C, HARNESS
-from agentmon.tui.side import (METRICS, RANGES, TABS, draw_filter_bar, draw_key_bar, draw_live, draw_quotas,
-                               draw_sync, draw_top_bar, key_items, reset_words, window_words)
+from agentmon.tui.side import (METRICS, RANGES, TABS, device_tones, draw_device_panel, draw_filter_bar, draw_key_bar,
+                               draw_live, draw_quotas, draw_top_bar, key_items, reset_words, window_words)
 
 _CHIP_LEAST = 6     # the shortest a chip's label is cut to
 
@@ -116,12 +121,12 @@ def test_quota_colours():
     assert C["warn"] in fgs and C["over"] in fgs
 
 
-def test_sync_not_linked_and_linked():
-    b = Buffer(46, 6); draw_sync(b, 0, 0, 46, [{"name": "box", "state": "this device", "ago": "now"}], demo=False)
+def test_devices_not_linked_and_linked():
+    b = Buffer(46, 6); draw_device_panel(b, 0, 0, 46, [{"name": "box", "state": "this device", "ago": "now"}], demo=False)
     text_ = "\n".join("".join(b.get(x, y).ch for x in range(46)) for y in range(6))
     assert "run mntr link" in text_
-    b = Buffer(46, 6); draw_sync(b, 0, 0, 46, [{"name": "box", "state": "this device", "ago": "now"},
-                                               {"name": "desk", "state": "unreachable", "ago": "9m ago"}], demo=False)
+    b = Buffer(46, 6); draw_device_panel(b, 0, 0, 46, [{"name": "box", "state": "this device", "ago": "now"},
+                                                       {"name": "desk", "state": "unreachable", "ago": "9m ago"}], demo=False)
     assert any(b.get(x, y).fg == C["warn"] for x in range(46) for y in range(6))
 
 
@@ -763,115 +768,135 @@ def test_quotas_list_what_fits():
         assert ("90%  acct-0" in text(b, 2)) == (rows >= 3)
 
 
-# ── sync ──
+# ── devices ──
 
-DEMO = [{"id": "", "name": "macbook", "os": "macOS", "state": "this device", "ago": "now"},
-        {"id": "d1", "name": "win-desk", "os": "Windows", "state": "synced", "ago": "1m ago"},
-        {"id": "d2", "name": "win-laptop", "os": "Windows", "state": "asleep", "ago": "2h ago"}]
-
-
-def golden_devices(c) -> list[dict]:
-    out = []
-    for d in c["devices"]:
-        m = d["secs"] // 60
-        ago = "2h ago" if d["id"] == "win-laptop" else "now" if d["secs"] < 60 else f"{m}m ago"
-        state = "this device" if d["id"] == "macbook" else "synced" if d["online"] else "asleep"
-        out.append({"id": d["id"], "name": d["id"], "state": state, "ago": ago})
-    return out
+DEMO = [{"id": "", "name": "macbook", "os": "macOS", "state": "this device", "ago": "now", "is_self": True,
+         "state_text": "this machine", "totals": {"all": 1_800_000_000}},
+        {"id": "d1", "name": "win-desk", "os": "Windows", "state": "synced", "ago": "1m ago", "is_self": False,
+         "state_text": "pulled 29s ago", "totals": {"all": 502_000_000}},
+        {"id": "d2", "name": "win-laptop", "os": "Windows", "state": "asleep", "ago": "2h ago", "is_self": False,
+         "state_text": "asleep · 2h ago", "totals": {"all": 440_000_000}}]
+TONES = device_tones(3)
 
 
-@pytest.mark.parametrize("name", names("sync"))
-def test_sync_is_the_mockups_but_for_the_footer(name):
-    c, g, b = case(name)
-    used = draw_sync(b, c["x"], c["y"], c["w"], golden_devices(c), demo=True, selected=c.get("device"),
-                     syncing=bool(c.get("syncing")))
-    foot = c["y"] + 6
-    assert g["rows"][foot]["text"].strip() == "OneDrive/mntr · merged every 2 min"
-    assert_rows(b, g["rows"], skip_text={foot})
-    assert text(b, foot, c["x"]).rstrip() == "tailnet · pulled every 30 s" and inks(b, foot, "tailnet · pulled every 30 s") == {"fg2"}
-    assert used == 7
-    assert [h[:4] for h in hits(b)] == [h[:4] for h in g["hits"]]
-    assert [h[4] for h in hits(b)] == [f"device:{d['id']}" for d in c["devices"]]
-    for y in range(c["rows"]):
-        own = c["y"] <= y < c["y"] + used
-        assert claimed_span(b, y) == ([c["x"], c["x"] + c["w"] - 1] if own else [-1, -1])
+def test_device_tones_are_three_steps_of_the_neutral_grey_and_one_alone_when_scoped():
+    assert TONES[0] == C["fg1"] and len(set(TONES)) == 3
+    assert device_tones(5)[2:] == [TONES[2]] * 3                                  # past the third, the third step
+    assert device_tones(3, 1) == [C["bg3"], C["fg1"], C["bg3"]]
+    assert not set(TONES) & {C[h] for h in HARNESS}                               # no hue: a harness colour means that harness
 
 
-def test_sync_linked():
+def test_devices_linked():
     b = Buffer(46, 8)
-    assert draw_sync(b, 0, 0, 46, DEMO, demo=True) == 7
-    assert [text(b, y).rstrip() for y in range(7)] == [
-        "── sync " + "─" * 27 + " in sync ──",
+    assert draw_device_panel(b, 0, 0, 46, DEMO, demo=True) == 6
+    assert text(b, 0) == "── devices " + "─" * 13 + " 3 linked · in sync ──"
+    assert [text(b, y, 10).rstrip() for y in range(1, 6)] == [
         "",
-        "macbook      this device" + " " * 19 + "now",
-        "win-desk     synced" + " " * 21 + "1m ago",
-        "win-laptop   asleep" + " " * 21 + "2h ago",
-        "",
+        "█ macbook    this machine" + " " * 7 + "1.8B",
+        "█ win-desk   pulled 29s ago" + " " * 5 + "502M",
+        "█ win-laptop asleep · 2h ago" + " " * 4 + "440M",
         "tailnet · pulled every 30 s",
     ]
+    assert [b.get(10, y).fg for y in (2, 3, 4)] == TONES                          # a tone each, this machine the brightest
     assert inks(b, 2, "macbook") == {"fg0"} and all(c.bold for c in cells(b, 2, "macbook"))
-    assert inks(b, 3, "win-desk") == {"fg0"} and not any(c.bold for c in cells(b, 3, "win-desk"))
+    assert inks(b, 3, "win-desk") == {"fg1"} and not any(c.bold for c in cells(b, 3, "win-desk"))
     assert inks(b, 4, "win-laptop") == {"fg1"}
-    for y, state in ((2, "this device"), (3, "synced"), (4, "asleep")):
-        assert inks(b, y, state) == {"fg1"}
-    assert inks(b, 3, "1m ago") == {"fg2"} and inks(b, 0, "in sync") == {"fg2"}
+    for y, state in ((2, "this machine"), (3, "pulled 29s ago"), (4, "asleep · 2h ago")):
+        assert inks(b, y, state) == {"fg2"}
+    assert inks(b, 3, "502M") == {"fg1"} and inks(b, 0, "3 linked · in sync") == {"fg2"}
+    assert inks(b, 5, "tailnet · pulled every 30 s") == {"fg2"}
     assert [b.hit_at(20, y) for y in range(8)] == [None, None, "device:", "device:d1", "device:d2", None, None, None]
-    assert draw_sync(Buffer(46, 8), 0, 0, 46, DEMO, demo=False) == 7              # the same outside the demo
+    assert [y for y in range(8) if b.claimed(0, y)] == list(range(6))
+    assert draw_device_panel(Buffer(46, 8), 0, 0, 46, DEMO, demo=False) == 6      # the same outside the demo
 
 
-def test_sync_unreachable_is_the_one_state_in_warn():
+def test_devices_ring_gives_each_device_its_share_in_its_tone_and_is_never_drawn_smaller():
+    b = Buffer(46, 8)
+    draw_device_panel(b, 0, 0, 46, DEMO, demo=True)
+    ring = [b.get(x, y) for y in range(2, 6) for x in range(8) if b.get(x, y).ch != " "]
+    assert len(ring) >= 16 and {c.fg for c in ring} == set(TONES)
+    assert all(b.get(x, y).ch == " " for y in range(2, 6) for x in (8, 9))        # a gap, then the lines
+    for kw, w in (({"max_rows": 5}, 46), ({}, 30)):                               # too few rows, or too narrow: none
+        b = Buffer(46, 8)
+        draw_device_panel(b, 0, 0, w, DEMO, demo=True, **kw)
+        assert text(b, 2).startswith("█ macbook"), text(b, 2)
+    b = Buffer(46, 8)                                                             # nothing counted yet: nothing to share
+    draw_device_panel(b, 0, 0, 46, [{**d, "totals": {"all": 0}} for d in DEMO], demo=True)
+    assert text(b, 2).startswith("█ macbook")
+
+
+def test_devices_unreachable_is_the_one_state_in_warn():
     devices = [DEMO[0], {**DEMO[1], "state": "unreachable", "ago": "9m ago"}, {**DEMO[2], "state": "unreachable", "ago": "–"}]
     b = Buffer(46, 8)
-    draw_sync(b, 0, 0, 46, devices, demo=False)
-    assert inks(b, 3, "unreachable") == {"warn"} and inks(b, 3, "win-desk") == {"fg1"} and inks(b, 3, "9m ago") == {"fg2"}
-    assert "2 unreachable" in text(b, 0) and inks(b, 0, "2 unreachable") == {"fg2"}
+    draw_device_panel(b, 0, 0, 46, devices, demo=False)
+    assert inks(b, 3, "unreachable") == {"warn"} and inks(b, 3, "win-desk") == {"fg1"} and inks(b, 3, "9m") == {"fg2"}
+    assert "3 linked · 2 unreachable" in text(b, 0) and inks(b, 0, "2 unreachable") == {"fg2"}
     warn = [(x, y) for y in range(8) for x in range(46) if b.get(x, y).fg == C["warn"] and b.get(x, y).ch != " "]
     assert {y for _, y in warn} == {3, 4} and len(warn) == 2 * len("unreachable")
-    assert text(b, 4).rstrip().endswith("–")
 
 
-def test_sync_not_linked():
+def test_devices_not_linked():
     b = Buffer(46, 8)
-    assert draw_sync(b, 0, 0, 46, [{"id": "", "name": "box", "state": "this device", "ago": "now"}], demo=False) == 5
+    one = [{"id": "", "name": "box", "state": "this device", "ago": "now", "totals": {"all": 12_300_000}}]
+    assert draw_device_panel(b, 0, 0, 46, one, demo=False) == 5
     assert [text(b, y).rstrip() for y in range(6)] == [
-        "── sync " + "─" * 38, "", "box          this device" + " " * 19 + "now", "",
+        "── devices " + "─" * 35, "", "█ box this machine" + " " * 23 + "12.3M", "",
         "not linked · run mntr link to add devices", ""]
     assert inks(b, 4, "not linked · run ") == {"fg2"} and inks(b, 4, "mntr link") == {"fg1"}
     assert inks(b, 4, " to add devices") == {"fg2"}
     assert [y for y in range(8) if b.claimed(0, y)] == list(range(5))
+    assert "linked ·" not in text(b, 0) and "tailnet" not in dump(b)              # one device: no count, no ring, no pulls
     b = Buffer(46, 8)
-    assert draw_sync(b, 0, 0, 46, [{"name": "macbook", "state": "this device", "ago": "now"}], demo=True) == 3
+    assert draw_device_panel(b, 0, 0, 46, [{"name": "macbook", "state": "this device", "ago": "now"}], demo=True) == 3
     assert "link" not in dump(b)                                                  # the demo never asks to link
     b = Buffer(46, 8)
-    assert draw_sync(b, 0, 0, 46, [], demo=False) == 3
+    assert draw_device_panel(b, 0, 0, 46, [], demo=False) == 3
     assert text(b, 2).rstrip() == "not linked · run mntr link to add devices"
 
 
-def test_sync_marks_the_device_the_filter_is_on_and_a_pull_under_way():
+def test_devices_mark_the_device_in_scope_and_dim_the_others():
     b = Buffer(46, 8)
-    draw_sync(b, 0, 0, 46, DEMO, demo=True, selected="d2", syncing=True)
+    draw_device_panel(b, 0, 0, 46, DEMO, demo=True, selected="d2")
     assert inks(b, 4, "win-laptop") == {"accent"} and all(c.bold for c in cells(b, 4, "win-laptop"))
-    assert inks(b, 3, "win-desk") == {"fg0"} and inks(b, 2, "macbook") == {"fg0"}
-    assert inks(b, 0, "syncing") == {"fg0"} and all(c.bold for c in cells(b, 0, "syncing"))
+    assert inks(b, 3, "win-desk") == {"fg1"} and inks(b, 2, "macbook") == {"fg0"}
+    assert [b.get(10, y).fg for y in (2, 3, 4)] == [C["bg3"], C["bg3"], C["fg1"]]
+    assert {b.get(x, y).fg for y in range(2, 6) for x in range(8) if b.get(x, y).ch != " "} == {C["bg3"], C["fg1"]}
     b = Buffer(46, 8)
-    draw_sync(b, 0, 0, 46, DEMO, demo=True, selected="")                          # this device's id is empty
-    assert inks(b, 2, "macbook") == {"accent"} and inks(b, 3, "win-desk") == {"fg0"}
+    draw_device_panel(b, 0, 0, 46, DEMO, demo=True, selected="")                  # this device's id is empty
+    assert inks(b, 2, "macbook") == {"accent"} and inks(b, 3, "win-desk") == {"fg1"}
     b = Buffer(46, 8)
-    draw_sync(b, 0, 0, 46, DEMO, demo=True, selected="all")
+    draw_device_panel(b, 0, 0, 46, DEMO, demo=True, selected="all")
     assert C["accent"] not in {b.get(x, y).fg for x in range(46) for y in range(8)}
 
 
-def test_sync_lists_what_fits():
-    many = [DEMO[0]] + [{"id": f"d{i}", "name": f"box-{i}", "state": "synced", "ago": f"{i}m ago"} for i in range(1, 9)]
+def test_devices_say_a_pull_is_under_way_and_what_one_brought():
+    b = Buffer(46, 8)
+    draw_device_panel(b, 0, 0, 46, DEMO, demo=True, pulling=True)
+    assert "pulling win-desk" in text(b, 0) and "in sync" not in text(b, 0)       # the devices it can reach
+    assert inks(b, 0, "pulling win-desk") == {"fg0"} and all(c.bold for c in cells(b, 0, "pulling win-desk"))
+    assert "╺" not in text(b, 0)                                                  # at rest: the words, no dash
+    b = Buffer(46, 8)
+    draw_device_panel(b, 0, 0, 46, DEMO, demo=True, fresh={"d1"}, chips={"d1": "+340K"})
+    assert text(b, 3, 10).rstrip() == "█ win-desk   pulled now" + " " * 8 + "+340K"
+    assert inks(b, 3, "pulled now") == {"fg0"} and inks(b, 3, "+340K") == {"fg0"} and all(c.bold for c in cells(b, 3, "+340K"))
+    assert text(b, 2, 10).rstrip().endswith("1.8B") and inks(b, 4, "asleep · 2h ago") == {"fg2"}
+    b = Buffer(46, 8)                                                             # a pull that brought nothing new
+    draw_device_panel(b, 0, 0, 46, DEMO, demo=True, fresh={"d1"})
+    assert text(b, 3, 10).rstrip() == "█ win-desk   pulled now" + " " * 9 + "502M"
+
+
+def test_devices_list_what_fits():
+    many = [DEMO[0]] + [{"id": f"d{i}", "name": f"box-{i}", "state": "synced", "ago": f"{i}m ago",
+                         "state_text": f"pulled {i}m ago", "totals": {"all": i * 1_000_000}} for i in range(1, 9)]
     b = Buffer(46, 20)
-    assert draw_sync(b, 0, 0, 46, many, demo=False) == 13
-    for rows, shown, more in ((13, 9, 0), (12, 7, 2), (8, 3, 6), (6, 1, 8), (5, 1, 8), (3, 1, 8), (2, 0, 0), (1, 0, 0)):
+    assert draw_device_panel(b, 0, 0, 46, many, demo=False) == 12
+    for rows, shown, more in ((12, 9, 0), (11, 7, 2), (8, 4, 5), (6, 2, 7), (5, 1, 8), (4, 1, 0), (3, 1, 0), (2, 0, 0), (1, 0, 0)):
         b = Buffer(46, 20)
-        used = draw_sync(b, 0, 0, 46, many, demo=False, max_rows=rows)
+        used = draw_device_panel(b, 0, 0, 46, many, demo=False, max_rows=rows)
         assert used <= rows and [y for y in range(20) if b.claimed(0, y)] == list(range(used))
-        assert sum("ago" in text(b, y) or " now" in text(b, y) for y in range(2, 20)) == shown
-        assert (f"and {more} more" in dump(b)) == (more > 0 and rows >= 6)
-        assert ("tailnet" in dump(b)) == (rows >= 5)
+        assert sum("m ago" in text(b, y) or "this machine" in text(b, y) for y in range(2, 20)) == shown, rows
+        assert (f"and {more} more" in dump(b)) == (more > 0), rows
+        assert ("tailnet" in dump(b)) == (rows >= 4), rows
 
 
 # ── nothing leaves the column ──
@@ -891,8 +916,8 @@ def test_long_names_stay_in_the_side_column(w):
                  lambda b: draw_live(b, 5, 1, w, [], harness=LONG, last=LONG),
                  lambda b: draw_quotas(b, 5, 1, w, qs, now=NOW),
                  lambda b: draw_quotas(b, 5, 1, w, [], harness=LONG),
-                 lambda b: draw_sync(b, 5, 1, w, devs, demo=False),
-                 lambda b: draw_sync(b, 5, 1, w, devs[:1], demo=False)):
+                 lambda b: draw_device_panel(b, 5, 1, w, devs, demo=False),
+                 lambda b: draw_device_panel(b, 5, 1, w, devs[:1], demo=False)):
         b = Buffer(w + 10, 24)
         used = draw(b)
         assert 0 < used <= 22
@@ -905,8 +930,9 @@ def test_long_names_stay_in_the_side_column(w):
 
 def test_columns_keep_apart_when_names_are_long():
     b = Buffer(46, 8)
-    draw_sync(b, 0, 0, 46, [{"id": "p", "name": "a-device-with-a-long-name", "state": "unreachable", "ago": "12d ago"}], demo=True)
-    assert text(b, 2) == "a-device-wi…" + " " + "unreachable" + " " * 15 + "12d ago"
+    draw_device_panel(b, 0, 0, 46, [{"id": "p", "name": "a-device-with-a-long-name", "state": "asleep", "ago": "12d ago",
+                                     "totals": {"all": 5_000_000}}], demo=True)
+    assert text(b, 2) == "█ a-device-wi… asleep · 12d ago" + " " * 11 + "5.0M"
     b = Buffer(46, 8)
     draw_live(b, 0, 0, 46, [session(project="/x/a-project-with-a-very-long-name-indeed", harness="opencode")], now=NOW)
     assert text(b, 2) == "█ a-project-with-a-very-l…" + " " * 12 + "opencode"
@@ -924,6 +950,6 @@ def test_only_palette_colours_are_used():
     draw_key_bar(b, 180, 58, 2, 5e5, InputLine("/", "abc", 1), "1 of 2 · enter keep")
     y = 3 + draw_live(b, 134, 3, 46, [session(), session(harness="qwen", live={"tool": "Edit", "arg": "a.py"})], now=NOW)
     y += draw_quotas(b, 134, y, 46, [quota("a", "5h", 76, NOW + 99), quota("b", "weekly", 91), quota("c", "daily", 3)], now=NOW)
-    draw_sync(b, 134, y, 46, [DEMO[0], {**DEMO[1], "state": "unreachable"}], demo=False, selected="d1")
+    draw_device_panel(b, 134, y, 46, [DEMO[0], {**DEMO[1], "state": "unreachable"}], demo=False, selected="d1")
     assert {b.get(x, yy).fg for x in range(180) for yy in range(60)} <= tokens
     assert {b.get(x, yy).bg for x in range(180) for yy in range(60)} <= {C["bg0"], C["bg1"], C["fg0"]}

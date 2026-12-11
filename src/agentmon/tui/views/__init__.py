@@ -5,7 +5,7 @@ and no database. The app builds the view model, the canvas shows the buffer.
 
 Motion comes in as a ``Motion``: the frame's time and the state's clocks. The screen's own
 part of it is here: the bars arriving at the opening, the body's nudge after a tab switch
-(``nudge``), and help unfolding. Without one the frame is at rest.
+(``nudge``), and help and the dashboard's details unfolding. Without one the frame is at rest.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from ..modelchart import short_model
 from ..motion import FILL_MS, NUDGE_COLS, REST, SWITCH_MS, Motion, progress
 from ..side import draw_filter_bar, draw_key_bar, draw_top_bar
 from ..state import ACCOUNTS, DASHBOARD, DEVICES, MODELS, PROJECTS, SESSIONS, UiState
-from .dashboard import draw_dashboard, live_shown
+from .dashboard import draw_dashboard, draw_details, live_shown
 from .tabs import (
     draw_accounts,
     draw_devices,
@@ -136,9 +136,11 @@ def draw_screen(buf: Buffer, vm: ViewModel, st: UiState, gs: str, hero_font: str
 
     ``motion`` is the frame's time and the clocks of ``st`` (``Motion(st, now, roller)``); left
     out, everything is at its end. With it the bars arrive at the opening (the tabs wipe in, the
-    clock, the filter bar and the key bar fade in), the body is nudged in after a tab switch,
-    and help unfolds from its middle row. ``motion.busy`` says afterwards whether another frame
-    is due.
+    clock, the filter bar and the key bar fade in), the dashboard's sections come in, the body is
+    nudged in after a tab switch, and help and the dashboard's details unfold from their middle
+    row. The key bar says how motion is set, ``full`` or ``still`` (a ``Motion`` with no time),
+    and lists ``r replay``; with no ``Motion`` it says neither. ``motion.busy`` says afterwards
+    whether another frame is due.
     """
     cols, rows = buf.cols, buf.rows
     if cols <= 0 or rows <= 0:
@@ -149,11 +151,12 @@ def draw_screen(buf: Buffer, vm: ViewModel, st: UiState, gs: str, hero_font: str
     draw_top_bar(buf, cols, st.tab, len(live_shown(vm, st, any_device=True)), _clock(vm.now), motion)
     if rows >= 2:
         draw_filter_bar(buf, cols, vm.harnesses, st.harness, st.range, st.view if st.tab == DASHBOARD else None,
-                        chip_labels(vm, st), st.metric)
+                        chip_labels(vm, st), st.metric, device=st.device,
+                        devices=[(str(d.get("id") or ""), str(d.get("name") or "")) for d in vm.devices])
         buf.fade(0, 1, cols, 1, motion.opening(130, 330))
     body = (0, BODY_TOP, cols, rows - 1 - BODY_TOP)     # between the bars and the key bar
     if st.tab == DASHBOARD:
-        draw_dashboard(buf, vm, st, gs, hero_font, flash=flash, grow=grow, status=status)
+        draw_dashboard(buf, vm, st, gs, hero_font, flash=flash, grow=grow, status=status, motion=motion)
     elif st.tab == SESSIONS:
         draw_sessions(buf, body, vm, st, motion=motion)
     elif st.tab == DEVICES:
@@ -167,9 +170,12 @@ def draw_screen(buf: Buffer, vm: ViewModel, st: UiState, gs: str, hero_font: str
     if rows >= 3:
         rate = vm.tokens_per_min if vm.live else None   # with nothing live there is no rate to show
         draw_key_bar(buf, cols, rows - 1, st.tab, rate, st.input, input_hint(vm, st), filtered=st.filtered,
-                     calendar=dashboard_layout(cols, rows)["calendar"] is not None)
+                     calendar=dashboard_layout(cols, rows)["calendar"] is not None, devices=len(vm.devices) > 1,
+                     motion=None if motion.st is None else "still" if motion.still else "full")
         buf.fade(0, rows - 1, cols, 1, motion.opening(650, 330), keep_bg=True)
     nudge(buf, motion)                                  # after the key bar: it holds the open cells of the whole screen
+    if st.details and st.tab == DASHBOARD:              # under help, and open already when help opens over it
+        draw_details(buf, vm, st, 1.0 if st.help else motion.overlay())
     if st.help:
         draw_help(buf, vm, motion.overlay())
     if toast:

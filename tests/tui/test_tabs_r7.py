@@ -16,6 +16,7 @@ from dataclasses import replace
 import pytest
 from conftest import vm_with
 from test_layout import overlaps
+from test_motion import cells       # every cell but the end of the key bar, which says how motion is set
 
 from agentmon.query import fmt_cost, fmt_tokens
 from agentmon.tui import state as tabs_of
@@ -61,10 +62,6 @@ def screen(vm, st, cols=180, rows=52, motion=REST) -> Buffer:
     b = Buffer(cols, rows)
     draw_screen(b, vm, st, "octant", "blocks", motion=motion)
     return b
-
-
-def cells(b: Buffer) -> list[tuple]:
-    return [(b.get(x, y), b.claimed(x, y)) for y in range(b.rows) for x in range(b.cols)]
 
 
 _VMS: dict = {}
@@ -210,7 +207,8 @@ def test_still_is_the_end_state(tab):
     vm = vm_of(tab)
     for cols, rows in SIZES:
         st = UiState(tab=tab, sel=1)
-        rest = screen(vm, st, cols, rows)
+        rest = screen(vm, st, cols, rows, Motion(st, None))             # the key bar says how motion is set: a still frame
+        assert all(rest.row_text(y) == screen(vm, st, cols, rows).row_text(y) for y in range(rows - 1))
         clocks = replace(st, opened_at=5.0, entered_at=5.0, switched_at=5.0, switch_from=0,
                          pulled_at={"win-desk": 5.0})
         roller = Roller()
@@ -246,7 +244,7 @@ def test_a_tab_draws_itself_in(tab):
     vm = vm_of(tab)
     st = replace(UiState(tab=tab), entered_at=10.0)
     for cols, rows in SIZES:
-        rest = screen(vm, replace(st, entered_at=None), cols, rows)
+        rest = screen(vm, replace(st, entered_at=None), cols, rows, Motion(replace(st, entered_at=None), None))
         claims = [rest.claimed(x, y) for y in range(rows) for x in range(cols)]
         inked = []
         for ms in (0, 40, 120, 250, 400, 600, 900, 1400, 2500):
@@ -387,7 +385,8 @@ def test_a_linked_device_with_no_usage_and_no_device_at_all():
         text = text_of(b)
         if tab == SESSIONS:                                              # no line for a device with no session
             assert [b.row_text(y)[5:] for y in range(7, 46) if (b.hit_at(10, y) or "").startswith("device:")][0].startswith("█ macbook")
-            assert "win-laptop" not in text and [line[1] for line in session_rows(vm.sessions) if line[0] == "head"] == ["", "win-desk"]
+            body = "\n".join(text.split("\n")[2:])                      # under the bars: the filter bar lists every linked device
+            assert "win-laptop" not in body and [line[1] for line in session_rows(vm.sessions) if line[0] == "head"] == ["", "win-desk"]
         elif tab == DEVICES:
             assert "██ win-laptop" in b.row_text(15) and b.row_text(16)[36:].startswith("no usage in the last 30 days")
             assert b.row_text(15).rstrip().endswith("0%")
@@ -627,7 +626,7 @@ def test_a_pull_lights_its_devices_rows():
     st = pulled(UiState(tab=DEVICES), "win-desk", 50.0)
     vm = vm_with(st)
     vm.pull_log = [PullEvent("win-desk", vm.now - 0.2, 340_000)]
-    rest = screen(vm, replace(st, pulled_at={}))
+    rest = screen(vm, replace(st, pulled_at={}), motion=Motion(replace(st, pulled_at={}), None))
     first = Motion(st, 50.05)
     b = screen(vm, st, motion=first)
     assert first.busy

@@ -14,19 +14,28 @@ The grid is nine rows: the rule, the month labels and seven rows of squares. It 
 week of the last day given and goes back as many weeks as the width has room for, 55 at most
 (a year and three weeks). Days it has room for but was not given stay blank.
 
+With a ``Motion`` the calendar floods in: the squares take their colour week by week from the
+oldest, a week 7 ms after the one before it. The selected day's line can also say how the day
+splits over the devices: ``Fri 20 Nov 2026   220M   mac-mini 61% · win-desk 29% · laptop 10%``.
+
 Ported from mockups/v4/r6-fish/index.html: SQ, RAMP, calColor, calData, calLevel, calMove and
-drawCalendar (lines 999-1042), fmtDayLong (481).
+drawCalendar (lines 999-1042), fmtDayLong (481); the flood and the day's device split from
+mockups/v4/r7-motion/index.html (drawCalendar, lines 1288-1318).
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from datetime import date, timedelta
+
+from rich.cells import cell_len
 
 from ..query import fmt_tokens
 from .cells import Buffer, rule
 from .glyphs import mosaic_char
+from .motion import REST, Motion
 from .palette import C, harness_color, mix
+from .ring import pct_str
 
 WEEKS = 55                          # columns at full width
 GUTTER = 18                         # cells left of the squares, shared with the model charts
@@ -96,7 +105,8 @@ def _day_long(d: date) -> str:
 
 
 def draw_calendar(buf: Buffer, x: int, y: int, w: int, days: list[tuple[date, float]], harness: str | None,
-                  gs: str, selected: date | None, *, fmt: Callable[[float], str] = fmt_tokens) -> None:
+                  gs: str, selected: date | None, *, fmt: Callable[[float], str] = fmt_tokens,
+                  split: Sequence[tuple[str, float]] | None = None, motion: Motion = REST) -> None:
     """Draw the calendar of ``days`` (oldest first, the last one today) in nine rows from (x, y), ``w`` cells wide.
 
     ``harness`` picks the hue: fg1 for ``None`` or ``"all"``, else that harness's colour.
@@ -104,6 +114,11 @@ def draw_calendar(buf: Buffer, x: int, y: int, w: int, days: list[tuple[date, fl
     date and ``fmt`` of its value; otherwise the rule ends in the key of the five steps.
     Every square answers a click with ``day:YYYY-MM-DD``. The block is claimed, so the water
     stays out of the gaps and the blank days.
+
+    ``split`` is the selected day by device, ``(name, amount)`` with this machine first: the
+    rule then also gives each device's share of the day, where it has room for that. With
+    ``motion`` the rule draws itself, the labels fade in and the squares flood: each week comes
+    up from bg2 to its colour in 260 ms, a week 7 ms after the one before it.
     """
     weeks = weeks_fit(w)
     left, right = _SQUARES.get(gs, _BLOCK)
@@ -119,12 +134,19 @@ def draw_calendar(buf: Buffer, x: int, y: int, w: int, days: list[tuple[date, fl
 
     if selected in shown:
         note = [(_day_long(selected), C["fg1"]), ("   ", None), (fmt(shown[selected]), C["fg0"], True)]
+        whole = sum(v for _, v in split or () if v and v > 0)
+        if whole > 0 and len(split) > 1:
+            by = [("   ", None)]
+            for i, (name, v) in enumerate(split):
+                by += [((" · " if i else "") + str(name) + " ", C["fg2"]), (pct_str(max(0.0, v or 0) / whole), C["fg1"])]
+            if sum(cell_len(str(seg[0])) for seg in note + by) <= w - 18:     # the rule's ends, its title, a gap
+                note += by
     else:
         note = [("less ", C["fg2"])]
         for colour in steps[1:]:
             note += [(left, colour), (right, colour)]
         note.append((" more", C["fg2"]))
-    rule(buf, x, y, w, "activity", note)
+    rule(buf, x, y, w, "activity", note, motion.rule())
     if not weeks:
         return
 
@@ -133,6 +155,7 @@ def draw_calendar(buf: Buffer, x: int, y: int, w: int, days: list[tuple[date, fl
         buf.put(x0 - 4, y0 + row, name, C["fg2"])
 
     labels: list[tuple[int, str]] = []      # a month over the week that holds its 1st; January carries the year
+    flood, week = steps, -1
     for i in range(weeks * 7 if start else 0):
         d = start + timedelta(days=i)
         if d not in shown:
@@ -140,8 +163,12 @@ def draw_calendar(buf: Buffer, x: int, y: int, w: int, days: list[tuple[date, fl
         col, row = divmod(i, 7)
         if d.day == 1:
             labels.append((col, str(d.year) if d.month == 1 else _MONTHS[d.month - 1]))
+        if col != week:                     # this week's colours: on their way up from bg2 while it floods
+            week = col
+            p = motion.entrance(220 + col * 7, 260)
+            flood = steps if p >= 1.0 else [mix(C["bg2"], colour, p) for colour in steps]
         cx, cy = x0 + col * 2, y0 + row
-        colour = C["accent"] if d == selected else steps[level[d]]
+        colour = C["accent"] if d == selected else flood[level[d]]
         buf.set(cx, cy, left, colour)
         if right != " ":
             buf.set(cx + 1, cy, right, colour)
@@ -151,4 +178,5 @@ def draw_calendar(buf: Buffer, x: int, y: int, w: int, days: list[tuple[date, fl
     for col, name in labels:
         if x0 + col * 2 + len(name) - 1 <= xr:
             buf.put(x0 + col * 2, y0 - 1, name, C["fg2"])
+    buf.fade(x0 - 5, y0 - 1, xr - x0 + 6, 8, motion.entrance(140, 260))
     buf.claim(x0 - 5, y0 - 1, xr - x0 + 6, 8)

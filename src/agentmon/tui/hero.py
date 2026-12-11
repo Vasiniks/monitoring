@@ -4,13 +4,27 @@ Two fonts. ``blocks`` is the mockup's: half-block pixels, lit from above, with a
 ``lines`` is three rows of heavy box drawing, for terminals whose fonts leave gaps between
 block rows (``glyphs.detect_hero_font`` says which). The unit letter is the accent.
 
+The number is an odometer (``draw_odometer``): on its way to a value its last digit's wheel turns
+with it and a higher wheel turns while the digits under it wrap, and at rest every digit sits
+square. Under the number goes the device strip (``draw_device_strip``): one bar as wide as the
+number, a segment per device, which fills in step with the count.
+
 Ported from mockups/v4/r6-fish/index.html: BIG, HCW/HRW and HUGE (lines 697-721),
-drawHugeGlyph, digitFlash and drawOdometer (734-765).
+drawHugeGlyph, digitFlash and drawOdometer (734-765); the turning wheel, the dim leading zeros
+and the strip from mockups/v4/r7-motion/index.html (drawHugeGlyph, drawOdometer and drawStrip,
+lines 932-972 and 1065-1082).
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from functools import lru_cache
+from itertools import product
+
+from rich.cells import cell_len
+
 from .cells import Buffer
+from .motion import REST, Motion
 from .palette import C, mix
 
 # ── the text ──
@@ -24,6 +38,22 @@ _BANDS = (
 )
 
 
+def _wheels(t: int) -> tuple[int, int, str, int]:
+    """``t`` tokens as an odometer reads them: the number in units of its last digit, how many
+    digits that takes, the unit's letter and the decimals. 48.71B is ``(4871, 4, "B", 2)``."""
+    for floor, div, unit, dec in _BANDS:
+        if t >= floor:
+            break
+    units = t * 10**dec // div
+    return units, max(len(str(units)), dec + 1), unit, dec
+
+
+def _wheel_text(units: int, digits: int, unit: str, dec: int) -> str:
+    """The odometer's text when it stands at ``units``: every wheel written, zeros too."""
+    s = str(units % 10**digits).zfill(digits)
+    return f"{s[:-dec]}.{s[-dec:]}{unit}" if dec else s + unit
+
+
 def hero_text(tokens: int | None) -> str:
     """The number as the hero shows it: about three figures and a unit, ``48.71B``; ``0`` for nothing.
 
@@ -31,13 +61,7 @@ def hero_text(tokens: int | None) -> str:
     ``99.9M`` and never ``100.0M``.
     """
     t = max(0, int(tokens or 0))
-    if not t:
-        return "0"
-    for floor, div, unit, dec in _BANDS:
-        if t >= floor:
-            break
-    whole, frac = divmod(t * 10**dec // div, 10**dec)
-    return f"{whole}.{frac:0{dec}d}{unit}" if dec else f"{whole}{unit}"
+    return _wheel_text(*_wheels(t)) if t else "0"
 
 
 # ── the block font ──
@@ -94,6 +118,30 @@ def _pixels(glyph: tuple[str, ...]) -> tuple[tuple[int, ...], ...]:
 
 
 _PIX = {g: _pixels(rows) for g, rows in BLOCKS.items()}
+# A wheel that has not been reached yet (a leading zero while the number counts up): flat, no shadow.
+_FLAT = {g: tuple(tuple(_INK if v == _INK else _EMPTY for v in row) for row in pix) for g, pix in _PIX.items()}
+_WHEEL_GAP = 3       # pixel rows between a digit and the next one on its wheel
+_WHEEL_STEPS = _INK_H + _WHEEL_GAP
+
+
+@lru_cache(maxsize=256)
+def _turned(ch: str, off: int) -> tuple[tuple[int, ...], ...]:
+    """The pixels of digit ``ch`` moved ``off`` pixel rows up its wheel, the next digit coming up under it."""
+    a, b = BLOCKS[ch], BLOCKS[str((int(ch) + 1) % 10)]
+    wd = len(a[0])
+
+    def lit(i: int, py: int) -> bool:
+        if not (0 <= i < wd and 0 <= py < _INK_H):
+            return False
+        r = py + off
+        if r < _INK_H:
+            return a[r][i] == "#"
+        r -= _WHEEL_STEPS
+        return r >= 0 and b[r][i] == "#"
+
+    return tuple(
+        tuple(_INK if lit(i, py) else _SHADOW if lit(i - 1, py - 1) else _EMPTY for i in range(wd + 1))
+        for py in range(2 * _BLOCK_ROWS))
 
 _DIGIT_SHADE = 0.55  # how far toward fg1 the foot of a digit goes
 _UNIT_SHADE = 0.28   # how far toward the ground the foot of the unit goes
@@ -161,12 +209,18 @@ def hero_size(text: str, font: str) -> tuple[int, int]:
     return _layout(text, font)[1], _LINE_ROWS if font == "lines" else _BLOCK_ROWS
 
 
-def draw_hero(buf: Buffer, x: int, y: int, text: str, font: str, flash: list[float] | None = None) -> int:
+def draw_hero(buf: Buffer, x: int, y: int, text: str, font: str, flash: list[float] | None = None, *,
+              turns: Sequence[float] | None = None, lead: int = 0) -> int:
     """Draw ``text`` with its top left at (x, y) and return the width used: that of ``hero_size``.
 
     ``font`` is ``"lines"`` or ``"blocks"``. ``flash`` is a brightness 0..1 per character of
     ``text`` (``DigitFlash.update``): a block digit lights up toward fg0 by that much. The line
     digits are fg0 already, so they stay as they are. A character with no glyph is left out.
+
+    ``turns`` and ``lead`` are the odometer's (``draw_odometer``). ``turns`` says per character
+    how far, 0..1, its wheel has turned toward the next digit: the block digit is drawn that far
+    up, with the next one coming up under it. The first ``lead`` characters are wheels the
+    number has not reached yet: zeros in bg3, flat.
 
     The whole block is claimed, so the water passes behind the number and not through it.
     Cells keep their background wherever a pixel is empty.
@@ -174,8 +228,8 @@ def draw_hero(buf: Buffer, x: int, y: int, text: str, font: str, flash: list[flo
     places, w = _layout(text, font)
     if font == "lines":
         buf.claim(x, y, w, _LINE_ROWS)
-        for _, ch, dx in places:
-            fg = C["accent"] if ch.isalpha() else C["fg0"]
+        for i, ch, dx in places:
+            fg = C["bg3"] if i < lead else C["accent"] if ch.isalpha() else C["fg0"]
             for r, row in enumerate(LINES[ch]):
                 for k, c in enumerate(row):
                     if c != " ":
@@ -183,13 +237,165 @@ def draw_hero(buf: Buffer, x: int, y: int, text: str, font: str, flash: list[flo
         return w
     buf.claim(x, y, w, _BLOCK_ROWS)
     for i, ch, dx in places:
-        if ch.isalpha():
+        pix = _PIX[ch]
+        if i < lead:
+            pix, ramp = _FLAT[ch], [C["bg3"]] * _INK_H + [""] * 2
+        elif ch.isalpha():
             ramp = _ramp(C["accent"], C["bg0"], _UNIT_SHADE)
         else:
             lit = min(1.0, max(0.0, flash[i])) if flash and i < len(flash) and ch.isdigit() else 0.0
             ramp = _ramp(C["fg0"], C["fg1"], _DIGIT_SHADE * (1 - lit))
-        _draw_block(buf, x + dx, y, _PIX[ch], ramp)
+            if turns and i < len(turns) and ch.isdigit():
+                off = int(min(1.0, max(0.0, turns[i])) * _WHEEL_STEPS + 0.5)
+                if off:
+                    pix = _turned(ch, off)
+        _draw_block(buf, x + dx, y, pix, ramp)
     return w
+
+
+def draw_odometer(buf: Buffer, x: int, y: int, tokens: int | None, font: str, flash: list[float] | None = None,
+                  motion: Motion = REST) -> tuple[int, float]:
+    """Draw ``tokens`` as the hero's number at (x, y), on its way there if it is; return the width
+    used and how much of the number is counted so far, 0..1.
+
+    At rest this is ``draw_hero(hero_text(tokens))`` and 1.0. With ``motion`` the number counts
+    up from 0 with the tab's entrance (800 ms after 160, longer at the opening) and rolls to every
+    new value after that. On the way the last digit's wheel turns with the value, a higher wheel
+    turns during the last unit before the digits under it wrap, and the wheels the count has not
+    reached are zeros in bg3. The width is the settled number's all the while: nothing beside it
+    moves. A number of another size (``912M`` after ``2.73B``) has other wheels, and is simply there.
+    """
+    t = max(0, int(tokens or 0))
+    text = hero_text(t)
+    if not t:
+        return draw_hero(buf, x, y, text, font, flash), 1.0
+    units, digits, unit, dec = _wheels(t)
+    q = motion.roll(("hero", unit, dec, digits), units, 160, 800, keep=True)
+    if q == units:
+        return draw_hero(buf, x, y, text, font, flash), 1.0
+    shown = int(q + 1e-6)
+    text = _wheel_text(shown, digits, unit, dec)
+    turns, lead, leading = [], 0, True
+    wheel = digits                                  # the wheel a character is: digits - 1 down to 0, the last digit
+    for ch in text:
+        if not ch.isdigit():
+            turns.append(0.0)
+            continue
+        wheel -= 1
+        size = 10**wheel
+        turn = min(1.0, max(0.0, q % size - (size - 1)))    # the last digit turns all the time; the others as it wraps
+        if ch != "0" or wheel <= dec or turn > 0:
+            leading = False
+        if leading:
+            lead = len(turns) + 1
+        turns.append(turn)
+    return draw_hero(buf, x, y, text, font, flash, turns=turns, lead=lead), min(1.0, max(0.0, q / units))
+
+
+# ── the device strip ──
+
+Seg = tuple     # (text, fg) or (text, fg, bold)
+_STRIP_CHOICE = 4   # up to this many devices, every choice of labels is tried; past it, one length for all
+
+
+def _labels_fit(x: int, w: int, starts: list[int], labels: list[list[Seg]]) -> list[int] | None:
+    """Where each label goes, or ``None`` if they do not all fit in ``w`` cells from ``x``.
+
+    A label starts under its segment, or two cells after the label before it when that one is
+    in the way; the last of several ends at the strip's right edge when it can.
+    """
+    out, free = [], x
+    last = len(labels) - 1
+    for i, (sx, segs) in enumerate(zip(starts, labels)):
+        size = sum(cell_len(s[0]) for s in segs)
+        lx = max(free, sx)
+        if i == last and i > 0:
+            lx = max(free, x + w - size)
+        if lx + size > x + w:
+            return None
+        out.append(lx)
+        free = lx + size + 2
+    return out
+
+
+def _strip_labels(x: int, w: int, starts: tuple[int, ...], variants: list[list[list[Seg]]]) -> tuple[list, list[int]]:
+    """The label to write for each device, and where: every device's fullest if they fit, else the
+    choice that shortens the fewest, the first devices last. Where even the shortest do not all
+    fit, the devices there is no room for go without a label."""
+    if len(variants) <= _STRIP_CHOICE:
+        ranges = [range(len(v)) for v in variants]
+        for pick in sorted(product(*ranges), key=lambda c: (sum(c), c)):
+            labels = [v[k] for v, k in zip(variants, pick)]
+            at = _labels_fit(x, w, list(starts), labels)
+            if at is not None:
+                return labels, at
+    else:
+        for k in range(max(map(len, variants))):
+            labels = [v[min(k, len(v) - 1)] for v in variants]
+            at = _labels_fit(x, w, list(starts), labels)
+            if at is not None:
+                return labels, at
+    labels, at, free = [], [], x
+    for sx, v in zip(starts, variants):
+        segs = v[-1]
+        size = sum(cell_len(s[0]) for s in segs)
+        lx = max(free, sx)
+        fits = lx + size <= x + w
+        labels.append(segs if fits else [])
+        at.append(lx)
+        free = lx + size + 2 if fits else free
+    return labels, at
+
+
+def draw_device_strip(buf: Buffer, x: int, y: int, w: int, parts: Sequence[dict], frac: float = 1.0) -> int:
+    """The device strip: one bar ``w`` cells wide at (x, y) and the devices' names under it; returns the rows used (2).
+
+    ``parts`` are the devices in order, this machine first, each a dict:
+
+    - ``id``: a click on the segment or its label answers ``device:ID``
+    - ``amount``: its tokens; the segments share the bar by these, a cell apart, none under one cell
+    - ``colour``: the segment's
+    - ``labels``: what to write under it, as lists of segments ``(text, fg[, bold])``, the fullest
+      first. Every device gets its fullest if they all fit; else as few as possible get a shorter
+      one, the first devices last; and where even the shortest do not fit, the devices there is
+      no room for go without a label.
+
+    ``frac`` is how much of the number above is counted so far (``draw_odometer``): the bar is lit
+    that far from the left, in half cells, and a device's label comes up as its segment starts
+    to fill. Both rows are claimed. Parts with no amount get no segment.
+    """
+    parts = [p for p in parts if (p.get("amount") or 0) > 0]
+    n = len(parts)
+    if not n or w < 2 * n - 1:
+        return 0
+    total = sum(p["amount"] for p in parts)
+    bw = w - (n - 1)
+    lit_to = min(1.0, max(0.0, frac)) * bw * 2
+    acc = 0.0
+    starts, widths, lits = [], [], []
+    for i, p in enumerate(parts):
+        a0 = int(acc / total * bw + 0.5)
+        acc += p["amount"]
+        a1 = int(acc / total * bw + 0.5)
+        sx, sw = x + a0 + i, max(1, a1 - a0)
+        sw = min(sw, x + w - sx)
+        lit = min(sw * 2.0, max(0.0, lit_to - a0 * 2))
+        full = int(lit + 0.5)
+        for c in range(sw):
+            v = min(2, max(0, full - c * 2))
+            buf.set(sx + c, y, "▖" if v == 1 else "▄", p["colour"] if v else C["bg2"])
+        buf.hit(sx, y, sw, 2, f"device:{p['id']}")
+        starts.append(sx)
+        widths.append(sw)
+        lits.append(lit)
+    labels, at = _strip_labels(x, w, tuple(starts), [p["labels"] for p in parts])
+    for lx, segs, lit in zip(at, labels, lits):
+        ex = lx
+        for seg in segs:
+            ex = buf.put(ex, y + 1, seg[0], seg[1], bold=len(seg) > 2 and bool(seg[2]))
+        buf.fade(lx, y + 1, ex - lx, 1, min(1.0, lit / 6))
+    buf.claim(x - 1, y, w + 2, 2)
+    return 2
 
 
 # ── the one motion: a changed digit brightens ──

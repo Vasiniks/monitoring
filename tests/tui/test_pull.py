@@ -293,8 +293,10 @@ async def test_with_its_own_serve_running_the_app_pulls_no_rows_and_still_shows_
         rows = canvas.text_dump().split("\n")
         assert not pulls.calls and app._pull_store is None                  # the rows are serve's to pull
         assert [urlsplit(r.full_url).path for r in reqs] == ["/v1/hello", "/v1/pull"]
-        assert "2 live" in rows[0] and any(r.rstrip().endswith("win-desk · claude") for r in rows)
-        assert any(r.rstrip().endswith("win-desk · codex") for r in rows) and "Peer at work" in canvas.text_dump()
+        side = [r[136:178].rstrip() for r in rows]                          # r7: under their device's line
+        assert "2 live" in rows[0] and any(r.startswith("win-desk · ") and r.endswith("2 running") for r in side)
+        assert any(r.endswith(" claude") for r in side) and any(r.endswith(" codex") for r in side)
+        assert "Peer at work" in canvas.text_dump()
         assert {f.uid for f in app.world.fish if f.live} == {"deva/claude:s1", "deva/codex:new"}   # and they are fish
 
         there = there[:1]                                                   # one ended there
@@ -366,9 +368,10 @@ async def test_peers_live_sessions_are_in_the_panel_and_in_the_water(tmp_path, m
         await settle(app, pilot)
         canvas = app.query_one(Canvas)
         rows = canvas.text_dump().split("\n")
-        assert "2 live" in rows[0]
-        assert any("payments" in r and r.rstrip().endswith("win-desk · claude") for r in rows)
-        assert any(r.rstrip().endswith("win-desk · codex") for r in rows) and "Peer at work" in canvas.text_dump()
+        side = [r[136:178].rstrip() for r in rows]                          # r7: under their device's line, which says
+        assert "2 live" in rows[0] and any(r.startswith("win-desk · pulled ") for r in side)   # what the pull brought
+        assert any("payments" in r and r.endswith(" claude") for r in side)
+        assert any(r.endswith(" codex") for r in side) and "Peer at work" in canvas.text_dump()
         assert {s["uid"]: s["device_name"] for s in app.vm.live} == {"deva/claude:s1": "win-desk", "deva/codex:new": "win-desk"}
         assert all(s[k] is None for s in app.vm.live if s["uid"] == "deva/claude:s1" for k in PRIVATE_FIELDS)
         assert "a prompt that stays there" not in canvas.text_dump() and "/home/someone" not in canvas.text_dump()
@@ -462,7 +465,7 @@ async def test_a_pull_from_a_device_end_to_end(tmp_path, monkeypatch):
         await settle(app, pilot)
         text_ = app.query_one(Canvas).text_dump()
         assert app.toast == "pulled 1 device" and total(app.store) == 900
-        assert "1 live" in text_.split("\n")[0] and "win-desk · claude" in text_ and "Peer at work" in text_
+        assert "1 live" in text_.split("\n")[0] and "win-desk · " in text_ and "Peer at work" in text_
         assert [s["uid"] for s in app.vm.live] == ["deva/claude:s1"] and "secret" not in text_
         assert {f.uid for f in app.world.fish if f.live} == {"deva/claude:s1"}
     assert reqs and all(r.get_header("Authorization") == f"Bearer {KEY}" and KEY not in r.full_url for r in reqs)
