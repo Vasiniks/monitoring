@@ -130,7 +130,7 @@ def pull_linked(store: Callable[[], Store], device_id: str) -> Pulled:
     synced = {r[0] for r in into.conn.execute("SELECT id FROM devices WHERE state='synced'")}
     live = {pid: found for pid, found in puller.peer_live().items() if pid in rows and found}
     return Pulled("pulled", len(rows), len(synced & set(rows)), sum(rows.values()), live,
-                  {pid: n for pid, n in gained.items() if n > 0})
+                  {pid: max(0, n) for pid, n in gained.items() if pid in synced})
 
 
 class AgentMon(App):

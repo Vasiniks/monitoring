@@ -16,9 +16,10 @@ from .palette import HARNESS
 SYNC_FRESH_S = 600
 PULL_LOG_MAX = 20       # the pull events a view model carries
 FRESH_PULL_S = 120      # a pull this recent still reads "pulled Ns ago"
-QUOTA_WINDOW_S = {"daily": 86400, "day": 86400, "weekly": 7 * 86400, "week": 7 * 86400, "monthly": 30 * 86400,
-                  "month": 30 * 86400}
-_HOURS = re.compile(r"(\d+)\s*h")
+QUOTA_WINDOW_S = {"daily": 86400, "day": 86400, "1d": 86400, "weekly": 7 * 86400, "week": 7 * 86400,
+                  "seven_day": 7 * 86400, "7d": 7 * 86400, "monthly": 30 * 86400, "month": 30 * 86400,
+                  "30d": 30 * 86400}
+_HOURS = re.compile(r"(\d+)\s*h(?:ours?)?(?:\s|$)")
 SESSIONS_LISTED = 1000  # the most sessions a view model carries; the count beside the list is of all of them
 # What a session never takes to another device. A row from one that has them all the same loses them here.
 PRIVATE_FIELDS = ("first_prompt", "path", "resume", "extra")
@@ -140,7 +141,7 @@ def _state_text(d: dict, now: float) -> str:
 def _device_tokens(q: Query, f, now: float) -> dict[str, tuple[int, int]]:
     """Per device id: (today, all time) tokens under the filters other than the range and the devices."""
     w, p = q._usage_where(replace(f, since=None, until=None, devices=None))
-    today = hour_of(datetime.combine(datetime.fromtimestamp(now).date(), datetime.min.time()).timestamp() - 3600)
+    today = datetime.combine(datetime.fromtimestamp(now).date(), datetime.min.time()).timestamp()   # hours start here
     return {r[0]: (int(r[1] or 0), int(r[2] or 0)) for r in q.conn.execute(
         f"SELECT u.device, sum(CASE WHEN u.hour >= ? THEN {TOKENS_SQL} ELSE 0 END), sum({TOKENS_SQL}) "
         f"FROM usage u WHERE {w} GROUP BY u.device", [today] + p)}
@@ -168,15 +169,17 @@ def _device_rows(q: Query, f, devices: list[dict], matrix: list, now: float) -> 
 
 
 def _window_seconds(name: str) -> int | None:
-    n = (name or "").lower()
-    m = _HOURS.search(n)
+    """The length of a quota window from its name (`5h window`, `weekly`, `seven_day`); None if unknown."""
+    n = (name or "").lower().strip()
+    m = _HOURS.match(n)
     if m:
         return int(m.group(1)) * 3600
-    return next((v for k, v in QUOTA_WINDOW_S.items() if k in n), None)
+    return QUOTA_WINDOW_S.get(n) or QUOTA_WINDOW_S.get(re.split(r"\s+", n)[0])
 
 
 def _here_frac(q: Query, key: str, bucket: dict, now: float) -> float | None:
-    """The share of the quota's window that this machine used: its tokens over every device's. A window
+    """The share of the quota's window that this machine used: its tokens over every device's. It estimates
+    from the linked devices only, so usage on unlinked devices is spread across the dim part. A window
     with no tokens at all is all elsewhere; one of unknown length gives None."""
     span = _window_seconds(str(bucket.get("name", "")))
     if span is None:

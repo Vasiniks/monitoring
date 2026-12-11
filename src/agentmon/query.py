@@ -608,7 +608,7 @@ def _self_ids(store) -> tuple[str, ...]:
     return ("", own) if own else ("",)
 
 
-def _range_filters(store, start, end, harness, filters, this_name=None):
+def _range_filters(store, start, end, harness, filters):
     base = filters or Filters(range="all")
     f = replace(base, since=start, until=end, devices=None,
                 harnesses=frozenset({harness}) if harness else base.harnesses)

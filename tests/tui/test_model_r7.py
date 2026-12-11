@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from agentmon.demo import build_demo_store
 from agentmon.query import Filters, Query
 from agentmon.store import Store, hour_of
-from agentmon.tui.model import PULL_LOG_MAX, LiveTracker, PullEvent, build_view_model, pull_log, record_pulls, _state_text
+from agentmon.tui.model import PULL_LOG_MAX, _window_seconds, LiveTracker, PullEvent, build_view_model, pull_log, record_pulls, _state_text
 from agentmon.tui.app import Pulled, _device_tokens
 
 NOW = time.time()
@@ -130,3 +130,20 @@ def test_the_log_keeps_the_last_twenty():
         record_pulls(log, {"deva": i}, float(i))
     assert [e.token_delta for e in log] == list(range(5, 25))
     assert Pulled("pulled").tokens == {}
+
+
+def test_today_starts_at_midnight(tmp_path):
+    from datetime import datetime
+    mid = datetime.combine(datetime.fromtimestamp(time.time()).date(), datetime.min.time()).timestamp()
+    a = Store(tmp_path / "t.sqlite", device_id="devmini")
+    usage(a, "claude:y", "claude:work", 7, hour_of(mid - 1800) if hour_of(mid - 1800) < mid else mid - 1800)
+    usage(a, "claude:t", "claude:work", 100, mid + 1800)
+    a.commit()
+    vm = vm_of(a)
+    assert vm.devices[0]["totals"]["today"] == 100 and vm.devices[0]["totals"]["all"] == 107
+
+
+def test_window_names_are_not_matched_by_substring():
+    assert [_window_seconds(n) for n in ("5h window", "weekly", "seven_day", "daily", "day", "monthly")] == [
+        5 * 3600, 7 * 86400, 7 * 86400, 86400, 86400, 30 * 86400]
+    assert _window_seconds("birthday") is None and _window_seconds("mystery") is None and _window_seconds("") is None
