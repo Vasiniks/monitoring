@@ -1,11 +1,13 @@
 # agentmon
 
-**One dashboard for every AI coding agent you run, across every account.**
+**One dashboard for every AI coding agent you run, across every account and device.**
 A fullscreen, colorful, mouse-clickable terminal UI that reads the local logs of
 Claude Code, OpenCode, Codex, Muse, Gemini CLI, Qwen Code and Antigravity and
 shows sessions, tokens, cost, models, projects, quotas and what's running right now.
 
-![Overview](docs/screenshots/overview.png)
+![Dashboard](docs/screenshots/dashboard.png)
+
+All screenshots show `mntr --demo`: the data is made up.
 
 ## Install (one line)
 
@@ -58,25 +60,51 @@ and uv stays installed.
 
 | Tab | |
 |---|---|
-| **① Overview** | KPI tiles with 14-day sparklines, activity over time stacked by harness (hover for a breakdown, click a bar to zoom into that day), a weekday × hour heatmap, top models / accounts / projects (click any row to filter) |
-| **② Sessions** | every session from every harness in one sortable table (click headers), live sessions marked; enter/click opens details: token breakdown, models used, hourly activity, first prompt, the exact **resume command** (press `y` to copy) |
-| **③ Accounts** | one card per account: plan, sessions, tokens, cost, 30-day sparkline, last-5-hours load, and **quota meters** with reset times (Codex rate limits, Antigravity per-account quotas). Click to filter, `e` to give it a name |
-| **④ Models / ⑤ Projects** | ranked tables with share bars; click a row to filter everything to it |
-| **⑥ Live** | sessions that are running right now (Claude Code processes, recently written OpenCode/Codex/Muse sessions) |
+| **1 dashboard** | the all-time total in big digits, a ring with each harness's share, a year of activity as a calendar (arrow keys pick a day, enter opens its sessions), the top models' tokens per day or per hour, and a side panel with the live sessions, the quotas and the linked devices |
+| **2 sessions** | every session from every harness and device in one list, newest first, live ones marked. Enter opens the details: tokens, models, activity and the exact **resume command** (`y` copies it). `/` searches |
+| **3 accounts** | your accounts, each with its plan, tokens, tokens per day and **quota meters**. Enter filters to an account, `e` gives it a name |
+| **4 devices** | this device and the linked ones: state, last pull, tokens, and tokens per day by device. Enter filters to a device, `p` pulls now |
+| **5 models** | models ranked by tokens, with cost at list prices. Enter filters to a model |
+| **6 projects** | projects sized by their tokens, with the last week's trend. Enter filters to a project |
 
-The left sidebar filters everything at once: time range (24h / 7d / 30d / 90d / all),
-metric (tokens / cost / output / sessions), search, harness, account and model.
+The top bar filters everything at once: harness, metric (tokens / cost / output / sessions)
+and time range (24h / 7d / 30d / 90d / all). A search, a device or a picked row shows up as a
+chip next to it; `c` clears them all.
+
+Each live session is a fish in its harness colour, swimming in the empty part of the screen.
+It grows with the session's tokens and swims faster while the session works.
 
 | | |
 |---|---|
 | ![Sessions](docs/screenshots/sessions.png) | ![Accounts](docs/screenshots/accounts.png) |
-| ![Session detail](docs/screenshots/detail.png) | ![Models](docs/screenshots/models.png) |
+| ![Devices](docs/screenshots/devices.png) | ![Models](docs/screenshots/models.png) |
 
 ### Keys
 
-`1`–`6` tabs · `t` range · `m` metric · `/` search · `c` clear filters · `r` rescan ·
-`e` rename account · `enter` details · `y` copy resume command · `?` help ·
-`ctrl+p` palette (themes, screenshot) · `q` quit. Everything is also clickable.
+| Key | |
+|---|---|
+| `1`–`6` | switch tab |
+| `tab` / `shift+tab` | next / previous tab |
+| `h` / `H` | next / previous harness |
+| `a` | all harnesses |
+| `t` / `T` | next / previous time range |
+| `m` | metric |
+| `d` | model charts: daily / hourly |
+| `v` | next device |
+| `/` | search sessions (enter keeps the search, esc drops it) |
+| `c` | clear filters |
+| `←` `→` | dashboard: move the calendar's day a week back or forward |
+| `↑` `↓` or `k` `j` | dashboard: a day back or forward · other tabs: select a row |
+| `enter` | dashboard: that day's sessions · sessions: details · other tabs: filter to the row |
+| `y` | sessions: copy the resume command |
+| `e` | accounts: rename the account (enter saves, esc cancels) |
+| `p` | pull from linked devices now |
+| `r` | rescan |
+| `?` | help |
+| `esc` | back, one step at a time: details, the picked day, filters, then quit |
+| `q` | quit |
+
+Tabs, filters, days and rows are also clickable.
 
 ## Supported harnesses
 
@@ -103,7 +131,7 @@ Paths are the same on Windows under `%USERPROFILE%`.
 * **Cost:** OpenCode's own recorded cost is used as-is. Claude Code is shown at **API
   list prices** (subscriptions aren't billed per token, so treat it as "what this would
   have cost"). Codex uses approximate OpenAI list prices. Override any price in the config.
-* Nothing leaves your machine. agentmon makes no network calls.
+* Nothing leaves your machine unless you link devices (below). Without a link, agentmon makes no network calls.
 
 ## Linking devices
 
@@ -116,10 +144,21 @@ mntr devices             # list linked devices (e.g. win-desk, mac-mini)
 mntr pull                # pull now (mntr serve also pulls every 30 s)
 mntr unlink win-desk     # forget one device; `mntr unlink` removes the key and all pulled data
 mntr serve --install     # start mntr serve at login (--uninstall to stop)
+mntr serve --wait        # wait for Tailscale to come up instead of exiting
 ```
 
 `mntr link` offers to start `mntr serve` at login. What is shared: session titles, models, project names, branches, token counts and costs,
 read-only and only over your tailnet with the key. Prompts, file paths and account emails never leave the device.
+
+In the dashboard, the Devices tab (`4`) lists the linked devices, `v` filters by device and `p` pulls now.
+
+**Check it on your own devices** (say `mac-mini` and `win-desk`, both signed in to the same Tailscale account):
+
+1. On `mac-mini`: run `mntr link`, answer yes to start at login (or run `mntr serve` in a second terminal), and copy the key it prints.
+2. On `win-desk`: run `mntr link 9pX2kT…` with that key. It should say it found a device and how many rows it pulled.
+3. On either one: `mntr devices` lists both, each with its tokens.
+4. Open `mntr` and press `4`: both devices are listed, and `p` pulls again.
+5. To undo it: `mntr unlink` on each device, then `mntr serve --uninstall`.
 
 ## Configuration
 
@@ -130,12 +169,38 @@ refresh_seconds = 10
 disabled = ["qwen"]                    # skip harnesses
 claude_dirs = ["~/work/.claude"]       # extra Claude config dirs (one per account)
 
+glyphs = "auto"                        # drawing characters, see below
+motion = "full"                        # "still" freezes the water
+device_name = "mac-mini"               # what linked devices call this one (default: its Tailscale host name)
+sync_port = 47100                      # the port `mntr serve` listens on
+
 [labels]                               # or press `e` on an account card
 "claude:0b1c2d3e-…" = "personal max"
 
 [pricing."my-local-model"]             # USD per million tokens
 input = 0.2
 output = 0.8
+```
+
+**`glyphs`** picks the characters the ring, the activity squares and the fish are drawn with.
+`"auto"` uses the finest set your terminal is known to draw; if you see boxes or question marks,
+name a coarser one: `"octant"`, `"sextant"`, `"quadrant"` or `"half"` (finest to coarsest).
+`python3 scripts/glyphcheck.py` prints them all so you can see which ones your terminal shows.
+
+**`motion = "still"`** lets the water settle and then freezes it. Everything else works the same.
+
+Environment variables:
+
+| Variable | |
+|---|---|
+| `AGENTMON_GLYPHS` | a glyph set, as above. Used while `glyphs` is `"auto"` |
+| `AGENTMON_MOTION` | `still` does the same as `motion = "still"` |
+| `AGENTMON_HERO` | how the big number is drawn: `blocks` or `lines` |
+| `AGENTMON_CONFIG_DIR` | where `config.toml` and the account names live |
+| `AGENTMON_CACHE_DIR` | where the index cache lives |
+
+```sh
+AGENTMON_GLYPHS=quadrant AGENTMON_MOTION=still mntr
 ```
 
 ## Development
@@ -147,5 +212,6 @@ uv venv && uv pip install -e '.[dev]'
 ```
 
 Layout: `collectors/` (one per harness, incremental and idempotent) → `store.py`
-(SQLite index) → `query.py` (filters and aggregations) → `tui/` (Textual app, custom
-charts in `charts.py`). Screen mockups live in [`docs/mockups.md`](docs/mockups.md).
+(SQLite index) → `query.py` (filters and aggregations) → `tui/` (a Textual app with one
+`Canvas`; `views/` draws each tab into a buffer of cells, `state.py` handles keys and clicks,
+`water/` is the aquarium). `sync/` links devices over Tailscale.
