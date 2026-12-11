@@ -27,10 +27,11 @@ label could not be saved. It goes away by itself after ``TOAST_SECONDS``. It is 
 it shows with ``motion = "still"`` too.
 
 Linked to other devices (``mntr link``), the app pulls their rows every ``PULL_SECONDS`` and
-when ``p`` is pressed, in a thread with a ``Store`` of its own. It does not pull while this
-device's ``mntr serve`` runs, which pulls into the same index. After a pull the data is read
-again, and the sessions live on the other devices join this device's: in the live panel under
-their device's name, and in the water as fish. The demo pulls nothing.
+when ``p`` is pressed, in a thread with a ``Store`` of its own. While this device's
+``mntr serve`` runs, which pulls into the same index, it leaves the rows to it and asks the
+devices only for their live sessions. After either the data is read again, and the sessions
+live on the other devices join this device's: in the live panel under their device's name, and
+in the water as fish. The demo pulls nothing.
 """
 
 from __future__ import annotations
@@ -49,7 +50,7 @@ from .. import config
 from ..collectors import build, live_sessions, scan_all
 from ..query import Query
 from ..store import Store
-from ..sync import LinkConfig, puller, tailscale
+from ..sync import LinkConfig, puller
 from .calendar import day_span
 from .canvas import Canvas
 from .cells import Buffer
@@ -76,7 +77,7 @@ PULL_SECONDS = 30       # between two pulls from the linked devices, like ``mntr
 class Pulled:
     """What a pull came to. It never holds the key, an address or the text of an error."""
 
-    status: str                 # "pulled", "unlinked" (no key), "serve" (mntr serve pulls here) or "failed"
+    status: str                 # "pulled", "unlinked" (no key), "serve" (mntr serve pulls the rows) or "failed"
     devices: int = 0            # the linked devices
     reached: int = 0            # those that answered
     rows: int = 0               # the rows they sent
@@ -98,34 +99,22 @@ class Pulled:
         return f"pulled {self.reached}{of} device{'' if self.devices == 1 else 's'}"
 
 
-def serve_answers(key: str, device_id: str) -> bool:
-    """This device's own ``mntr serve`` runs: it answers a hello on this device's Tailscale address.
-
-    ``mntr serve`` listens there on ``sync_port`` and pulls every 30 s into the same index. The
-    hello is the puller's: the key goes in the ``Authorization`` header, to a Tailscale address
-    only, within 1.5 s, and no failure is raised. An answer under another device id is another
-    index's server: not ours.
-    """
-    ip = tailscale.tailscale_ip()
-    if not ip:
-        return False
-    hello = puller._hello({"ip": ip}, key, puller._open, puller.is_tailnet, config.load().sync_port)
-    return bool(hello) and hello.get("id") == device_id
-
-
 def pull_linked(store: Callable[[], Store], device_id: str) -> Pulled:
     """Pull from the linked devices once, for the device ``device_id``. ``store`` gives the
     ``Store`` to write to, and is asked for it only when there is a pull to do. Run it off the
     UI thread: it waits for Tailscale and the network.
 
-    Not linked, it asks nobody: no Tailscale and no network call.
+    Not linked, it asks nobody: no Tailscale and no network call. While this device's own
+    ``mntr serve`` runs, the rows are left to it, which pulls into the same index, and only the
+    devices' live sessions are asked for: those are kept by the process that asked.
     """
     link = LinkConfig.load()
     key = link.key
     if not key:
         return Pulled("unlinked")
-    if serve_answers(key, device_id):
-        return Pulled("serve")
+    if puller.local_serve_running(key, device_id):
+        live = puller.fetch_peer_live(link, key, device_id=device_id)
+        return Pulled("serve", live={pid: found for pid, found in live.items() if found})
     into = store()
     rows = puller.pull_all(into, link, key)
     synced = {r[0] for r in into.conn.execute("SELECT id FROM devices WHERE state='synced'")}
@@ -288,8 +277,8 @@ class AgentMon(App):
     def _pull_done(self, result: Pulled) -> None:
         """Back on the UI thread. A pull changes the rows, the devices' states and who is live
         there, so the data is read again, as after a scan; so it is while ``mntr serve`` pulls
-        in this app's place. Peers' live sessions are those of this pull only: when it did not
-        happen they are not known, and none is shown."""
+        the rows in this app's place. Peers' live sessions are those just asked for: after a
+        pull that failed, or with no link, they are not known and none is shown."""
         asked, self.pulling, self._pull_asked = self._pull_asked, False, False
         changed = (result.status in ("pulled", "serve") or result.status != self._pull_status
                    or result.live != self.peer_live)

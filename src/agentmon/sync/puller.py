@@ -31,6 +31,7 @@ from .tailscale import tailscale_peers  # noqa: F401 - re-exported
 PAGE_LIMIT = 5000
 PULL_TIMEOUT = 10.0
 HELLO_TIMEOUT = 1.5
+LIVE_TIMEOUT = 3.0           # one peer's live sessions alone
 PEER_BUDGET = 60.0           # overall seconds for one pull_peer
 CHUNK = 64 * 1024
 MAX_RAW = 32 * 1024 * 1024     # bytes on the wire
@@ -38,6 +39,7 @@ MAX_BODY = 64 * 1024 * 1024    # bytes after gunzip
 MAX_PAGES = 1000
 REDISCOVER_SECONDS = 600
 _LIVE_MAX = 500
+_NO_ROWS = 2**62             # a `since` past every rev: that page has the live list and no rows
 
 _TAILNET_V4 = ipaddress.ip_network("100.64.0.0/10")
 _TAILNET_V6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
@@ -357,6 +359,88 @@ def discover(link, key: str, peers=None, opener=None, *, store: Store | None = N
     return found
 
 
+def local_serve_running(key: str, device_id: str | None = None, opener=None, *,
+                        allow: Callable[[str], bool] = is_tailnet, port: int | None = None) -> bool:
+    """True when this device's own ``mntr serve`` answers a hello on its Tailscale address.
+
+    ``mntr serve`` listens there on ``sync_port`` and pulls into this device's index, so another
+    process need not. The hello follows the rules of every hello: the key in the header, to a
+    Tailscale address only, within ``HELLO_TIMEOUT``, and nothing is raised. An answer under
+    another device id is the server of another index, not this one's."""
+    me = device_id or _load_device_id()
+    ip = _ts.tailscale_ip()
+    if not ip:
+        return False
+    h = _hello({"ip": ip}, key, opener or _open, allow, port or config.load().sync_port)
+    return bool(h) and h["id"] == me
+
+
+def _owned(ts, me_user) -> bool:
+    """R57: ``ts``, what Tailscale says NOW about an address, is a node of this user and not one
+    shared in. Unknown (no such node, or no ``Self.UserID``) is no."""
+    return me_user is not None and ts is not None and ts.get("user") == me_user and not ts.get("sharee")
+
+
+def _live_of(peer: dict, key: str, opener, allow, port: int) -> list[dict]:
+    """One peer's live sessions, cleaned (R58); ``[]`` for any fault. No row is read or stored."""
+    ip = peer.get("ip")
+    if not (isinstance(ip, str) and allow(ip)):    # the key never leaves for a non-tailnet address
+        return []
+    try:
+        page = _get_json(_url(ip, peer.get("port") or port, f"/v1/pull?since={_NO_ROWS}&limit=1"), key,
+                         LIVE_TIMEOUT, opener)
+        _check_page(page, peer["id"])
+    except Exception:   # noqa: BLE001 - a peer's fault never reaches the caller; no detail is kept
+        return []
+    return _clean_live(page.get("live"))
+
+
+def fetch_peer_live(link, key: str, peers=None, opener=None, *, allow: Callable[[str], bool] = is_tailnet,
+                    port: int | None = None, self_user=None, device_id: str | None = None) -> dict[str, list[dict]]:
+    """The live part of a pull alone: ``{device_id: [{uid, harness, since}]}`` for every linked device.
+
+    For a process that leaves the rows to ``mntr serve`` and still shows who is at work. It
+    writes nothing to the index and discovers nobody. The key goes where ``pull_all`` would send
+    it and nowhere else: to a linked, not ignored device that Tailscale NOW says is online, of
+    this user and not shared in (R57), at a Tailscale address, with one deadline per request.
+    Every other device, and one that does not answer as itself, has ``[]``. ``peer_live()``
+    gives the same lists afterwards."""
+    opener = opener or _open
+    peers = peers or _ts_peers
+    port = port or config.load().sync_port
+    me_user = (self_user or _ts.tailscale_self_user)()
+    me = device_id or _load_device_id()
+    by_ip = {p["ip"]: p for p in peers()}
+    out: dict[str, list[dict]] = {}
+    ask = []
+    for pid, info in list(link.peers.items()):
+        if pid in link.ignored or not valid_device_id(pid) or pid == me:
+            continue
+        peer = dict(info if isinstance(info, dict) else {}, id=pid)
+        ip = peer.get("ip")
+        ts = by_ip.get(ip) if isinstance(ip, str) else None
+        out[pid] = []
+        if _owned(ts, me_user) and ts.get("online"):
+            ask.append(peer)
+    if ask:
+        # As in discover: each request has its own deadline, and as_completed bounds them all.
+        ex = ThreadPoolExecutor(8)
+        futs = {ex.submit(_live_of, p, key, opener, allow, port): p["id"] for p in ask}
+        try:
+            for fu in as_completed(futs, timeout=LIVE_TIMEOUT + 2):
+                try:
+                    out[futs[fu]] = fu.result()
+                except Exception:  # noqa: BLE001
+                    pass
+        except TimeoutError:
+            pass
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
+    for pid, rows in out.items():
+        _set_live(pid, rows)
+    return out
+
+
 def _save_if_still_linked(link, key: str) -> None:
     """Merge discovered peers into link.json only while it still holds this key: a concurrent
     `mntr unlink` (or a new key) must not be undone by a puller that started earlier."""
@@ -389,7 +473,7 @@ def pull_all(store: Store, link, key: str, peers=None, opener=None, *,
         # user and is not shared in. link.json can be stale or hand-edited, so it is not trusted.
         # If Tailscale cannot be queried (no peers or no Self.UserID) nobody is pulled.
         ts = by_ip.get(peer.get("ip"))
-        if me_user is None or not by_ip or ts is None or ts.get("user") != me_user or ts.get("sharee"):
+        if not _owned(ts, me_user):
             if valid_device_id(pid) and pid != store.device_id:
                 _set_device(store, pid, state="unreachable")
                 _set_live(pid, [])

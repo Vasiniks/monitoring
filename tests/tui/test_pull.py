@@ -21,7 +21,7 @@ import agentmon.tui.app as appmod
 from agentmon.query import Filters, Query
 from agentmon.store import Store
 from agentmon.sync import LinkConfig
-from agentmon.tui.app import AgentMon, Pulled, pull_linked, serve_answers
+from agentmon.tui.app import AgentMon, Pulled, pull_linked
 from agentmon.tui.canvas import Canvas
 from agentmon.tui.cells import Buffer
 from agentmon.tui.model import PRIVATE_FIELDS, LiveTracker, build_view_model, peer_live_map
@@ -73,6 +73,26 @@ def tailnet(monkeypatch, opener=None, peers=(), me=ME) -> None:
     monkeypatch.setattr(pl, "tailscale_peers", ts.tailscale_peers)
     if opener is not None:
         monkeypatch.setattr(pl, "_open", opener)
+
+
+TS_PEER = {"name": "win-desk", "dns": "win-desk.ts.net", "ip": PEER, "os": "windows", "online": True, "user": 7,
+           "sharee": False}
+
+
+def served(device_id, live, reqs: list):
+    """An opener for a tailnet where this device's ``mntr serve`` answers as ``device_id()`` and
+    the device ``deva`` at ``PEER`` says ``live()`` is at work there."""
+    def opener(req, timeout=None):
+        reqs.append(req)
+        u = urlsplit(req.full_url)
+        if (u.hostname, u.path) == (ME, "/v1/hello"):
+            return Resp(200, json.dumps({"device_id": device_id(), "name": "me", "os": "darwin"}).encode())
+        assert (u.hostname, u.port, u.path) == (PEER, 47100, "/v1/pull")
+        since = int(parse_qs(u.query)["since"][0])
+        page = {"device_id": "deva", "epoch": "e1", "rev": since, "more": False, "sessions": [], "usage": [],
+                "accounts": [], "live": live()}
+        return Resp(200, json.dumps(page).encode())
+    return opener
 
 
 def peer_store(tmp_path, *, tokens: int = 900) -> Store:
@@ -153,36 +173,23 @@ def test_unlinked_asks_nobody(tmp_path, monkeypatch, wire):
     assert not asked and not wire and not pulls.calls and not stores       # no Tailscale, no network, no Store
 
 
-def test_own_serve_answering_stops_the_pull(tmp_path, monkeypatch):
+def test_own_serve_answering_leaves_the_rows_and_asks_for_live(tmp_path, monkeypatch):
     link({"deva": {"name": "win-desk", "ip": PEER}})
-    calls = []
-
-    def opener(req, timeout=None):
-        calls.append((req, timeout))
-        return Resp(200, json.dumps({"device_id": "dev0", "name": "me", "os": "darwin"}).encode())
-
-    tailnet(monkeypatch, opener)
+    reqs = []
+    live = [{"uid": "claude:s1", "harness": "claude", "since": 1.0}]
+    tailnet(monkeypatch, served(lambda: "dev0", lambda: live, reqs), peers=[TS_PEER])
     pulls = Pulls(monkeypatch)
     stores = []
-    assert pull_linked(lambda: stores.append(1), "dev0") == Pulled("serve")
-    assert not pulls.calls and not stores
-    (req, timeout), = calls
-    assert req.full_url == f"http://{ME}:47100/v1/hello" and timeout == pl.HELLO_TIMEOUT
-    assert req.get_header("Authorization") == f"Bearer {KEY}" and KEY not in req.full_url
+    assert pull_linked(lambda: stores.append(1), "dev0") == Pulled("serve", live={"deva": live})
+    assert not pulls.calls and not stores                                   # no pull of rows, no Store opened
+    hello, ask = reqs
+    assert hello.full_url == f"http://{ME}:47100/v1/hello" and ask.full_url.startswith(f"http://{PEER}:47100/v1/pull?since=")
+    assert all(r.get_header("Authorization") == f"Bearer {KEY}" and KEY not in r.full_url for r in reqs)
 
-
-def test_serve_answers_only_for_this_device_on_a_tailscale_address(monkeypatch, wire):
-    hello = lambda did: lambda req, timeout=None: Resp(200, json.dumps({"device_id": did}).encode())  # noqa: E731
-    tailnet(monkeypatch, hello("dev0"))
-    assert serve_answers(KEY, "dev0")
-    assert not serve_answers(KEY, "dev1")                                   # another index's server
-    tailnet(monkeypatch, lambda req, timeout=None: Resp(401, b""))
-    assert not serve_answers(KEY, "dev0")
-    sent = []
-    tailnet(monkeypatch, lambda req, timeout=None: sent.append(req) or hello("dev0")(req), me="192.168.1.20")
-    assert not serve_answers(KEY, "dev0") and not sent                      # the key leaves for the tailnet only
-    monkeypatch.setattr(ts, "tailscale_ip", lambda *a, **k: None)           # Tailscale is off
-    assert not serve_answers(KEY, "dev0") and not sent and not wire
+    reqs.clear()                                                            # a server of another index is not ours
+    tailnet(monkeypatch, served(lambda: "dev1", lambda: live, reqs), peers=[TS_PEER])
+    assert pull_linked(lambda: Store(tmp_path / "b.sqlite", device_id="dev0"), "dev0").status == "pulled"
+    assert len(pulls.calls) == 1
 
 
 def test_a_pull_counts_devices_rows_and_live(tmp_path, monkeypatch):
@@ -271,25 +278,34 @@ async def test_unlinked_app_never_pulls(tmp_path, monkeypatch, wire):
     assert not pulls.calls and not asked and not wire and app._pull_store is None
 
 
-async def test_app_leaves_the_pulling_to_its_own_serve(tmp_path, monkeypatch):
+async def test_with_its_own_serve_running_the_app_pulls_no_rows_and_still_shows_who_is_live(tmp_path, monkeypatch):
     link({"deva": {"name": "win-desk", "ip": PEER}})
     pulls = Pulls(monkeypatch)
     app = new_app(tmp_path)
-    urls = []
-
-    def opener(req, timeout=None):
-        urls.append(req.full_url)
-        return Resp(200, json.dumps({"device_id": app.store.device_id, "name": "me"}).encode())
-
-    tailnet(monkeypatch, opener)
+    a = peer_store(tmp_path)
+    take(Store(app.store.path, device_id=app.store.device_id), a)           # what mntr serve pulled into the index
+    reqs: list = []
+    there = [{"uid": "claude:s1", "harness": "claude", "since": 1.0}, {"uid": "codex:new", "harness": "codex", "since": 2.0}]
+    tailnet(monkeypatch, served(lambda: app.store.device_id, lambda: there, reqs), peers=[TS_PEER])
     async with app.run_test(size=(180, 52)) as pilot:
         await settle(app, pilot)
-        assert urls == [f"http://{ME}:47100/v1/hello"] and not pulls.calls
+        canvas = app.query_one(Canvas)
+        rows = canvas.text_dump().split("\n")
+        assert not pulls.calls and app._pull_store is None                  # the rows are serve's to pull
+        assert [urlsplit(r.full_url).path for r in reqs] == ["/v1/hello", "/v1/pull"]
+        assert "2 live" in rows[0] and any(r.rstrip().endswith("win-desk · claude") for r in rows)
+        assert any(r.rstrip().endswith("win-desk · codex") for r in rows) and "Peer at work" in canvas.text_dump()
+        assert {f.uid for f in app.world.fish if f.live} == {"deva/claude:s1", "deva/codex:new"}   # and they are fish
+
+        there = there[:1]                                                   # one ended there
         await pilot.press("p")
         await settle(app, pilot)
-        assert app.toast == "mntr serve is already pulling" and not pulls.calls
-        assert len(urls) == 2 and KEY not in app.query_one(Canvas).text_dump()
-    assert app._pull_store is None
+        assert app.toast == "mntr serve is already pulling" and not pulls.calls and app._pull_store is None
+        assert [s["uid"] for s in app.vm.live] == ["deva/claude:s1"] and "1 live" in canvas.text_dump().split("\n")[0]
+        assert {f.uid for f in app.world.fish if f.live} == {"deva/claude:s1"}
+        assert KEY not in canvas.text_dump() and PEER not in canvas.text_dump()
+    assert all(r.get_header("Authorization") == f"Bearer {KEY}" and KEY not in r.full_url for r in reqs)
+    assert total(app.store) == 900                                          # nothing was written from here
 
 
 async def test_the_app_pulls_at_the_start_every_interval_and_on_p(tmp_path, monkeypatch):

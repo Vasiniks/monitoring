@@ -361,3 +361,110 @@ def test_stale_link_entry_now_owned_by_another_user_gets_no_key(two_served_store
                  port=peer["port"], self_user=su)
         assert calls == []
     assert pull_all(b, link, KEY, peers=_ts(), allow=ok, port=peer["port"], self_user=lambda: 1)["deva"] > 0
+
+
+# ── the live part alone, and this device's own serve ──
+
+TS_IP = "100.64.0.2"
+
+
+def _live_page(live, device_id="deva"):
+    return json.dumps({"device_id": device_id, "epoch": "e1", "rev": 2**62, "more": False, "sessions": [], "usage": [],
+                       "accounts": [], "live": live}).encode()
+
+
+def test_fetch_peer_live_is_the_live_part_only_and_cleaned():
+    from agentmon.sync.puller import fetch_peer_live, peer_live
+    link = LinkConfig(key=KEY, peers={"deva": {"name": "a", "ip": TS_IP}, "devb": {"name": "b", "ip": "100.64.0.3"}})
+    calls = []
+    live = [{"uid": "claude:s1", "harness": "claude", "since": 1.5, "path": "/home/u/secret", "first_prompt": "p"},
+            {"uid": "x\x1b[31m", "harness": "codex", "since": float("inf")}, "junk", {"uid": 7, "harness": "h"}]
+    out = fetch_peer_live(link, KEY, peers=_ts(ip=TS_IP), opener=fake_opener(200, _live_page(live), calls=calls),
+                          self_user=lambda: 1, device_id="devb0")
+    assert out == {"deva": [{"uid": "claude:s1", "harness": "claude", "since": 1.5}], "devb": []}   # R58; devb is not on the tailnet now
+    assert peer_live()["deva"] == out["deva"] and peer_live()["devb"] == []
+    req, = calls
+    assert req.full_url == f"http://{TS_IP}:47100/v1/pull?since={2**62}&limit=1"                    # past every rev: no rows
+    assert req.get_header("Authorization") == f"Bearer {KEY}" and KEY not in req.full_url
+    # a peer that answers as another device, an error status and garbage are all nobody at work
+    for opener in (fake_opener(200, _live_page(live, "devx")), fake_opener(401, b""), fake_opener(200, b"[1]")):
+        assert fetch_peer_live(link, KEY, peers=_ts(ip=TS_IP), opener=opener, self_user=lambda: 1, device_id="devb0")["deva"] == []
+    assert peer_live()["deva"] == []
+
+
+def test_fetch_peer_live_sends_the_key_only_where_pull_all_would():
+    """R57: a linked, not ignored device that Tailscale now says is online, this user's and not shared in."""
+    from agentmon.sync.puller import fetch_peer_live
+    calls = []
+    opener = fake_opener(200, _live_page([{"uid": "claude:s1", "harness": "claude", "since": 1.5}]), calls=calls)
+    link = LinkConfig(key=KEY, peers={"deva": {"name": "a", "ip": TS_IP}})
+    fetch = partial(fetch_peer_live, link, KEY, opener=opener, device_id="devb0")
+    off = lambda: [{"name": "a", "dns": "", "ip": TS_IP, "os": "linux", "online": False, "user": 1, "sharee": False}]  # noqa: E731
+    for kw in (dict(peers=_ts(user=2, ip=TS_IP), self_user=lambda: 1),          # the address is another user's node now
+               dict(peers=_ts(sharee=True, ip=TS_IP), self_user=lambda: 1),      # shared in from another tailnet
+               dict(peers=lambda: [], self_user=lambda: 1),                      # Tailscale cannot be asked
+               dict(peers=_ts(ip="100.64.0.9"), self_user=lambda: 1),            # not at that address any more
+               dict(peers=_ts(ip=TS_IP), self_user=lambda: None),                # no Self.UserID
+               dict(peers=off, self_user=lambda: 1)):                            # asleep
+        assert fetch(**kw) == {"deva": []} and calls == []
+    # a stored address that is not a Tailscale one never gets the key, whatever Tailscale is said to say
+    lan = LinkConfig(key=KEY, peers={"deva": {"name": "a", "ip": "192.168.1.9"}})
+    assert fetch_peer_live(lan, KEY, peers=_ts(ip="192.168.1.9"), opener=opener, self_user=lambda: 1,
+                           device_id="devb0") == {"deva": []} and calls == []
+    # an unlinked (ignored) device, this device itself and a bad id are not asked and not listed
+    odd = LinkConfig(key=KEY, peers={"deva": {"ip": TS_IP}, "devb0": {"ip": TS_IP}, "bad id": {"ip": TS_IP}}, ignored=["deva"])
+    assert fetch_peer_live(odd, KEY, peers=_ts(ip=TS_IP), opener=opener, self_user=lambda: 1, device_id="devb0") == {}
+    assert calls == []
+    assert fetch(peers=_ts(ip=TS_IP), self_user=lambda: 1) == {"deva": [{"uid": "claude:s1", "harness": "claude", "since": 1.5}]}
+    assert len(calls) == 1
+
+
+def test_fetch_peer_live_writes_nothing_and_one_slow_peer_does_not_hold_the_rest(tmp_path, monkeypatch):
+    import agentmon.sync.puller as pl
+    monkeypatch.setattr(pl, "LIVE_TIMEOUT", 0.3)
+    link = LinkConfig(key=KEY, peers={"deva": {"ip": TS_IP}, "devc": {"ip": "100.64.0.4"}})
+    two = lambda: _ts(ip=TS_IP)() + _ts(ip="100.64.0.4")()  # noqa: E731
+
+    def opener(req, timeout=None):
+        if "100.64.0.4" in req.full_url:
+            time.sleep(5)
+        return Resp(200, _live_page([{"uid": "claude:s1", "harness": "claude", "since": 1.5}]))
+
+    t0 = time.monotonic()
+    out = pl.fetch_peer_live(link, KEY, peers=two, opener=opener, self_user=lambda: 1, device_id="devb0")
+    assert time.monotonic() - t0 < 4 and out == {"deva": [{"uid": "claude:s1", "harness": "claude", "since": 1.5}], "devc": []}
+    assert link.peers == {"deva": {"ip": TS_IP}, "devc": {"ip": "100.64.0.4"}}      # no discovery, nothing saved
+
+
+def test_local_serve_running_is_a_hello_to_this_devices_tailscale_address(monkeypatch):
+    import agentmon.sync.tailscale as ts
+    from agentmon.sync.puller import HELLO_TIMEOUT, local_serve_running
+    calls = []
+    hello = lambda did, status=200: lambda req, timeout=None: calls.append((req, timeout)) or Resp(  # noqa: E731
+        status, json.dumps({"device_id": did}).encode())
+    monkeypatch.setattr(ts, "tailscale_ip", lambda *a, **k: "100.64.0.1")
+    assert local_serve_running(KEY, "dev0", hello("dev0"))
+    (req, timeout), = calls
+    assert req.full_url == "http://100.64.0.1:47100/v1/hello" and timeout == HELLO_TIMEOUT
+    assert req.get_header("Authorization") == f"Bearer {KEY}" and KEY not in req.full_url
+    assert not local_serve_running(KEY, "dev1", hello("dev0"))                  # another index's server
+    assert not local_serve_running(KEY, "dev0", hello("dev0", 401))
+    assert not local_serve_running(KEY, "dev0", fake_opener(200, b"not json"))
+    assert local_serve_running(KEY, "dev0", hello("dev0"), port=5)
+    assert calls[-1][0].full_url == "http://100.64.0.1:5/v1/hello"
+    calls.clear()
+    monkeypatch.setattr(ts, "tailscale_ip", lambda *a, **k: "192.168.1.20")     # the key leaves for the tailnet only
+    assert not local_serve_running(KEY, "dev0", hello("dev0")) and not calls
+    monkeypatch.setattr(ts, "tailscale_ip", lambda *a, **k: None)               # Tailscale is off
+    assert not local_serve_running(KEY, "dev0", hello("dev0")) and not calls
+
+
+def test_fetch_peer_live_from_a_real_server_brings_no_rows(two_served_stores):
+    from agentmon.sync.puller import fetch_peer_live
+    a, b, peer = two_served_stores
+    link = LinkConfig(key=KEY, peers={"deva": {"name": "a", "ip": "127.0.0.1"}})
+    out = fetch_peer_live(link, KEY, peers=_ts(), allow=ok, port=peer["port"], self_user=lambda: 1, device_id="devb")
+    assert out == {"deva": [{"uid": "claude:s1", "harness": "claude", "since": 1.5}]}
+    assert tokens(b) == 0 and state(b, "deva") is None                          # the index is as it was
+    assert fetch_peer_live(link, "wrong-key", peers=_ts(), allow=ok, port=peer["port"], self_user=lambda: 1,
+                           device_id="devb") == {"deva": []}
