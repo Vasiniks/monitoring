@@ -31,9 +31,10 @@ from agentmon.tui.model import PRIVATE_FIELDS, PullEvent, quota_names
 from agentmon.tui.modelchart import draw_model_charts
 from agentmon.tui.motion import OPENING_K, OVERLAY_MS, PULSE_MS, Motion, Roller, unfold
 from agentmon.tui.palette import HARNESS, C, mix
-from agentmon.tui.ring import draw_ring, ring_turns
+from agentmon.tui.ring import draw_ring, pct_str, ring_turns
 from agentmon.tui.side import (ACCOUNT_WIDE, ELSEWHERE, PULL_MS, RING_PX, TABS, device_tones, draw_device_panel,
-                               draw_filter_bar, draw_key_bar, draw_live, draw_quotas, key_items, quota_tones)
+                               draw_filter_bar, draw_key_bar, draw_live, draw_quotas, key_items, quota_color,
+                               quota_tones)
 from agentmon.tui.state import DASHBOARD, UiState, apply_key, opened, pull_began, pulled
 from agentmon.tui.views import dashboard as dashboard_module
 from agentmon.tui.views import draw_screen
@@ -779,8 +780,8 @@ def test_a_bar_with_no_split_among_bars_that_have_one_is_named_in_the_rule():
     assert rows[0].endswith(" ▄ account-wide ──") and "from" not in "\n".join(rows)
     b, rows, _ = quota_text(QUOTAS, here="mac-mini")                     # every bar split: the words alone
     assert rows[0].endswith("─ account-wide ──") and "▄" not in rows[0]
-    b, rows, _ = quota_text([{k: v for k, v in q.items() if k != "colour"} for q in mixed], wide=True)
-    assert rows[0].endswith("─ account-wide ──") and "▄" not in rows[0]  # one device: full colour, nothing to name
+    b, rows, _ = quota_text([{k: v for k, v in q.items() if k != "colour"} for q in mixed])
+    assert rows[0] == "── quotas " + "─" * 32                             # one device: one tone, and no name for a tone
     assert "from" not in "\n".join(rows) and "this machine" not in "\n".join(rows)
     y = next(i for i, row in enumerate(rows) if row.startswith("work"))
     assert {b.get(xx, y).fg for xx in range(2, 44) if b.get(xx, y).ch in "▄▖"} == {C["fg2"], C["bg2"]}
@@ -817,20 +818,77 @@ def test_the_quota_bars_light_the_share_of_the_device_in_scope(vm):
     assert rows["codex plus"]["on"] is False and rows["alex@"]["on"] is True and {r["on"] for r in quota_rows(away)} == {True}
 
 
-def test_quotas_with_one_device_are_one_tone_and_say_account_wide():
+def test_quotas_with_one_device_are_one_tone_and_name_no_tone():
+    """``account-wide`` is the name of the neutral tone a bar has when its split is not known, among bars
+    that are split. With one device no bar is split, so the rule does not say it."""
     plain = [{k: v for k, v in q.items() if k in ("account", "window", "used_pct", "resets_at", "here_frac")} for q in QUOTAS]
-    b, rows, used = quota_text(plain, wide=True)
-    assert rows[0] == "── quotas " + "─" * 16 + " account-wide ──"
+    b, rows, used = quota_text(plain)
+    assert rows[0] == "── quotas " + "─" * 32 and "account-wide" not in "\n".join(rows)
     assert rows[2] == "88%  personal · weekly  resets in 2h" and rows[3] == ""
     assert rows[4].startswith("personal    wk ") or rows[4].startswith("personal    5h ")
     text_ = "\n".join(rows)
     assert "≈" not in text_ and "from " not in text_ and "elsewhere" not in text_ and "this machine" not in text_
     assert "only on other devices" not in text_ and "█" not in text_
     tones = {b.get(x, y).fg for y in range(4, used) for x in range(2, 44) if b.get(x, y).ch in "▄▖"}
-    assert tones <= {C["fg2"], C["warn"], C["over"], C["bg2"]}           # r6's one tone per bar
-    r6, _, _ = quota_text(plain)
-    assert [text(r6, y) for y in range(1, used)] == [text(b, y) for y in range(1, used)]       # but for the rule's note
-    assert "account-wide" not in text(r6, 0)
+    assert tones == {C["fg2"], C["warn"], C["bg2"]}                      # r6's one tone per bar: 12, 34, 61 and 88%
+    assert all(b.get(x, y).fg == quota_color(q["used_pct"]) for y, q in ((4, plain[0]), (5, plain[1]))
+               for x in range(2, 44) if b.get(x, y).ch == "▄" and b.get(x, y).fg != C["bg2"])
+
+
+def test_an_account_used_on_no_device_in_the_range_is_listed_under_none():
+    """Not under ``on mac-mini``: it was not used there. Not under ``only on other devices``: no linked
+    device used it either. It has a group of its own, the last."""
+    idle = quota("idle", "weekly", 40, 0.0, on=None, colour=HARNESS["gemini"])
+    b, rows, used = quota_text([*QUOTAS, idle], here="mac-mini")
+    assert rows[5:] == [
+        "on mac-mini · this machine",
+        "█ personal 5h  " + "▄" * 7 + "▖" + "▄" * 14 + "  34%",
+        "           wk  " + "▄" * 19 + "▖▄▄" + "  88%",
+        "█ work     5h  " + "▄▄▖" + "▄" * 19 + "  12%",
+        "",
+        "only on other devices",
+        "█ api      day " + "▄" * 13 + "▖" + "▄" * 8 + "  61%",
+        "",
+        "not used in this range",
+        "█ idle     wk  " + "▄" * 9 + "▄" * 13 + "  40%",
+    ]
+    assert used == 15 and [y for y in range(24) if b.claimed(2, y)] == list(range(15))
+    assert inks(b, 13, "not used in this range") == {"fg2"} and b.get(2, 14).fg == HARNESS["gemini"]
+    assert {b.get(x, 14).fg for x in range(17, 26)} == {quota_tones(40)[1]}                    # none of it from here: all dim
+    b, rows, used = quota_text([QUOTAS[2], idle], here="mac-mini")                             # two groups, no middle one
+    assert rows[5:] == ["on mac-mini · this machine", "█ work 5h  " + "▄▄▄" + "▄" * 23 + "  12%", "",
+                        "not used in this range", "█ idle wk  " + "▄" * 10 + "▖" + "▄" * 15 + "  40%"] and used == 10
+    b, rows, used = quota_text([idle], here="mac-mini")                                        # that group alone
+    assert rows[5:] == ["not used in this range", "█ idle wk  " + "▄" * 10 + "▖" + "▄" * 15 + "  40%"] and "on mac-mini" not in "\n".join(rows)
+    b, rows, used = quota_text([*QUOTAS, idle], here="mac-mini", max_rows=14)                  # no room for the last group
+    assert used == 14 and rows[10] == "only on other devices" and rows[12:] == ["", "and 1 more"]
+    assert "not used in this range" not in "\n".join(rows)
+    plain, rows, _ = quota_text([{k: v for k, v in q.items() if k != "on"} for q in [*QUOTAS, idle]])   # one device: no groups
+    assert "not used in this range" not in "\n".join(rows)
+
+
+def test_the_dashboard_lists_an_account_with_no_usage_in_the_range_under_no_device(vm):
+    idle = unseen(vm, 0.0, {})                                           # nothing counted for work@acme, on any linked device
+    rows = {r["account"]: r for r in quota_rows(idle)}
+    assert rows["work@acme"]["on"] is None and rows["alex@"]["on"] is True and rows["codex plus"]["on"] is True
+    b = screen(idle)
+    side = [text(b, y, 136, 178).rstrip() for y in range(52)]
+    y = side.index("not used in this range")
+    assert side[y - 1] == "" and side[y + 1].startswith("█ work@acme") and side.index("on macbook · this machine") < y - 2
+    assert "only on other devices" not in side
+    assert not any(r.startswith("█ work@acme") for r in side[:y])        # and nowhere under a device
+    away = copy.copy(idle)                                               # one account on another device only: three groups
+    away.matrix = [m for m in idle.matrix if not (m.account == "codex:plus" and m.is_self)]
+    rows = {r["account"]: r["on"] for r in quota_rows(away)}
+    assert (rows["alex@"], rows["codex plus"], rows["work@acme"]) == (True, False, None)
+    side = [text(screen(away), y, 136, 178).rstrip() for y in range(52)]
+    order = [side.index(head) for head in ("on macbook · this machine", "only on other devices", "not used in this range")]
+    assert order == sorted(order) and side[order[1] + 1].startswith("█ codex plus") and side[order[2] + 1].startswith("█ work@acme")
+    st = UiState(device="win-desk")                                      # with a device in scope: under none of them still
+    scoped = unseen(vm_with(st), 0.0, {})
+    assert {r["account"]: r["on"] for r in quota_rows(scoped, "win-desk")}["work@acme"] is None
+    side = [text(screen(scoped, st), y, 136, 178).rstrip() for y in range(52)]
+    assert side[side.index("not used in this range") + 1].startswith("█ work@acme") and "on win-desk" in side
 
 
 def test_quotas_grow_and_the_headline_counts_up():
@@ -1164,8 +1222,8 @@ def test_the_inspected_day_says_how_it_split_by_device(vm):
     by = vm.device_daily[day]
     b = screen(vm, UiState(day=day))
     line = text(b, 19, 4, 132)
-    shares = [round(by[d["id"]] / sum(by.values()) * 100) for d in vm.devices]
-    assert f"macbook {shares[0]}% · win-desk {shares[1]}% · win-laptop {shares[2]}% ──" in line
+    shares = [pct_str(by[d["id"]] / sum(by.values())) for d in vm.devices]                     # ``<1%`` for a sliver of the day
+    assert f"macbook {shares[0]} · win-desk {shares[1]} · win-laptop {shares[2]} ──" in line
     st = UiState(day=day, device="win-desk")
     assert "macbook" not in text(screen(vm_with(st), st), 19, 4, 132)                           # one device in scope: nothing to split
     assert "macbook" not in text(screen(alone(vm), UiState(day=day)), 19, 4, 132)
@@ -1178,7 +1236,7 @@ def test_one_device_and_no_link_shows_no_empty_groups(vm):
         b = screen(one, UiState(), cols, rows)
         whole = dump(b)
         for word in ("all devices", "all 1 device", "· this machine", "only on other devices", "≈", "elsewhere", "pulled",
-                     "tailnet", "in sync", "v device", "by device"):
+                     "tailnet", "in sync", "v device", "by device", "account-wide", "not used in this range", "from macbook"):
             assert word not in whole, (word, cols, rows)
         assert text(b, 3).strip().startswith("── all time ──") and text(b, 1).startswith("  all   █ claude")
     b = screen(one)
@@ -1188,7 +1246,7 @@ def test_one_device_and_no_link_shows_no_empty_groups(vm):
     side = [text(b, y, 136, 178).rstrip() for y in range(52)]
     assert side[3].startswith("── live ─") and side[5].startswith("█ ")  # the sessions, with no device's line over them
     q = side.index(next(r for r in side if r.startswith("── quotas ─")))
-    assert side[q].endswith(" account-wide ──") and side[q + 2].startswith("88%  work@acme · weekly  resets ")
+    assert side[q] == "── quotas " + "─" * 32 and side[q + 2].startswith("88%  work@acme · weekly  resets ")
     assert side[q + 4].startswith("work@acme   5h ")                     # r6's rows: no swatch, no group
     d = side.index(next(r for r in side if r.startswith("── devices ─")))
     assert side[d] == "── devices " + "─" * 31 and side[d + 2].startswith("█ macbook this machine") and side[d + 2].endswith(
@@ -1205,7 +1263,7 @@ def test_one_device_and_no_link_shows_no_empty_groups(vm):
 
 def test_quota_rows_carry_the_accounts_name_colour_and_where_it_is_used(vm):
     rows = quota_rows(vm)
-    assert {r["account"] for r in rows} == {q["account"] for q in vm.quotas} and all(r["on"] for r in rows)
+    assert {r["account"] for r in rows} == {q["account"] for q in vm.quotas} and all(r["on"] is True for r in rows)
     assert [r["here_frac"] for r in rows] == [q["here_frac"] for q in vm.quotas]
     assert {r["short"] for r in rows} == {"alex@", "work@acme", "gemini free", "codex plus"}
     colours = account_colours(vm.accounts)
@@ -1322,7 +1380,10 @@ def test_details_give_the_range_by_device_then_account(vm):
     assert inks(b, top + 4, "macbook") == {"fg0"}
     x, desk = find(b, top + 4, "█ macbook"), row_of(b, "█ win-desk", 100)
     assert x == 102 and [b.get(x, top + 4).fg, b.get(x, desk).fg] == TONES[:2]                  # the devices' tones,
-    assert b.get(x + 2, top + 5).fg == HARNESS["claude"] and b.get(x + 2, top + 6).fg == account_colours(vm.accounts)["claude:work"]
+    own = sorted((m for m in vm.matrix if m.is_self), key=lambda m: -m.tokens)                  # its accounts', the biggest first:
+    colours = account_colours(vm.accounts)                                                      # which they are follows the clock
+    assert [b.get(x + 2, top + 5).fg, b.get(x + 2, top + 6).fg] == [colours[m.account] for m in own[:2]]
+    assert own[0].account == lead.account and colours["claude:alex"] == HARNESS["claude"] != colours["claude:work"]
     bottom = row_of(b, "╰─")                                             # as tall as its table: the demo's follows the clock
     assert bottom - top >= 20 and text(b, bottom, 28, 152) == "╰" + "─" * 122 + "╯"
     assert {b.get(xx, y).bg for y in range(top, bottom + 1) for xx in range(28, 152)} == {C["bg1"]}

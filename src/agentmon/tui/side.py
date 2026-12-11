@@ -85,6 +85,7 @@ _CHIP_KEEP = 12                             # a chip's label keeps this much whi
 _CHIP_LEAST = 6                             # and this much before the chip itself goes
 
 _NAME_W = 11                                # an account's name in the quota rows
+_GROUPS = {1: "only on other devices", 2: "not used in this range"}     # the quota groups after the device's own
 _WINDOW_MAX = 14                            # the widest the window column gets
 _DEVICE_W = 12                              # a device's name in the device rows, the filter bar and a live session's line
 _DEVICE_STEPS = (0.0, 0.42, 0.68)           # how far each device's tone goes from fg1 toward the ground
@@ -687,7 +688,9 @@ def _live_session(buf: Buffer, x: int, y: int, w: int, s: dict, now: float, *, a
 # ── quotas ──
 
 def quota_color(used_pct: float) -> str:
-    """The colour of a quota bar: plain below 75%, warn from 75%, over from 90%."""
+    """The colour of a quota bar where this device is the only one there is: plain below 75%, warn
+    from 75%, over from 90%. It is r6's one tone, and the same on the dashboard and on the accounts
+    tab (``tabs._quota_bar``). The two tones of a bar that is split by device are ``quota_tones``."""
     return C["over"] if used_pct >= 90 else C["warn"] if used_pct >= 75 else C["fg2"]
 
 
@@ -805,23 +808,24 @@ def _headline(buf: Buffer, x: int, y: int, w: int, hot: dict, pct: str, now: flo
 
 
 def draw_quotas(buf: Buffer, x: int, y: int, w: int, quotas: list[dict], *, harness: str | None = None,
-                now: float | None = None, max_rows: int | None = None, wide: bool = False,
+                now: float | None = None, max_rows: int | None = None,
                 here: str | None = None, this: bool = True, motion: Motion = REST) -> int:
     """The quota windows (``{account, window, used_pct, resets_at}``): a headline, then a bar per window.
 
     The headline is the single highest window: its percentage, account and window, and when
     it resets (left out when the names need the room). Below it the accounts, the fullest
     first, each with one row per window: the account's name on its first row, the window, a
-    bar and the percentage. A bar is fg2 below 75%, warn from 75%, over from 90%. The window
-    column is as wide as its longest name, up to 14 cells, and the bars take what is left.
+    bar and the percentage. A bar is fg2 below 75%, warn from 75%, over from 90% (``quota_color``).
+    The window column is as wide as its longest name, up to 14 cells, and the bars take what is left.
 
-    A quota belongs to its account, not to a machine. ``wide`` says so in the rule:
-    ``account-wide``. ``here`` is the name of the device the bars are split for, given when
-    other devices are linked: this machine's, or (``this`` false) that of another device in
-    scope. The section is then device first (``_quotas_by_device``), with two-tone bars; where a
-    bar there has no split, the rule's ``account-wide`` carries that bar's one tone. Without
-    ``here`` every bar is one full colour and nothing is said of any device: there is nothing
-    to tell this machine's usage from.
+    A quota belongs to its account, not to a machine. ``here`` is the name of the device the
+    bars are split for, given when other devices are linked: this machine's, or (``this``
+    false) that of another device in scope. The section is then device first
+    (``_quotas_by_device``), with two-tone bars, and the rule says ``account-wide``; where a bar
+    there has no split, that word carries the bar's one tone. Without ``here`` this device is
+    the only one: every bar is one colour, the rule says nothing, and nothing is said of any
+    device, as there is nothing to tell this machine's usage from. ``account-wide`` is not said
+    then: it is the name of the tone of a bar with no split among bars that have one.
 
     With no windows the section says so; ``harness`` is the harness filter, to name it.
     ``max_rows`` caps the rows: accounts that do not fit are counted in a last line. With
@@ -831,7 +835,7 @@ def draw_quotas(buf: Buffer, x: int, y: int, w: int, quotas: list[dict], *, harn
     room = _room(max_rows)
     if room < 1:
         return 0
-    note: str | list | None = "account-wide" if wide or here else None
+    note: str | list | None = "account-wide" if here else None
     if here and any(_here(q) is None for q in quotas):  # a bar with no split among bars of two tones: what its tone is
         note = [("▄ ", quota_tones(0)[2]), ("account-wide", C["fg2"])]
     rule(buf, x, y, w, "quotas", note, motion.rule())
@@ -911,9 +915,11 @@ def _quotas_by_device(buf: Buffer, x: int, y: int, w: int, quotas: list[dict], h
 
     The accounts on the device come first, under ``on mac-mini · this machine`` (``on win-desk``
     for another device in scope), then those that are only on other devices (a quota's ``on``
-    is false). An account is its swatch
-    (``colour``) and its short name (``short``) on its first row; its windows follow without an
-    empty row. Accounts that ``room`` rows do not hold are counted in a last line.
+    is false), then those no linked device used in the range (``on`` is ``None``), under
+    ``not used in this range``: such an account is on no device, so it is not listed under one.
+    An account is its swatch (``colour``) and its short name (``short``) on its first row; its
+    windows follow without an empty row. Accounts that ``room`` rows do not hold are counted in
+    a last line.
     """
     _headline(buf, x, y + 2, w, hot, pct, now, flush=True)
     here = truncate(here, _DEVICE_W)
@@ -939,15 +945,19 @@ def _quotas_by_device(buf: Buffer, x: int, y: int, w: int, quotas: list[dict], h
     groups: dict[str, list[dict]] = {}
     for q in quotas:
         groups.setdefault(str(q.get("account") or "–"), []).append(q)
-    accounts = sorted(groups.items(), key=lambda kv: (any(q.get("on") is False for q in kv[1]), -max(map(_used, kv[1]))))
-    away = [any(q.get("on") is False for q in qs) for _, qs in accounts]
+
+    def where(qs: list[dict]) -> int:
+        """The group an account is in: 0 on the device, 1 only on other devices, 2 on none in the range."""
+        return 1 if any(q.get("on") is False for q in qs) else 2 if all(q.get("on", True) is None for q in qs) else 0
+
+    accounts = sorted(groups.items(), key=lambda kv: (where(kv[1]), -max(map(_used, kv[1]))))
+    away = [where(qs) for _, qs in accounts]
 
     def rows_for(k: int) -> int:
         """The rows the first ``k`` accounts take, from the rule: their windows, a line over each group
-        and an empty row between the two, and two rows to count the accounts left out."""
-        heads = (1 if k and not away[0] else 0) + (1 if True in away[:k] else 0)
-        between = 1 if True in away[:k] and not away[0] else 0
-        return (top - y) + sum(len(qs) for _, qs in accounts[:k]) + heads + between + (2 if k < len(accounts) else 0)
+        and an empty row between two groups, and two rows to count the accounts left out."""
+        heads = len(set(away[:k]))
+        return (top - y) + sum(len(qs) for _, qs in accounts[:k]) + heads + max(0, heads - 1) + (2 if k < len(accounts) else 0)
 
     k = next((k for k in range(len(accounts), 0, -1) if rows_for(k) <= room), 0)
     if not k:
@@ -962,11 +972,11 @@ def _quotas_by_device(buf: Buffer, x: int, y: int, w: int, quotas: list[dict], h
     bw = w - (nw + 1 + wc + 1) - 5
     ry, n, group = top, 0, None
     for (name, qs), off in zip(accounts[:k], away):
-        if off != group:                        # a line over each of the two groups
+        if off != group:                        # a line over each group
             ry += 1 if group is not None else 0
             group = off
-            head: list[Seg] = ([("only on other devices", C["fg2"])] if off
-                               else [("on " + here, C["fg1"]), (" · this machine" if this else "", C["fg2"])])
+            head: list[Seg] = ([("on " + here, C["fg1"]), (" · this machine" if this else "", C["fg2"])] if not off
+                               else [(_GROUPS[off], C["fg2"])])
             _segs(buf, x, ry, _clip_segs(head, w))
             buf.fade(x, ry, w, 1, motion.entrance(400 + n * 45, 300))
             ry += 1

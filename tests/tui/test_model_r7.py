@@ -4,7 +4,8 @@ import time
 from collections import deque
 from dataclasses import dataclass
 
-from agentmon.demo import build_demo_store
+from conftest import demo_store, pinned_now
+
 from agentmon.query import Filters, Query
 from agentmon.store import Store, hour_of
 from agentmon.tui.model import PULL_LOG_MAX, _window_seconds, LiveTracker, PullEvent, build_view_model, pull_log, record_pulls, _state_text
@@ -21,8 +22,8 @@ class St:
     search: str = ""
     metric: str = "tokens"
 
-    def filters(self):
-        return Filters.for_range("30d")
+    def filters(self, now=None):
+        return Filters.for_range("30d", now)
 
 
 def usage(store, uid, account, tokens, hour):
@@ -100,10 +101,10 @@ def test_one_device_is_one_entry_with_nothing_elsewhere(tmp_path):
 
 
 def test_demo_matrix_sums_to_the_range_total():
-    store, live = build_demo_store()
+    store, live = demo_store()
     q = Query(store.reader())
-    vm = build_view_model(q, St(), live, LiveTracker(), True)
-    assert sum(m.tokens for m in vm.matrix) == q.kpis(St().filters())["tokens"] == sum(d["totals"]["range"] for d in vm.devices)
+    vm = build_view_model(q, St(), live, LiveTracker(), True, now=pinned_now())
+    assert sum(m.tokens for m in vm.matrix) == q.kpis(St().filters(pinned_now()))["tokens"] == sum(d["totals"]["range"] for d in vm.devices)
     assert vm.matrix[0].is_self and vm.devices[0]["is_self"] and vm.devices[0]["name"] == "macbook"
     assert all(0 <= q["here_frac"] <= 1 for q in vm.quotas)
 

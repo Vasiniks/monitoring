@@ -10,13 +10,13 @@ from dataclasses import replace
 from datetime import date
 
 import pytest
-from conftest import demo_frame_180x52, vm_with
+from conftest import demo_app, demo_frame_180x52, vm_with
 
-from agentmon.tui.app import AgentMon
 from agentmon.tui.canvas import Canvas
 from agentmon.tui.cells import Buffer, rule
 from agentmon.tui.motion import (
     ACCENT_MS,
+    ENTRANCE_MS,
     FILL_MS,
     NUDGE_COLS,
     OPENING_K,
@@ -28,11 +28,12 @@ from agentmon.tui.motion import (
     Roller,
     ease_inout,
     ease_out,
+    in_time,
     progress,
     unfold,
 )
 from agentmon.tui.palette import C, mix
-from agentmon.tui.side import draw_top_bar
+from agentmon.tui.side import draw_quotas, draw_top_bar
 from agentmon.tui.state import UiState, apply_action, apply_key, at_rest, opened, pulled
 from agentmon.tui.views import BODY_TOP, draw_screen, nudge
 from agentmon.tui.views.tabs import HELP_DIM, draw_help
@@ -141,6 +142,62 @@ def test_the_opening_stretches_an_entrance_by_half():
     assert Motion(at_opening, 50.3).entrance(0, 300) < 1.0 and Motion(at_opening, 50.45).entrance(0, 300) == 1.0
     assert Motion(after_switch, 60.3).entrance(0, 300) == 1.0
     assert Motion(at_opening, 50.3).opening(0, 300) == 1.0                              # the opening's own things are not stretched
+
+
+def test_an_entrance_is_over_in_a_second_however_long_its_cascade():
+    """The rows of a cascade start a step apart, and there may be any number of them. The late ones are
+    held to the entrance's end: 1 s after a tab switch, 1.5 s at the opening."""
+    assert ENTRANCE_MS == 1000 and ENTRANCE_MS * OPENING_K == 1500
+    assert [in_time(420 + n * 45, 400) for n in range(8)] == [420, 465, 510, 555, 600, 600, 600, 600]   # the quota bars
+    assert in_time(0, 300) == 0 and in_time(700, 300) == 700 and in_time(701, 300) == 700
+    assert in_time(5000, 300) == 700 and in_time(200, 1000) == 0 and in_time(200, 4000) == 0    # longer than all of it: at once
+    at_opening, after_switch = opened(UiState(), 50.0), apply_key(opened(UiState(), 50.0), "2", {"now": 60.0})[0]
+    for delay in (0, 420, 420 + 5 * 45, 420 + 40 * 45, 10 ** 6):
+        late, m = Motion(at_opening, 51.5), Motion(after_switch, 61.0)
+        assert late.entrance(delay, 400) == 1.0 and not late.busy        # the opening: over at 1.5 s
+        assert m.entrance(delay, 400) == 1.0 and not m.busy              # a tab switch: at 1 s
+        roller = Roller()
+        assert Motion(at_opening, 50.0, roller).roll("n", 88.0, delay, 400) == 0.0
+        end = Motion(at_opening, 51.5, roller)
+        assert end.roll("n", 88.0, delay, 400) == 88.0 and not end.busy  # a number counting up ends with it too
+    m = Motion(at_opening, 51.49)
+    assert m.entrance(10 ** 6, 400) < 1.0 and m.busy                     # held to the end, not brought forward of it
+    assert Motion(at_opening, 50.0 + 1.5 * 0.6).entrance(10 ** 6, 400) == 0.0                   # it starts at 600 ms, stretched
+    early = Motion(at_opening, 50.9)
+    assert early.entrance(420, 400) == progress(50.0, 50.9, 420, 400, k=1.5) and 0 < early.entrance(420, 400) < 1   # the early rows: as they were
+
+
+def test_twelve_quota_windows_grow_within_the_opening():
+    """Six windows ran to 1.57 s: 45 ms a window, times 1.5. Any number of them is over at 1.5 s."""
+    quotas = [{"account": f"account {i // 2}", "window": ("5h window", "weekly")[i % 2], "used_pct": 20 + i * 6,
+               "resets_at": 4000.0, "here_frac": 0.5, "short": f"account {i // 2}", "colour": C["fg1"], "on": True}
+              for i in range(12)]
+    st = opened(UiState(), 50.0)
+    for kw in ({}, {"here": "mac-mini"}):                                # one device, and device first
+        rest = Buffer(46, 40)
+        draw_quotas(rest, 2, 0, 42, quotas, now=0.0, motion=Motion(st, None), **kw)
+        roller, busy = Roller(), {}
+        for ms in (0, 600, 1200, 1490, 1500, 1570):
+            b, m = Buffer(46, 40), Motion(st, 50.0 + ms / 1000, roller)
+            draw_quotas(b, 2, 0, 42, quotas, now=0.0, motion=m, **kw)
+            busy[ms] = m.busy
+        assert busy == {0: True, 600: True, 1200: True, 1490: True, 1500: False, 1570: False}
+        assert [b.get(x, y) for y in range(40) for x in range(46)] == [rest.get(x, y) for y in range(40) for x in range(46)]
+
+
+@pytest.mark.parametrize("cols,rows", ((180, 52), (240, 70), (140, 40), (120, 36)))
+def test_the_opening_is_over_in_a_second_and_a_half_on_every_tab(cols, rows):
+    """``r`` replays the opening on whichever tab is on show. None of them takes longer than the dashboard."""
+    for tab in range(6):
+        st = opened(UiState(tab=tab), 50.0)
+        rest, _ = screen(at_rest(st), None, cols, rows)
+        roller = Roller()
+        busy = {ms: screen(st, 50.0 + ms / 1000, cols, rows, roller)[1].busy for ms in (0, 300, 900)}
+        assert busy == {0: True, 300: True, 900: True}, (tab, cols, rows)
+        b, m = screen(st, 51.5, cols, rows, roller)
+        assert not m.busy and cells(b) == cells(rest), (tab, cols, rows)
+    st = opened(UiState(), 50.0)                                         # the dashboard: under way until just before it
+    assert screen(st, 51.45, cols, rows, Roller())[1].busy == (cols >= 140)
 
 
 def test_a_frame_knows_whether_it_is_still_under_way():
@@ -463,8 +520,8 @@ def test_the_chrome_arrives_at_the_opening():
     bars = [(b.get(x, y), b.claimed(x, y)) for y in (0, 1, 51) for x in range(setting_at(b))]
     assert bars == [(rest.get(x, y), rest.claimed(x, y)) for y in (0, 1, 51) for x in range(setting_at(rest))]
     assert m.busy                                                                       # and the dashboard is still arriving
-    b, m = screen(st, 51.8)
-    assert not m.busy and cells(b) == cells(rest)                                       # 1.8 s: all there, and it stays
+    b, m = screen(st, 51.5)
+    assert not m.busy and cells(b) == cells(rest)                                       # 1.5 s: all there, and it stays
     b, m = screen(st, 5000.0)
     assert not m.busy and cells(b) == cells(rest)
 
@@ -695,7 +752,7 @@ def test_the_surface_passes_behind_the_data():
 async def test_the_motion_timer_stops_when_the_opening_has_ended(monkeypatch):
     monkeypatch.delenv("AGENTMON_MOTION", raising=False)
     steady = Steady(100.0)
-    app = AgentMon(demo=True, mono=steady)
+    app = demo_app(mono=steady)
     async with app.run_test(size=(180, 52)) as pilot:
         await pilot.pause()
         canvas = app.query_one(Canvas)
@@ -716,7 +773,7 @@ async def test_the_motion_timer_stops_when_the_opening_has_ended(monkeypatch):
         steady.t = 101.2                                                                # full
         await frames(pilot)
         assert canvas.ground == ground_colors(52) and app._anim is not None
-        steady.t = 101.8                                                                # the last bar has grown, the last number counted
+        steady.t = 101.5                                                                # the last bar has grown, the last number counted
         await frames(pilot)
         assert app._anim is None and app._water_timer is not None
         rest = Buffer(180, 52)
@@ -730,7 +787,7 @@ async def test_the_motion_timer_stops_when_the_opening_has_ended(monkeypatch):
 async def test_keys_start_and_stop_the_motion_timer(monkeypatch):
     monkeypatch.delenv("AGENTMON_MOTION", raising=False)
     steady = Steady(100.0)
-    app = AgentMon(demo=True, mono=steady)
+    app = demo_app(mono=steady)
     async with app.run_test(size=(180, 52)) as pilot:
         await pilot.pause()
         steady.t = 110.0
@@ -779,7 +836,7 @@ async def test_keys_start_and_stop_the_motion_timer(monkeypatch):
 async def test_M_switches_motion_while_the_app_runs(monkeypatch):
     monkeypatch.delenv("AGENTMON_MOTION", raising=False)
     steady = Steady(100.0)
-    app = AgentMon(demo=True, mono=steady)
+    app = demo_app(mono=steady)
     async with app.run_test(size=(180, 52)) as pilot:
         await pilot.pause()
         canvas = app.query_one(Canvas)
@@ -808,7 +865,7 @@ async def test_M_switches_motion_while_the_app_runs(monkeypatch):
 async def test_still_starts_no_clock_and_no_timer(monkeypatch):
     monkeypatch.setenv("AGENTMON_MOTION", "still")
     steady = Steady(100.0)
-    app = AgentMon(demo=True, mono=steady)
+    app = demo_app(mono=steady)
     async with app.run_test(size=(180, 52)) as pilot:
         await pilot.pause()
         canvas = app.query_one(Canvas)

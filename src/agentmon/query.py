@@ -32,12 +32,13 @@ class Filters:
     metric: str = "tokens"
 
     @classmethod
-    def for_range(cls, r: str, **kw) -> "Filters":
-        since = time.time() - RANGE_SECONDS[r] if r in RANGE_SECONDS else None
+    def for_range(cls, r: str, now: float | None = None, **kw) -> "Filters":
+        """The filters for the range ``r``, counted back from ``now`` (the time it is, when not given)."""
+        since = (time.time() if now is None else now) - RANGE_SECONDS[r] if r in RANGE_SECONDS else None
         return cls(range=r, since=since, until=None, **kw)
 
-    def with_range(self, r: str) -> "Filters":
-        since = time.time() - RANGE_SECONDS[r] if r in RANGE_SECONDS else None
+    def with_range(self, r: str, now: float | None = None) -> "Filters":
+        since = (time.time() if now is None else now) - RANGE_SECONDS[r] if r in RANGE_SECONDS else None
         return replace(self, range=r, since=since, until=None)
 
     def with_day(self, day_start: float) -> "Filters":
@@ -320,7 +321,7 @@ class Query:
         return d
 
     # ---- accounts ---------------------------------------------------------
-    def accounts(self, f: Filters) -> list[dict]:
+    def accounts(self, f: Filters, now: float | None = None) -> list[dict]:
         meta = {r["key"]: dict(r) for r in self.conn.execute("SELECT * FROM accounts")}
         f_no_acct = replace(f, accounts=None)
         w, p = self._usage_where(f_no_acct)
@@ -332,7 +333,7 @@ class Query:
                 p,
             )
         }
-        now = time.time()
+        now = time.time() if now is None else now
         last = {
             r[0]: r[1] for r in self.conn.execute(
                 "SELECT account, max(updated) FROM sessions GROUP BY account"
@@ -539,13 +540,14 @@ class Query:
                 out[r[0] or "unknown"]["trend"][i] += r[2] or 0
         return out
 
-    def devices(self, f: Filters, this_name: str | None = None, this_os: str | None = None) -> list[dict]:
+    def devices(self, f: Filters, this_name: str | None = None, this_os: str | None = None,
+                now: float | None = None) -> list[dict]:
         """This device first, then every row of the devices table. ``tokens`` follows the range."""
         fd = replace(f, devices=None)
         w, p = self._usage_where(fd)
         tot = {r[0]: r[1] or 0 for r in self.conn.execute(
             f"SELECT u.device, sum({TOKENS_SQL}) FROM usage u WHERE {w} GROUP BY u.device", p)}
-        now = time.time()
+        now = time.time() if now is None else now
         today = datetime.fromtimestamp(now).date()
         wd, pd = self._usage_where(replace(fd, since=None, until=None))
         per_day: dict[str, list[float]] = {}
@@ -568,9 +570,9 @@ class Query:
         return out
 
     # ---- live -------------------------------------------------------------
-    def live(self, live: dict[str, dict]) -> list[dict]:
+    def live(self, live: dict[str, dict], now: float | None = None) -> list[dict]:
         out = []
-        now = time.time()
+        now = time.time() if now is None else now
         for uid, info in live.items():
             s = self.session(uid)
             if s is None:

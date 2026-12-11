@@ -10,7 +10,7 @@ from dataclasses import replace
 from datetime import date
 
 import pytest
-from conftest import demo_query, vm_with
+from conftest import demo_app, demo_query, pinned_now, vm_with
 from textual import events
 
 from agentmon import config
@@ -18,7 +18,6 @@ from agentmon.demo import LABELS, DemoLive
 from agentmon.query import Filters, Query, fmt_cost, fmt_tokens
 from agentmon.store import Store
 from agentmon.tui import app as app_module
-from agentmon.tui.app import AgentMon
 from agentmon.tui.canvas import Canvas
 from agentmon.tui.cells import Buffer
 from agentmon.tui.inputline import PASTE_MOST, InputLine
@@ -96,7 +95,7 @@ def test_sessions_search(vm_fixture):
 
 async def test_rename_account_writes_label(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTMON_CONFIG_DIR", str(tmp_path))
-    app = AgentMon(demo=True)
+    app = demo_app()
     async with app.run_test(size=(180, 52)) as pilot:
         await pilot.press("4", "e", "ctrl+u", *"Work", "enter"); await pilot.pause()
         assert "Work" in app.query_one(Canvas).text_dump()
@@ -106,7 +105,7 @@ async def test_rename_account_writes_label(tmp_path, monkeypatch):
 
 async def test_rename_that_cannot_be_saved_gives_a_toast(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTMON_CONFIG_DIR", str(tmp_path))
-    app = AgentMon(demo=True)
+    app = demo_app()
 
     def refuse(self, *args, **kwargs):
         raise PermissionError(13, "Permission denied")
@@ -126,7 +125,7 @@ async def test_rename_that_cannot_be_saved_gives_a_toast(tmp_path, monkeypatch):
 
 async def test_paste_goes_into_the_open_input(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTMON_CONFIG_DIR", str(tmp_path))
-    app = AgentMon(demo=True)
+    app = demo_app()
     async with app.run_test(size=(180, 52)) as pilot:
         await pilot.pause()
         before = app.st
@@ -150,7 +149,7 @@ async def test_paste_goes_into_the_open_input(tmp_path, monkeypatch):
 async def test_y_copies_the_resume_command_and_says_so(tmp_path, monkeypatch):
     monkeypatch.setattr(app_module, "TOAST_SECONDS", 0.3)
     monkeypatch.setenv("AGENTMON_MOTION", "still")                       # a toast is not motion: it still shows
-    app = AgentMon(demo=True)
+    app = demo_app()
     copied = []
     app.copy_to_clipboard = copied.append
     async with app.run_test(size=(180, 52)) as pilot:
@@ -160,7 +159,7 @@ async def test_y_copies_the_resume_command_and_says_so(tmp_path, monkeypatch):
         local = next(i for i, s in enumerate(app.vm.sessions) if not s["device"])
         command = app.vm.sessions[local]["resume"]
         await pilot.press(*["down"] * local, "y")
-        assert copied == [command] and command.startswith("claude --resume demo-")
+        assert copied == [command] and re.match(r"(claude --resume|codex resume|opencode --session|\w+ --resume) demo-\d{5}$", command)
         rows = canvas.text_dump().split("\n")
         note = f"copied: {command}"
         assert rows[48].rstrip().endswith(f"│ {note} │") and rows[47].rstrip().endswith("╮")
@@ -176,7 +175,7 @@ async def test_y_copies_the_resume_command_and_says_so(tmp_path, monkeypatch):
 
 
 async def test_y_on_a_peer_session_copies_nothing(tmp_path):
-    app = AgentMon(demo=True)
+    app = demo_app()
     copied = []
     app.copy_to_clipboard = copied.append
     async with app.run_test(size=(180, 52)) as pilot:
@@ -213,7 +212,7 @@ def test_peer_session_detail_has_no_resume_and_no_path(vm_fixture):
 
 def test_view_model_counts_sessions_with_and_without_the_search(vm_fixture):
     q, _ = demo_query()
-    assert vm_fixture.sessions_matched == vm_fixture.sessions_total == q.session_count(UiState().filters())
+    assert vm_fixture.sessions_matched == vm_fixture.sessions_total == q.session_count(UiState().filters(pinned_now()))
     assert vm_fixture.sessions_matched >= len(vm_fixture.sessions) > 100 and vm_fixture.detail is None
     project = vm_fixture.sessions[0]["project"]
     for st in (UiState(search="websocket"), UiState(chips=(("project", project),)),
@@ -250,11 +249,11 @@ def test_search_is_on_the_listed_title_project_model_branch_and_id(tmp_path):
 
 def test_account_totals_ignore_the_range(vm_fixture):
     q, _ = demo_query()
-    totals = q.account_totals(Filters.for_range("24h"))
+    totals = q.account_totals(Filters.for_range("24h", pinned_now()))
     assert totals == q.account_totals(Filters.for_range("all")) and sum(totals.values()) == vm_fixture.alltime["tokens"]
     for a in vm_fixture.accounts:
         assert a["alltime"] == totals.get(a["key"], 0) >= a["tokens"]
-    one = q.account_totals(Filters.for_range("30d", devices=frozenset({"win-desk"}), accounts=frozenset({"x"})))
+    one = q.account_totals(Filters.for_range("30d", pinned_now(), devices=frozenset({"win-desk"}), accounts=frozenset({"x"})))
     assert 0 < sum(one.values()) < sum(totals.values())                  # the device counts, the account chip does not
 
 
@@ -280,7 +279,7 @@ def test_details_come_with_the_view_model(vm_fixture):
     assert d["device_name"] == "macbook" and d["live"] is None
     assert d["account_label"] in {a["label"] for a in vm_fixture.accounts}
     live = vm_with(UiState(tab=1, detail=vm_fixture.live[0]["uid"])).detail
-    assert live["live"]["harness"] == "claude"
+    assert live["uid"] == vm_fixture.live[0]["uid"] and live["live"]["harness"] == vm_fixture.live[0]["harness"]
     assert vm_with(UiState(tab=1, detail="claude:no-such-session")).detail is None
 
 
@@ -670,14 +669,17 @@ def test_accounts_are_a_card_per_device_and_a_table(vm_fixture):
         assert (b.get(x + 23, 5).fg, b.get(x + 23, 5).bold, b.get(x + 25, 5).fg) == (C["fg0"], True, C["fg2"])
         assert cell[11][19:].rstrip() == ("3 running · this machine" if d["is_self"] else f"nothing running · {d['state_text']}")
         # its accounts in the range, the biggest first, each with its quota windows under it
-        assert cell[13].startswith(f"accounts on {d['name']} · 4 of 6") and cell[13].endswith("last 30 days")
+        assert len(own) > 4                                              # how many it used in the range follows the clock
+        assert cell[13].startswith(f"accounts on {d['name']} · 4 of {len(own)} ") and cell[13].endswith("last 30 days")
         for j, a in enumerate(own[:4]):
             y, entry = 15 + 3 * j, book[a["key"]]
             assert b.get(x, y).fg == b.get(x + 1, y).fg == entry["color"] and cell[y][:2] == "██"
             assert cell[y][3:13].rstrip() in (entry["name"], entry["name"][:8] + "…") and cell[y][13:28].rstrip() == entry["sub"]
             assert cell[y][43:50].strip() == fmt_tokens(a["tokens"]) and cell[y][50:].strip() == f"{round(a['tokens'] / in_range * 100)}%"
             bar = [b.get(i, y) for i in range(x + 29, x + 43)]
-            assert {c.fg for c in bar} == {entry["color"], C["bg2"]} if j else {c.fg for c in bar} == {entry["color"]}
+            lit = sum(c.fg == entry["color"] for c in bar)               # its bar against the device's biggest: full for that one
+            assert {c.fg for c in bar} <= {entry["color"], C["bg2"]} and (j or lit == 14)
+            assert abs(lit - a["tokens"] / own[0]["tokens"] * 14) <= 1
             quotas = MOCKUP_ACCOUNTS[entry["label"]][2]
             if isinstance(quotas, str):
                 assert cell[y + 1].strip() == {"none · billed per token": "no quota · billed per token",
@@ -713,7 +715,7 @@ def test_accounts_are_a_card_per_device_and_a_table(vm_fixture):
         assert row[3:5] == "██" and b.get(3, y).fg == entry["color"] and row[6:16].rstrip() in (entry["name"], entry["name"][:8] + "…")
         assert row[16:33].rstrip() == entry["sub"] and b.get(16, y).fg == C["fg2"]
         cells = [by.get((a["key"], d["id"]), 0) for d in vm_fixture.devices]
-        assert [row[81:93].strip(), row[93:105].strip(), row[105:117].strip()] == [fmt_tokens(v) for v in cells]
+        assert [row[81:93].strip(), row[93:105].strip(), row[105:117].strip()] == [fmt_tokens(v) if v else "–" for v in cells]
         assert row[117:132].strip() == fmt_tokens(sum(cells)) and (b.get(131, y).fg, b.get(131, y).bold) == (C["fg0"], True)
         stack = [b.get(x, y).fg for x in range(33, 77) if b.get(x, y).ch != " "]     # one bar, a part per device
         assert stack and set(stack) <= {C["fg1"], mix(C["fg1"], C["bg0"], 0.42), mix(C["fg1"], C["bg0"], 0.68)}
@@ -743,7 +745,9 @@ def test_selected_account_is_marked_in_the_table_and_on_the_cards(vm_fixture):
              for i in range(len(name)) if y not in (35, 37)}
     days = {(x + 51 + i, 33) for x in CARDS for i in range(5)}                       # ``today`` under each card's days
     assert named and accent == named | days                                           # its name on every card it is on, and its row
-    assert len({y for _, y in named}) >= 3
+    key = vm_fixture.accounts[1]["key"]                                               # which cards list it follows the clock
+    cards = sum(key in [a["key"] for a in d["accounts"][:4]] for d in vm_fixture.devices)
+    assert len(named) == len(name) * (cards + 1) and {y for _, y in named} >= {39}
     hues = set(HARNESS.values())
     book = account_book(vm_fixture)
     inks = {c["color"] for c in book.values()}
@@ -905,7 +909,8 @@ def test_help_is_the_mockups_box_with_every_key(vm_fixture):
     titles = [(y, inside[y].strip()) for y in range(28, 44) if b.get(52, y).fg == C["fg2"] and inside[y].strip()]
     assert titles == [(28, "devices first"), (33, "colour"), (37, "the water"), (41, "motion")]
     assert inside[29].strip() == "Every total is the sum of its devices, this machine first. A quota is"
-    assert inside[31].strip() == "can be far more than one device used. Each bar lights its own device's part."
+    assert inside[30].strip() == "account-wide: it counts every device on the account, linked or not. Each"
+    assert inside[31].strip() == "bar lights its own device's part, and turns yellow from 75%, red from 90%."   # the quota colours, in the box as it was
     assert inside[35].strip() == "harness. Devices are steps of grey. The accent marks what is selected."
     assert inside[39].strip() == "the live tokens per minute."
     assert inside[43].strip() == "device lights up. With motion still, every change is simply there."
@@ -1114,7 +1119,7 @@ def test_a_tab_draws_only_in_its_body(vm_fixture):
 # ── the app ──
 
 async def test_enter_opens_details_arrows_move_them_and_esc_closes_one_layer_at_a_time(tmp_path):
-    app = AgentMon(demo=True)
+    app = demo_app()
     async with app.run_test(size=(180, 52)) as pilot:
         await pilot.pause()
         canvas = app.query_one(Canvas)
@@ -1157,7 +1162,7 @@ async def test_enter_opens_details_arrows_move_them_and_esc_closes_one_layer_at_
 
 
 async def test_details_close_when_their_session_leaves_the_list(tmp_path):
-    app = AgentMon(demo=True)
+    app = demo_app()
     async with app.run_test(size=(180, 52)) as pilot:
         await pilot.pause()
         await pilot.press("2")
@@ -1180,7 +1185,7 @@ async def test_details_close_when_their_session_leaves_the_list(tmp_path):
 
 
 async def test_help_opens_from_any_tab_and_takes_the_keys(tmp_path):
-    app = AgentMon(demo=True)
+    app = demo_app()
     async with app.run_test(size=(180, 52)) as pilot:
         await pilot.pause()
         canvas = app.query_one(Canvas)
@@ -1201,7 +1206,7 @@ async def test_help_opens_from_any_tab_and_takes_the_keys(tmp_path):
 
 
 async def test_clicks_select_a_session_and_an_account(tmp_path):
-    app = AgentMon(demo=True)
+    app = demo_app()
     async with app.run_test(size=(180, 52)) as pilot:
         await pilot.pause()
         await pilot.press("2")
@@ -1217,6 +1222,21 @@ async def test_clicks_select_a_session_and_an_account(tmp_path):
         await pilot.click(offset=(40, 7))                                # the device's line: the filter goes to the device
         bar = app.query_one(Canvas).text_dump().split("\n")[1]          # the filter bar's devices say the scope: no chip for it
         assert app.st.device == "" and "device: macbook ×" not in bar and bar.startswith("  all devices   █ macbook ")
+        frame = app.query_one(Canvas).frame                              # how they say it: the device in scope is in the accent
+
+        def ink(word: str) -> set[tuple[str, bool]]:
+            return {(frame.get(x, 1).fg, frame.get(x, 1).bold) for x in range(bar.index(word), bar.index(word) + len(word))}
+
+        assert ink("macbook") == {(C["accent"], True)}
+        assert ink("all devices") == ink("win-desk") == ink("win-laptop") == {(C["fg2"], False)}     # and it alone
+        assert ink("all harnesses") == {(C["accent"], True)}             # the harness filter is its own: still on all
+        assert frame.hit_at(bar.index("macbook"), 1) == "device:" and frame.hit_at(bar.index("win-desk"), 1) == "device:win-desk"
+        await pilot.click(offset=(bar.index("win-desk") + 2, 1))         # another device, in the bar: the accent moves to it
+        frame, bar = app.query_one(Canvas).frame, app.query_one(Canvas).text_dump().split("\n")[1]
+        assert app.st.device == "win-desk" and ink("win-desk") == {(C["accent"], True)} and ink("macbook") == {(C["fg2"], False)}
+        await pilot.click(offset=(4, 1))                                 # all devices: it has the accent again
+        frame, bar = app.query_one(Canvas).frame, app.query_one(Canvas).text_dump().split("\n")[1]
+        assert app.st.device == "all" and ink("all devices") == {(C["accent"], True)} and ink("macbook") == {(C["fg2"], False)}
         await pilot.press("c", "4")
         await pilot.click(offset=(130, 43))                              # the sixth account, in the table
         frame = app.query_one(Canvas).frame
@@ -1230,7 +1250,7 @@ async def test_clicks_select_a_session_and_an_account(tmp_path):
 
 
 async def test_search_filters_the_sessions_as_it_is_typed(tmp_path):
-    app = AgentMon(demo=True)
+    app = demo_app()
     async with app.run_test(size=(180, 52)) as pilot:
         await pilot.pause()
         canvas = app.query_one(Canvas)
@@ -1258,7 +1278,7 @@ async def test_search_filters_the_sessions_as_it_is_typed(tmp_path):
 
 async def test_rename_shows_at_once_and_an_empty_label_resets_it(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTMON_CONFIG_DIR", str(tmp_path))
-    app = AgentMon(demo=True)
+    app = demo_app()
     async with app.run_test(size=(180, 52)) as pilot:
         await pilot.pause()
         canvas = app.query_one(Canvas)
@@ -1287,7 +1307,7 @@ async def test_rename_shows_at_once_and_an_empty_label_resets_it(tmp_path, monke
 
 async def test_a_new_toast_takes_the_place_of_the_old_one(tmp_path, monkeypatch):
     monkeypatch.setattr(app_module, "TOAST_SECONDS", 0.5)
-    app = AgentMon(demo=True)
+    app = demo_app()
     app.copy_to_clipboard = lambda text: None
     async with app.run_test(size=(120, 40)) as pilot:
         await pilot.pause()
@@ -1300,9 +1320,10 @@ async def test_a_new_toast_takes_the_place_of_the_old_one(tmp_path, monkeypatch)
         await pilot.pause(0.3)
         await pilot.press(*["up"] * peer, *["down"] * local, "y")
         text = canvas.text_dump()
-        assert "copied: claude --resume" in text and "resume is on" not in text
+        copied = f"copied: {app.vm.sessions[local]['resume']}"            # whose session is the newest follows the clock
+        assert copied in text and " demo-" in copied and "resume is on" not in text
         await pilot.pause(0.35)                                          # the first one's time is up; the second stays
-        assert "copied: claude --resume" in canvas.text_dump()
+        assert copied in canvas.text_dump()
         await pilot.pause(0.4)
         assert app.toast == "" and "copied" not in canvas.text_dump()
         app.vm.sessions[local]["resume"] = None                          # a harness with no resume command

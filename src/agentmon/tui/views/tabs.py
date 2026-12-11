@@ -10,7 +10,8 @@ total is the sum of its devices:
 
 - The sessions tab is a table grouped by device, this machine first and the newest first inside
   a device. A device has a header line (its state, its sessions, how many are live, their
-  tokens) that is no row: the selection only ever stands on a session. With details open the
+  tokens) that is no row: the selection only ever stands on a session. One device alone has
+  no header line: its sessions are the list. With details open the
   table gets narrower and the details stand beside it; where the table would get too narrow,
   the details take its place. A session of another device has no resume command here.
 - The devices tab is the ring of the devices' shares, a row per device with its accounts as one
@@ -37,8 +38,8 @@ bar has one tone that is neither.
 
 Motion: every draw function takes a ``Motion`` and is complete without one. Rules draw
 themselves, rows cascade, bars and columns grow, figures count up, the row of a device a pull
-just landed from is lit. The rings are drawn whole: where their sweep goes is marked
-``# r7: sweep``.
+just landed from is lit. The rings sweep in clockwise from 12 o'clock (``_tab_ring``), each a
+mask over its kept raster.
 
 Help dims the whole screen by one even veil and lists every key. The toast is a small box at
 the bottom right; the app takes it away again after a moment.
@@ -75,7 +76,7 @@ from ..modelchart import short_model
 from ..motion import REST, Motion, unfold
 from ..palette import C, harness_color, mix
 from ..ring import draw_ring, pct_str
-from ..side import ACCOUNT_WIDE, _half_bar2, quota_tones, window_words     # one rule for every quota bar
+from ..side import ACCOUNT_WIDE, _half_bar2, quota_color, quota_tones, window_words     # one rule for every quota bar
 from ..side import _half_bar as half_bar
 from ..state import UiState
 from .dashboard import unit_words
@@ -93,6 +94,7 @@ DEVICE_STEPS = (0.0, 0.42, 0.68)    # a device's tone: how far fg1 goes toward t
 STEPS = (None, ("fg0", 0.36), ("bg0", 0.36), ("bg0", 0.6), ("fg0", 0.62))   # the steps of one hue
 RINGS = ((24.0, 25, 13), (16.0, 17, 9), (12.0, 13, 7))   # a tab's ring: outer radius (octant pixels), cells, rows
 CARD_RING = (13.0, 14, 7)                                # a device card's
+RING_MS = 520           # a tab's ring sweeping in
 DEVICES_LINKED = "pulled every 30 s"
 DEVICES_ALONE = "not linked · run mntr link"
 DEVICE_PLOT_MIN = 4     # the fewest rows the stacked days are drawn in
@@ -469,24 +471,28 @@ def _quota_bar(buf: Buffer, x: int, y: int, w: int, q: dict, p: float = 1.0) -> 
     Where the device's part of it is known the bar has two tones: that part lit, the rest dim
     (all of it dim where the device used none). Where it is not known the bar is account-wide
     and has one tone that is neither, so it never reads as the device's own. The only device
-    there is has nothing to tell apart: its bars keep the full colour.
+    there is has nothing to tell apart: its bars are the one tone the dashboard's quotas have
+    then (``side.quota_color``).
     """
     lit, dim = _quota_tones(q["used"])
     used = min(1.0, q["used"] / 100) * p
     if q["here"] is None:
-        half_bar(buf, x, y, w, used, lit if q.get("alone") else mix(lit, C["bg2"], ACCOUNT_WIDE), C["bg2"])
+        half_bar(buf, x, y, w, used, quota_color(q["used"]) if q.get("alone") else mix(lit, C["bg2"], ACCOUNT_WIDE),
+                 C["bg2"])
     else:
         _half_bar2(buf, x, y, w, used * min(1.0, max(0.0, q["here"])), used, lit, dim, C["bg2"])
 
 
 def _tab_ring(buf: Buffer, x: int, y: int, size: tuple[float, int, int], items: list, gs: str, center: tuple[str, str],
               motion: Motion, delay: float = 120, label_at: float = 300) -> None:
-    """A tab's ring in its box at (x, y), and its centre fading in behind it."""
+    """A tab's ring in its box at (x, y), sweeping in clockwise from 12 o'clock ``delay`` ms after the tab
+    came in, and its centre fading in behind it. The sweep is a mask over the ring's kept raster
+    (``ring.draw_ring``): no frame of it makes a raster. Still, the ring is whole at once."""
     radius, w, h = size
-    # r7: sweep — the ring's progress is motion.entrance(delay, 520); draw_ring is at rest until it takes one
-    draw_ring(buf, x, y, w, h, items, gs, center, radius=radius)
-    hole = int(w * 0.32) - 1
-    buf.fade(x + w // 2 - hole, y + h // 2, 2 * hole + 1, 2, motion.entrance(label_at, 300))
+    said = draw_ring(buf, x, y, w, h, items, gs, center, radius=radius, progress=motion.entrance(delay, RING_MS))
+    p = motion.entrance(label_at, 300)
+    for sx, sy, n in said:                          # the words alone: a cell of the ring beside them is the sweep's
+        buf.fade(sx, sy, n, 1, p)
 
 
 def pick_ring(width: int, rows: int, least_table: tuple[int, ...] = (105, 80, 80)) -> tuple[float, int, int] | None:
@@ -566,13 +572,19 @@ def sessions_note(vm: ViewModel, st: UiState) -> str:
     return f"{count} · {by}" + ("newest first" if listed >= matched else f"newest {listed:,}")
 
 
-def session_rows(sessions: Sequence[dict]) -> list[tuple]:
+def session_rows(sessions: Sequence[dict], alone: bool = False) -> list[tuple]:
     """The lines of the sessions table for sessions that are grouped by device (``model.by_device``).
 
     ``("head", device id, first, count)`` over each device's sessions, ``("row", i)`` for
     session ``i``, and ``("gap",)`` before every head but the first. Only a ``row`` can be
     selected: ``sel`` counts sessions, so the arrows step over heads and gaps by themselves.
+
+    ``alone`` says this device is the only one there is. Its sessions are then the whole list,
+    with no line over them: there is nothing to group by. Sessions still held from a device
+    that is not linked any more keep the lines, as there are two groups to tell apart.
     """
+    if alone and len({s.get("device") or "" for s in sessions}) <= 1:
+        return [("row", i) for i in range(len(sessions))]
     out: list[tuple] = []
     start = 0
     n = len(sessions)
@@ -677,7 +689,7 @@ def draw_sessions(buf: Buffer, rect: Rect, vm: ViewModel, st: UiState, motion: M
             _centered(buf, x0 + w // 2, min(y0 + 17, (first + last) // 2), "no sessions match the filters", C["fg1"], width)
         return
 
-    lines = session_rows(rows)
+    lines = session_rows(rows, alone=len(vm.devices) < 2)
     vis = last - first + 1
     at = next(k for k, line in enumerate(lines) if line[0] == "row" and line[1] == sel)
     top = max(0, min(at - vis // 2, len(lines) - vis))
@@ -686,7 +698,7 @@ def draw_sessions(buf: Buffer, rect: Rect, vm: ViewModel, st: UiState, motion: M
     tones = device_tones(vm, st)
     book = account_book(vm) if c["aw"] else {}
     shown = lines[top:top + max(0, vis)]
-    if vis >= 3 and shown and shown[0][0] == "row" and shown[0][1] != sel:
+    if vis >= 3 and top and shown and shown[0][0] == "row" and shown[0][1] != sel and lines[0][0] == "head":
         shown[0] = next(line for line in reversed(lines[:top]) if line[0] == "head")    # whose sessions these are
     for k, line in enumerate(shown):
         ry = first + k
@@ -1835,7 +1847,8 @@ def draw_models(buf: Buffer, rect: Rect, vm: ViewModel, st: UiState, gs: str = "
 
     The ring is the first five models and one bg3 slice for the rest. A row is its rank, the
     model, its harness, a bar of its value against the largest, its tokens, its share, the
-    devices it ran on as one bar, and its cost at list prices. A model takes its harness's
+    devices it ran on as one bar (left out with one device alone, where the first bar gets its
+    room), and its cost at list prices. A model takes its harness's
     colour, stepped where the harness has several (``model_colors``), in the ring, the list and
     its chart. The devices of a model are its harness's (``device_shares``): the view model has
     no tokens per model and device. The charts cover the bins of the range and their rule says
@@ -1875,7 +1888,7 @@ def draw_models(buf: Buffer, rect: Rect, vm: ViewModel, st: UiState, gs: str = "
     t = right - tx + 1
     model_x = tx + 3
     cost_r = right - 2 if t >= 60 else 0
-    dev_x = cost_r - 22 if t >= 84 else 0
+    dev_x = cost_r - 22 if t >= 84 and len(vm.devices) > 1 else 0    # one device alone: every bar would be the same
     share_r = (dev_x - 4 if dev_x else cost_r - 9) if t >= 70 else 0
     tok_r = share_r - 7 if share_r else cost_r - 10 if cost_r else right - 2
     harness_x = tx + 25 if t >= 72 else 0
@@ -2083,7 +2096,8 @@ def draw_projects(buf: Buffer, rect: Rect, vm: ViewModel, st: UiState, motion: M
     In the treemap the area is the tokens, in one neutral tone, with the project's harness split
     along the bottom edge of its cell; the trend is a word and not a colour. A row of the table
     is the project, its tokens by harness as one bar against the largest project, its tokens,
-    its cost, the devices it was worked on as one bar, and when it was last active. The devices
+    its cost, the devices it was worked on as one bar (left out with one device alone, where the
+    split gets its room), and when it was last active. The devices
     of a project are those of its harnesses, in proportion (``device_shares``): the view model
     has no tokens per project and device. Only the last part of a project's path is written.
     The selected row is on bg1 and the list scrolls to keep it in view. A click on a row answers
@@ -2120,7 +2134,7 @@ def draw_projects(buf: Buffer, rect: Rect, vm: ViewModel, st: UiState, motion: M
 
     right = x + width - 1
     ago_r = right - 2 if width >= 100 else 0
-    dev_x = ago_r - 32 if width >= 108 else 0
+    dev_x = ago_r - 32 if width >= 108 and len(vm.devices) > 1 else 0   # one device alone: every bar would be the same
     cost_r = (dev_x - 5 if dev_x else ago_r - 17) if ago_r else (right - 3 if width >= 56 else 0)
     tok_r = cost_r - 12 if cost_r else right - 3
     name_x = x + 1
@@ -2195,8 +2209,8 @@ _ABOUT = ("Tokens, quotas and live sessions for every AI coding agent, on every"
           "device, and under each device its accounts.")
 _PROSE = (
     ("devices first", ("Every total is the sum of its devices, this machine first. A quota is",
-                       "account-wide: it counts every device on the account, linked or not, so it",
-                       "can be far more than one device used. Each bar lights its own device's part.")),
+                       "account-wide: it counts every device on the account, linked or not. Each",
+                       "bar lights its own device's part, and turns yellow from 75%, red from 90%.")),
     ("colour", ("A harness colour only ever means that harness; an account is a step of its",
                 "harness. Devices are steps of grey. The accent marks what is selected.")),
     ("the water", ("Each live session is a fish in its harness colour; the school grows with",

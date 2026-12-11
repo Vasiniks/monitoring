@@ -14,24 +14,25 @@ import re
 from dataclasses import replace
 
 import pytest
-from conftest import vm_with
+from conftest import demo_app, vm_with
 from test_layout import overlaps
 from test_motion import cells       # every cell but the end of the key bar, which says how motion is set
 
 from agentmon.query import fmt_cost, fmt_tokens
+from agentmon.tui import ring as ring_module
 from agentmon.tui import state as tabs_of
-from agentmon.tui.app import AgentMon
 from agentmon.tui.canvas import Canvas
 from agentmon.tui.cells import Buffer
 from agentmon.tui.model import PullEvent, quota_names
 from agentmon.tui.motion import REST, Motion, Roller
 from agentmon.tui.palette import HARNESS, C, mix
-from agentmon.tui.side import TAB_KEYS, TABS
+from agentmon.tui.side import TAB_KEYS, TABS, quota_color
 from agentmon.tui.state import ACCOUNTS, DASHBOARD, DEVICES, MODELS, PROJECTS, SESSIONS, UiState, apply_key, pulled
 from agentmon.tui.views import BODY_TOP, draw_screen, tab_rows
 from agentmon.tui.views.tabs import (
     CARD_RING,
     DEVICES_ALONE,
+    RING_MS,
     RINGS,
     account_book,
     account_windows,
@@ -221,7 +222,7 @@ def test_still_is_the_end_state(tab):
 
 async def test_still_shows_every_tab_whole_at_once(monkeypatch):
     monkeypatch.setenv("AGENTMON_MOTION", "still")
-    app = AgentMon(demo=True)
+    app = demo_app()
     async with app.run_test(size=(180, 52)) as pilot:
         await pilot.pause()
         canvas = app.query_one(Canvas)
@@ -264,6 +265,88 @@ def test_a_tab_draws_itself_in(tab):
         assert 0 < len(rule_now) < len(rule_rest) and rule_rest.startswith(rule_now)
 
 
+# Where the rings are at 180 x 52, as (x, y, w, h), and how long after the tab came in each starts to sweep.
+TAB_RINGS = {DEVICES: [((3, 5, 25, 13), 120)], MODELS: [((3, 5, 25, 13), 120)],
+             ACCOUNTS: [((4, 5, 14, 7), 80), ((63, 5, 14, 7), 160), ((122, 5, 14, 7), 240)]}
+
+
+def ring_cells(b: Buffer, box: tuple) -> set[tuple[int, int]]:
+    """The cells of the box that hold a piece of a ring: a block or an octant. The words in the hole are none."""
+    x, y, w, h = box
+    return {(i, j) for j in range(y, y + h) for i in range(x, x + w) if b.get(i, j).ch and ord(b.get(i, j).ch) >= 0x2580}
+
+
+@pytest.mark.usefixtures("moving")
+@pytest.mark.parametrize("tab", [DEVICES, ACCOUNTS, MODELS])
+def test_a_tabs_ring_sweeps_in_clockwise_from_twelve(tab):
+    """NOTES 6: 520 ms from 120 ms after the tab came in (a card's from its own start), ease-out. Nothing of it
+    before that, all of it after, and in between what a hand going clockwise from 12 o'clock has passed."""
+    assert RING_MS == 520
+    vm = vm_of(tab)
+    st = replace(UiState(tab=tab), entered_at=10.0)
+
+    def at(ms: float) -> Buffer:
+        return screen(vm, st, motion=Motion(st, 10.0 + ms / 1000))
+
+    rest = screen(vm, st, motion=Motion(st, None))
+    for box, delay in TAB_RINGS[tab]:
+        x, y, w, h = box
+        whole = ring_cells(rest, box)
+        assert len(whole) > (40 if w > 20 else 16)
+        assert ring_cells(at(0), box) == ring_cells(at(delay), box) == set()             # not started
+        assert ring_cells(at(delay + RING_MS), box) == whole                             # all there, and it stays
+        seen = [ring_cells(at(delay + ms), box) for ms in range(0, RING_MS + 1, 20)]
+        assert all(a <= b for a, b in zip(seen, seen[1:])) and seen[-1] == whole         # a cell that is lit stays lit
+        assert len({len(s) for s in seen}) > 8                                           # in steps, not at once
+        first = next(s for s in seen if s)                                               # the hand leaves 12 o'clock
+        assert all(i >= x + w // 2 - 1 and j < y + h // 2 for i, j in first), (tab, sorted(first))
+        half = next(s for s in seen if len(s) >= len(whole) * 0.45)                      # to the right, going down
+        left = {(i, j) for i, j in whole if i < x + w // 2 - 1}
+        assert len(half & left) <= 2 and len(half) < len(whole) * 0.7
+        last = seen[-2] if seen[-2] != whole else seen[-3]                               # and ends up the left side
+        assert all(i <= x + w // 2 and j <= y + h // 2 for i, j in whole - last)
+        mid = at(delay + 100)                                                            # a frame of it: same colours, same claims
+        assert 0 < len(ring_cells(mid, box)) < len(whole)                                # (the words fade in on their own,
+        assert all(mid.get(i, j).fg == rest.get(i, j).fg for i, j in ring_cells(mid, box))   # and take no cell of the ring along)
+        assert all(mid.claimed(i, j) for j in range(y, y + h) for i in range(x, x + w))
+
+
+@pytest.mark.usefixtures("moving")
+@pytest.mark.parametrize("tab", [DEVICES, ACCOUNTS, MODELS])
+def test_a_sweep_never_makes_a_raster(tab):
+    """The raster of a ring is made once and kept. A frame of the sweep is a compare per pixel of the kept
+    cells: every frame after the first finds each of the tab's rings in the cache."""
+    vm = vm_of(tab)
+    st = replace(UiState(tab=tab), entered_at=10.0)
+    rings = len(TAB_RINGS[tab])
+    screen(vm, st, motion=Motion(st, 10.0))                              # the first frame: the rasters are made, or found
+    before = ring_module._ring.cache_info()
+    frames = 0
+    for ms in range(15, 1300, 33):                                       # 30 frames a second, through the sweep and past it
+        m = Motion(st, 10.0 + ms / 1000)
+        screen(vm, st, motion=m)
+        frames += 1
+    after = ring_module._ring.cache_info()
+    assert after.misses == before.misses                                 # no raster was made again
+    assert after.hits - before.hits == frames * rings and frames >= 38   # each ring of each frame came from the cache
+    assert after.currsize == before.currsize
+    opening = replace(st, opened_at=10.0)                                # at the opening it is the same ring, slower
+    screen(vm, opening, motion=Motion(opening, 10.4))
+    assert ring_module._ring.cache_info().misses == before.misses
+
+
+@pytest.mark.parametrize("tab", [DEVICES, ACCOUNTS, MODELS])
+def test_still_has_the_whole_ring_on_the_first_frame(tab):
+    vm = vm_of(tab)
+    st = replace(UiState(tab=tab), opened_at=10.0, entered_at=10.0)      # the clocks of an opening, but no time: still
+    m = Motion(st, None)
+    still, rest = screen(vm, st, motion=m), screen(vm, UiState(tab=tab))
+    for box, _ in TAB_RINGS[tab]:
+        assert ring_cells(still, box) == ring_cells(rest, box) and len(ring_cells(still, box)) > 16
+        assert all(still.get(i, j) == rest.get(i, j) for i, j in ring_cells(rest, box))
+    assert not m.busy
+
+
 @pytest.mark.usefixtures("moving")
 def test_bars_grow_charts_rise_and_numbers_roll_within_their_ends():
     vm = vm_of(DEVICES)
@@ -304,7 +387,7 @@ async def test_a_key_or_a_resize_in_the_middle_of_an_entrance_leaves_a_whole_fra
             return self.t
 
     steady = Steady()
-    app = AgentMon(demo=True, mono=steady)
+    app = demo_app(mono=steady)
     async with app.run_test(size=(180, 52)) as pilot:
         await pilot.pause()
         canvas = app.query_one(Canvas)
@@ -331,6 +414,58 @@ async def test_a_key_or_a_resize_in_the_middle_of_an_entrance_leaves_a_whole_fra
 
 # ── one device, and none ──
 
+def quota_fills(b: Buffer, x0: int, x1: int, y0: int, y1: int) -> dict[int, set[str]]:
+    """The colours of the fill of every quota bar in the region, by the percentage written on its row beside it."""
+    out: dict[int, set[str]] = {}
+    for y in range(y0, y1):
+        row = b.row_text(y)
+        for m in re.finditer(r"[▄▖]+", row[x0:x1]):
+            near = re.findall(r"(\d+)%", row[max(x0, x0 + m.start() - 6):x0 + m.end() + 6])
+            fill = {b.get(x, y).fg for x in range(x0 + m.start(), x0 + m.end())} - {C["bg2"]}
+            if len(near) == 1 and fill:
+                out.setdefault(int(near[0]), set()).update(fill)
+    return out
+
+
+def test_one_device_has_one_quota_tone_and_it_is_the_same_on_the_dashboard_and_the_accounts_tab():
+    """With no other device there is no split to show: a bar is one tone, r6's (fg2, warn from 75%, over from
+    90%), wherever it is drawn. No legend, no ``account-wide``, never ``from macbook``."""
+    vm = alone(vm_with(UiState()))
+    names = quota_names(vm.accounts)
+    work = next(a for a in vm.accounts if a["key"] == "claude:work")     # the demo has 18 to 88%: one window over 90 too
+    for bucket in work["quota"]["buckets"]:
+        if bucket["name"] == "weekly":
+            bucket["remaining"] = 0.07
+    for q in vm.quotas:
+        if q["account"] == names["claude:work"] and q["window"] == "weekly":
+            q["used_pct"] = 93
+    dash, tab = screen(vm, UiState()), screen(vm, UiState(tab=ACCOUNTS))
+    side = [dash.row_text(y)[136:178].rstrip() for y in range(52)]
+    top = next(y for y, row in enumerate(side) if row.startswith("── quotas ─"))
+    end = next(y for y, row in enumerate(side) if row.startswith("── devices ─"))
+    on_dash = quota_fills(dash, 136, 178, top + 3, end)
+    rows = [tab.row_text(y) for y in range(52)]                         # the card's accounts and the table: not the chart beside the card
+    chart = rows[BODY_TOP].index("── tokens per day ")
+    table = next(y for y, row in enumerate(rows) if "── every account ─" in row)
+    on_card, on_tab = quota_fills(tab, 0, chart, BODY_TOP, table), quota_fills(tab, 0, 180, table, 51)
+    assert len(on_card) >= 4 and set(on_card) < set(on_tab) == set(on_dash)                # the card lists four of the six accounts
+    for used, tones in on_card.items():
+        on_tab[used] = on_tab[used] | tones
+    want = {18: {C["fg2"]}, 59: {C["fg2"]}, 22: {C["fg2"]}, 75: {C["warn"]}, 82: {C["warn"]}, 93: {C["over"]}}
+    assert on_dash == want and on_tab == want                            # bar for bar, the same on both
+    assert all(tones == {quota_color(used)} for used, tones in on_dash.items())
+    for b, region in ((dash, range(top, end)), (tab, range(BODY_TOP, 51))):
+        words = "\n".join(b.row_text(y) for y in region)
+        for word in ("account-wide", "from macbook", "from ", "elsewhere", "≈", "only on other", "not used in"):
+            assert word not in words, word
+    split = {C["fg1"]} | {mix(c, C["bg2"], t) for c in (C["fg1"], C["warn"], C["over"]) for t in (0.62, 0.35)}
+    for fills in (on_dash, on_tab):                                      # no tone of a bar that is split by device
+        assert not set().union(*fills.values()) & split
+    assert side[top] == "── quotas " + "─" * 32                         # the rule says nothing either
+    linked = vm_with(UiState())                                          # with other devices linked the two tones are back
+    assert "account-wide" in screen(linked, UiState()).row_text(top)[136:178]
+
+
 @pytest.mark.parametrize("cols,rows", SIZES + SMALLER[:1])
 def test_one_device_shows_no_empty_groups(cols, rows):
     for tab in THE_TABS:
@@ -343,9 +478,11 @@ def test_one_device_shows_no_empty_groups(cols, rows):
         assert all(len(b.row_text(y)) == cols for y in range(rows))
         if tab == SESSIONS:
             heads = [y for y in range(BODY_TOP, rows - 1) if (b.hit_at(10, y) or "").startswith("device:")]
-            assert heads == [7] and b.row_text(7).startswith("  ── █ macbook · this machine ─")
+            assert heads == [] and "this machine" not in body            # no line over the one device's sessions
+            assert b.hit_at(10, 7) == "row:0" and any(c.ch == "█" and c.fg in HARNESS.values() for c in (b.get(x, 7) for x in range(8)))
             assert "by device" not in b.row_text(3) and "· newest first ──" in b.row_text(3)
-            assert [line[0] for line in session_rows(vm.sessions)].count("head") == 1
+            assert session_rows(vm.sessions, alone=True) == [("row", i) for i in range(len(vm.sessions))]
+            assert [line[0] for line in session_rows(vm.sessions)].count("head") == 1     # linked, it has its line
         elif tab == DEVICES:
             assert b.row_text(3).rstrip().endswith(f" {DEVICES_ALONE} ──") and "tailnet" not in body and "── pulls" not in body
             assert sum("██ macbook" in b.row_text(y) for y in range(rows)) == 1 and "100%" in body
@@ -366,11 +503,10 @@ def test_one_device_shows_no_empty_groups(cols, rows):
             assert "from macbook" not in body and "account-wide" not in body     # and no bar says whose it is
         elif tab == MODELS:
             assert "── models ─" in b.row_text(3) and vm.models["rows"][0]["model"].removeprefix("claude-") in body
-            if "by device" in b.row_text(5):
-                x = b.row_text(5).index("by device")
-                assert {b.get(x + i, 7).fg for i in range(12)} == {GREYS[0]}
+            assert "by device" not in body                               # every row's would be one grey bar
         else:
             assert "── projects ─" in b.row_text(3) and vm.projects[0]["key"].rsplit("/", 1)[-1][:8] in body
+            assert "by device" not in body
 
 
 def test_a_linked_device_with_no_usage_and_no_device_at_all():

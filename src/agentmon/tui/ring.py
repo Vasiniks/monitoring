@@ -385,7 +385,8 @@ def ring_turns(values: list[float], gs: str, cells_w: int, cells_h: int, *, radi
 # ── drawing ──
 
 def draw_ring(buf: Buffer, x: int, y: int, w: int, h: int, items: list[Item], gs: str, center: tuple[str, str],
-              *, radius: float | None = None, inner: float | None = None, progress: float = 1.0) -> None:
+              *, radius: float | None = None, inner: float | None = None,
+              progress: float = 1.0) -> list[tuple[int, int, int]]:
     """Draw the ring of ``items`` (label, value, colour) in the box, and ``center`` in its hole.
 
     Each slice is its item's colour on the background already there. ``center`` is plain
@@ -398,9 +399,12 @@ def draw_ring(buf: Buffer, x: int, y: int, w: int, h: int, items: list[Item], gs
     0 nothing of the ring is there, at 1 (the default) all of it, and in between the part a hand
     going clockwise from 12 o'clock has passed. The raster is the kept one at every progress;
     the box is claimed and the hole's text is placed as for the whole ring.
+
+    Returns where the hole's text went, as ``(x, y, cells)`` for each line of it: what to fade in
+    behind a sweep without touching a cell of the ring.
     """
     if w <= 0 or h <= 0:
-        return
+        return []
     index, cells, _ = _cells([it[1] for it in items], gs, w, h, None, radius, inner)
     colours = [items[i][2] for i in index] if index else None
     put = buf.set
@@ -419,6 +423,7 @@ def draw_ring(buf: Buffer, x: int, y: int, w: int, h: int, items: list[Item], gs
                     bits |= bit
             put(x + cell_x, y + cell_y, mosaic_char(gs, bits), colours[k] if colours else C["bg2"])
     buf.claim(x, y, w, h)
+    said: list[tuple[int, int, int]] = []
     for row, text, fg, bold in ((h // 2, center[0], C["fg0"], True), (h // 2 + 1, center[1], C["fg2"], False)):
         if not text or row >= h:
             continue
@@ -428,7 +433,10 @@ def draw_ring(buf: Buffer, x: int, y: int, w: int, h: int, items: list[Item], gs
         right = min((cx for cx in taken if 2 * cx + 1 >= w), default=w)
         s = truncate(text, right - left - 3)
         if s:
-            buf.put(x + (w - cell_len(s)) // 2, y + row, s, fg, None, bold)
+            at = x + (w - cell_len(s)) // 2
+            buf.put(at, y + row, s, fg, None, bold)
+            said.append((at, y + row, cell_len(s)))
+    return said
 
 
 def draw_legend(buf: Buffer, x: int, y: int, w: int, items: list[Item], total: float, *,

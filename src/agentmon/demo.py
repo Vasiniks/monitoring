@@ -131,11 +131,13 @@ PEERS = [("win-desk", "synced", 100), ("win-laptop", "asleep", 1500)]  # (id, st
 RECENT_DAYS = 45
 
 
-def build_demo_store(days: int = 400, seed: int = 7) -> tuple[Store, dict]:
+def build_demo_store(days: int = 400, seed: int = 7, now: float | None = None) -> tuple[Store, dict]:
+    """The demo's index and its live sessions, made up for the ``days`` up to ``now``: the time it is,
+    when not given."""
     rng = random.Random(seed)
     path = Path(tempfile.mkdtemp(prefix="agentmon-demo-")) / "demo.sqlite"
     store = Store(path, device_id="demo-macbook")  # never touches the real config dir
-    now = time.time()
+    now = time.time() if now is None else now
     live: dict = {}
     mine: list[tuple[str, str, float]] = []  # (uid, harness, start) of this device's sessions
     n = 0

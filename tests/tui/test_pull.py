@@ -18,6 +18,8 @@ import pytest
 import agentmon.sync.puller as pl
 import agentmon.sync.tailscale as ts
 import agentmon.tui.app as appmod
+from conftest import demo_app
+
 from agentmon.query import Filters, Query
 from agentmon.store import Store
 from agentmon.sync import LinkConfig
@@ -428,7 +430,7 @@ async def test_the_demo_pulls_nothing(tmp_path, monkeypatch):
     link({"deva": {"name": "win-desk", "ip": PEER}})
     pulls = Pulls(monkeypatch)
     tailnet(monkeypatch)
-    app = AgentMon(demo=True)
+    app = demo_app()
     async with app.run_test(size=(120, 40)) as pilot:
         await settle(app, pilot)
         await pilot.press("p")

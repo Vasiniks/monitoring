@@ -278,7 +278,7 @@ def peer_live_map(peers: dict[str, list[dict]]) -> dict[str, dict]:
             for device, rows in peers.items() if device for r in rows}
 
 
-def _live(q: Query, live_map: dict, devices: list[dict]) -> list[dict]:
+def _live(q: Query, live_map: dict, devices: list[dict], now: float | None = None) -> list[dict]:
     """The live sessions, this device's and the linked devices', newest first.
 
     One of a linked device has that device's id and name (``device``, ``device_name``) and is
@@ -288,7 +288,7 @@ def _live(q: Query, live_map: dict, devices: list[dict]) -> list[dict]:
     """
     names = {d["id"]: str(d.get("name") or d["id"]) for d in devices}
     out = []
-    for s in q.live(live_map):
+    for s in q.live(live_map, now):
         device = s.get("device") or (s.get("live") or {}).get("device") or ""
         if device:
             if device not in names:
@@ -315,16 +315,18 @@ def _detail(q: Query, uid: str, live_map: dict, accounts: list[dict], devices: l
 
 
 def build_view_model(q: Query, st, live_map: dict, tracker: LiveTracker, demo: bool,
-                     pulls: deque | None = None) -> ViewModel:
-    now = time.time()
-    f = replace(st.filters(), metric=st.metric)
+                     pulls: deque | None = None, now: float | None = None) -> ViewModel:
+    """Everything the screen shows for the state ``st``, read at ``now``: the time it is, when not given.
+    Every range, every "today" and every "ago" in it is counted from that one moment."""
+    now = time.time() if now is None else now
+    f = replace(st.filters(now), metric=st.metric)
     if st.search and not f.search:
         f = replace(f, search=st.search)
     if st.device != "all":
         f = replace(f, devices=frozenset({st.device}))
     alltime = q.alltime(f)
     ring = sorted(alltime["by_harness"].items(), key=lambda kv: -kv[1])
-    accounts = q.accounts(f)
+    accounts = q.accounts(f, now)
     totals = q.account_totals(f)
     for a in accounts:
         a["alltime"] = totals.get(a["key"], 0)
@@ -339,7 +341,7 @@ def build_view_model(q: Query, st, live_map: dict, tracker: LiveTracker, demo: b
                            "here_frac": _here_frac(q, a["key"], b, now),
                            "by_device": _window_shares(q, a["key"], b, now)})
     devices = [_device_view(d, now) for d in
-               q.devices(f, this_name="macbook" if demo else None, this_os="macOS" if demo else None)]
+               q.devices(f, this_name="macbook" if demo else None, this_os="macOS" if demo else None, now=now)]
     fd = replace(f, devices=None)
     _, cube = _cube(q, f.since, f.until, None, fd)
     matrix = _matrix(q, cube, devices[0]["name"])
@@ -349,7 +351,7 @@ def build_view_model(q: Query, st, live_map: dict, tracker: LiveTracker, demo: b
     total = matched
     if f.search or f.accounts or f.models or f.projects or f.until:     # a search or a chip is on (a day sets until)
         rng = getattr(st, "range", f.range)
-        base = f.with_range(rng) if rng in RANGES else f
+        base = f.with_range(rng, now) if rng in RANGES else f
         total = q.session_count(replace(base, search="", accounts=None, models=None, projects=None))
     projects = q.top(f, "project", limit=50)
     split = q.project_split(f, now)
@@ -358,7 +360,7 @@ def build_view_model(q: Query, st, live_map: dict, tracker: LiveTracker, demo: b
     uid = getattr(st, "detail", None)
     return ViewModel(
         now=now, alltime=alltime, ring_items=ring, daily=q.daily(f, 385, now),
-        models=q.model_series(f, st.view, now), live=_live(q, live_map, devices), quotas=quotas, accounts=accounts,
+        models=q.model_series(f, st.view, now), live=_live(q, live_map, devices, now), quotas=quotas, accounts=accounts,
         sessions=sessions, projects=projects, devices=devices,
         tokens_per_min=tracker.per_min, demo=demo, harnesses=_harnesses(q),
         sessions_matched=matched, sessions_total=total,

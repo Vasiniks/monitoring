@@ -38,6 +38,9 @@ when ``p`` is pressed, in a thread with a ``Store`` of its own. While this devic
 devices only for their live sessions. After either the data is read again, and the sessions
 live on the other devices join this device's: in the live panel under their device's name, and
 in the water as fish. The demo pulls nothing.
+
+A device in scope (``v``) that is unlinked while the app runs is not a device any more: at the
+next read of the data the scope goes back to all devices, and a toast says so.
 """
 
 from __future__ import annotations
@@ -90,6 +93,7 @@ WATER_WARM = 6.0        # seconds the water has swum before its first frame, so 
 QUIET_SCHOOL = 0.55     # the share of the school on show off the dashboard
 TOAST_SECONDS = 2.6
 PULL_SECONDS = 30       # between two pulls from the linked devices, like ``mntr serve``
+SCOPE_GONE = "that device is no longer linked · showing all devices"
 
 
 @dataclass(frozen=True)
@@ -173,9 +177,10 @@ class AgentMon(App):
         if demo and store is None:
             from ..demo import DemoLive, build_demo_store
 
-            store, live = build_demo_store()
+            now = clock()
+            store, live = build_demo_store(now=now)
             collectors = []
-            self.demo_live = DemoLive(store, live, clock())
+            self.demo_live = DemoLive(store, live, now)
         self.store = store or Store()
         self.collectors = collectors if collectors is not None else build(self.cfg)
         self.q = Query(self.store.reader(), self._labels())
@@ -346,12 +351,25 @@ class AgentMon(App):
     def _rebuild(self) -> None:
         """Read the data for the current state again, then draw."""
         live = {**peer_live_map(self.peer_live), **self.live_map}       # this device's own win a clash of uids
-        self.vm = build_view_model(self.q, self.st, live, self.tracker, self.demo, self.pull_log)
-        self.vm.now = self.clock()
+        self.vm = build_view_model(self.q, self.st, live, self.tracker, self.demo, self.pull_log, self.clock())
+        gone = self._scope_gone()
+        if gone:                                        # read again, for every device
+            self.vm = build_view_model(self.q, self.st, live, self.tracker, self.demo, self.pull_log, self.clock())
         batches = self.tracker.update({s["uid"]: s.get("tokens") or 0 for s in self.vm.live}, self.vm.now)
         self.vm.tokens_per_min = self.tracker.per_min
         self._keep_details()
         self._draw(batches)
+        if gone:
+            self._show_toast(SCOPE_GONE)
+
+    def _scope_gone(self) -> bool:
+        """The device in scope is not among the devices any more: it was unlinked since. The filter
+        bar's devices could not show such a scope, so it goes back to all devices, and a toast says so."""
+        st, vm = self.st, self.vm
+        if st.device == "all" or any((d.get("id") or "") == st.device for d in vm.devices):
+            return False
+        self.st = replace(st, device="all", sel=0)
+        return True
 
     def _keep_details(self) -> None:
         """Open details stay with their session when the list changes under them, and close when it has left the list."""

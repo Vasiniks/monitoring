@@ -157,8 +157,9 @@ def quota_rows(vm: ViewModel, device: str = "") -> list[dict]:
     """The quota windows for the device-first section, split for ``device``: the id of the device
     in scope, ``""`` for this machine.
 
-    Each has its account's ``short`` name and ``colour``, and ``on``, false for an account that
-    the device has no usage of in the range while another device has. ``here_frac`` is the
+    Each has its account's ``short`` name and ``colour``, and ``on``: true for an account the
+    device used in the range, false for one it did not while another device did, and ``None``
+    for one that no linked device used in the range, which is on no device. ``here_frac`` is the
     device's part of the window, as the accounts tab reads it (``tabs.account_windows``): this
     machine's as the view model has it, another device's from the window's shares ``by_device``
     (none of it where the device is not among them), and only where this machine's is known
@@ -178,7 +179,7 @@ def quota_rows(vm: ViewModel, device: str = "") -> list[dict]:
             by = q.get("by_device")
             part = by.get(device, 0.0) if isinstance(by, dict) and isinstance(part, (int, float)) else None
         out.append({**q, "short": q.get("account"), "colour": colours.get(key, C["fg2"]),
-                    "on": not (key in away and key not in here), "here_frac": part})
+                    "on": True if key in here else False if key in away else None, "here_frac": part})
     return out
 
 
@@ -343,7 +344,7 @@ def _side(buf: Buffer, rect: Rect, vm: ViewModel, st: UiState, gs: str, motion: 
                               "devices": vm.devices if several else None, "chips": chips,
                               "device": _device_name(vm, st.device) if several and selected is not None else None}),
         (draw_quotas, (quota_rows(vm, scope) if several else vm.quotas,),
-         {"harness": st.harness, "now": vm.now, "wide": True, "this": not scope,
+         {"harness": st.harness, "now": vm.now, "this": not scope,
           "here": _device_name(vm, scope) if several else None}),
         (draw_device_panel, (vm.devices, vm.demo, gs),
          {"selected": selected, "pulling": st.pulling, "fresh": fresh, "chips": chips}),

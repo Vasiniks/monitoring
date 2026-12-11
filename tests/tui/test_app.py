@@ -14,7 +14,9 @@ from textual.geometry import Region
 from textual.strip import Strip
 
 from agentmon import config
-from agentmon.demo import DemoLive, build_demo_store
+from conftest import demo_app, demo_store, demo_vm_of, pinned_now
+
+from agentmon.demo import DemoLive
 from agentmon.query import Query, fmt_tokens
 from agentmon.store import Store
 from agentmon.tui.app import AgentMon
@@ -23,6 +25,7 @@ from agentmon.tui.cells import Buffer
 from agentmon.tui.inputline import InputLine
 from agentmon.tui.layout import dashboard_layout
 from agentmon.tui.palette import C
+from agentmon.tui import app as app_module
 from agentmon.tui.state import DASHBOARD, SESSIONS, UiState, apply_action, apply_key, at_rest, pull_began, pull_ended
 
 DEMO_GAP = DemoLive.GAP
@@ -57,7 +60,7 @@ def test_search_input_flow():
 
 
 async def test_dashboard_demo_renders(tmp_path):
-    app = AgentMon(demo=True)
+    app = demo_app()
     async with app.run_test(size=(180, 52)) as pilot:
         await pilot.pause()
         text = app.query_one(Canvas).text_dump()
@@ -96,11 +99,12 @@ def test_state_defaults_and_what_the_view_model_reads():
 def test_filters_from_every_field():
     st = UiState(harness="codex", range="7d", metric="cost", device="win-desk", search="retry",
                  chips=(("account", "codex:default"), ("model", "gpt-5.5"), ("project", "~/code/infra")))
-    f = st.filters()
+    f = st.filters(pinned_now())
     assert f.harnesses == frozenset({"codex"}) and f.devices == frozenset({"win-desk"}) and f.search == "retry"
     assert f.accounts == frozenset({"codex:default"}) and f.models == frozenset({"gpt-5.5"})
     assert f.projects == frozenset({"~/code/infra"}) and f.metric == "cost" and f.range == "7d"
-    assert abs(f.since - (time.time() - 7 * 86400)) < 5
+    assert f.since == pinned_now() - 7 * 86400                              # counted back from the time it is handed
+    assert abs(st.filters().since - (time.time() - 7 * 86400)) < 5          # and from the time it is, when handed none
     assert UiState(device="").filters().devices == frozenset({""})          # "" is this device
     assert UiState(range="all").filters().since is None
 
@@ -331,14 +335,13 @@ def test_any_keys_at_any_size_draw_without_error():
     """A long random walk through the keys, drawn at every size: no exception, and the bars stay put."""
     import random
 
-    from agentmon.demo import build_demo_store
     from agentmon.query import Query
     from agentmon.tui.calendar import day_span
     from agentmon.tui.model import LiveTracker, build_view_model
     from agentmon.tui.palette import mix
     from agentmon.tui.views import draw_screen, tab_rows
 
-    store, live = build_demo_store(days=120)
+    store, live = demo_store(days=120)
     q = Query(store.reader())
     rng = random.Random(10)
     pool = (list("123456htdmvcaeyHTjk") + ["left", "right", "up", "down", "enter", "enter", "escape", "slash", "tab",
@@ -350,7 +353,7 @@ def test_any_keys_at_any_size_draw_without_error():
         if key not in vms:
             if len(vms) > 60:
                 vms.clear()
-            vms[key] = build_view_model(q, st, live, LiveTracker(), True)
+            vms[key] = demo_vm_of(q, st, live)
         vm = vms[key]
         cols, rows = sizes[step % len(sizes)]
         buf = Buffer(cols, rows)
@@ -462,7 +465,7 @@ def test_canvas_shows_the_water_where_nothing_is_claimed():
 # ── the app ──
 
 async def test_every_size_renders_and_resizes(tmp_path):
-    app = AgentMon(demo=True)
+    app = demo_app()
     async with app.run_test(size=(80, 24)) as pilot:
         await pilot.pause()
         canvas = app.query_one(Canvas)
@@ -480,7 +483,7 @@ async def test_every_size_renders_and_resizes(tmp_path):
 
 
 async def test_keys_change_the_state_and_the_frame(tmp_path):
-    app = AgentMon(demo=True)
+    app = demo_app()
     async with app.run_test(size=(180, 52)) as pilot:
         await pilot.pause()
         canvas = app.query_one(Canvas)
@@ -504,8 +507,8 @@ async def test_keys_change_the_state_and_the_frame(tmp_path):
         assert not app.st.details and "by device, then account" not in canvas.text_dump() and app.is_running
 
         await pilot.press("left", "left", "up")                          # arrows reach the calendar
-        today = date.today()
-        assert app.st.day == today - timedelta(days=8)
+        today = date.fromtimestamp(app.vm.now)
+        assert today == date.fromtimestamp(pinned_now()) and app.st.day == today - timedelta(days=8)
         assert f"{app.st.day.day} {app.st.day:%b %Y}" in canvas.text_dump().split("\n")[19]
         await pilot.press("enter")                                       # that day's sessions
         assert app.st.tab == 1 and app.st.chips == (("day", app.st.day.isoformat()),)
@@ -535,7 +538,7 @@ async def test_keys_change_the_state_and_the_frame(tmp_path):
 
 
 async def test_q_quits(tmp_path):
-    app = AgentMon(demo=True)
+    app = demo_app()
     async with app.run_test(size=(100, 30)) as pilot:
         await pilot.press("q")
         await pilot.pause()
@@ -543,7 +546,7 @@ async def test_q_quits(tmp_path):
 
 
 async def test_clicks_go_through_the_hit_map(tmp_path):
-    app = AgentMon(demo=True)
+    app = demo_app()
     async with app.run_test(size=(180, 52)) as pilot:
         await pilot.pause()
         canvas = app.query_one(Canvas)
@@ -561,7 +564,8 @@ async def test_clicks_go_through_the_hit_map(tmp_path):
         assert app.st.range == "90d"
         x, y, _, _ = dashboard_layout(180, 52)["calendar"]
         await pilot.click(offset=(x + 18 + 54 * 2, y + 2))               # Monday of the last week
-        monday = date.today() - timedelta(days=date.today().weekday())
+        today = date.fromtimestamp(pinned_now())
+        monday = today - timedelta(days=today.weekday())
         assert app.st.day == monday
         row = next(y for y in range(38, 46) if "win-desk" in bar[y][136:])
         await pilot.click(offset=(bar[row].index("win-desk", 136) + 2, row))    # its line among the devices
@@ -588,7 +592,7 @@ async def test_clicks_go_through_the_hit_map(tmp_path):
 
 async def test_rename_effect_writes_the_label(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTMON_CONFIG_DIR", str(tmp_path))
-    app = AgentMon(demo=True)
+    app = demo_app()
     async with app.run_test(size=(180, 52)) as pilot:
         await pilot.pause()
         key = app.vm.accounts[0]["key"]
@@ -601,7 +605,7 @@ async def test_rename_effect_writes_the_label(tmp_path, monkeypatch):
 
 
 async def test_copy_takes_the_selected_sessions_resume_command(tmp_path):
-    app = AgentMon(demo=True)
+    app = demo_app()
     copied = []
     app.copy_to_clipboard = copied.append
     async with app.run_test(size=(180, 52)) as pilot:
@@ -617,7 +621,7 @@ async def test_copy_takes_the_selected_sessions_resume_command(tmp_path):
 
 
 async def test_clock_tick_repaints_one_row(tmp_path):
-    app = AgentMon(demo=True)
+    app = demo_app()
     async with app.run_test(size=(180, 52)) as pilot:
         await pilot.pause()
         canvas = app.query_one(Canvas)
@@ -708,10 +712,10 @@ def test_demo_batch_times_and_catching_up(demo_runs):
 
 
 def test_demo_batches_land_in_the_store():
-    store, live = build_demo_store(days=20)
+    store, live = demo_store(days=20)
     q = Query(store.reader())
     before = {uid: q.session(uid) for uid in live}
-    t0 = time.time()
+    t0 = pinned_now()
     demo = DemoLive(store, live, t0)
     assert demo.step(t0 + 20) == {}                                      # held still by the fixture: nothing is due
     demo.next_at = t0 + 1
@@ -726,8 +730,8 @@ def test_demo_batches_land_in_the_store():
 
 
 async def test_demo_live_sessions_advance(tmp_path, demo_runs):
-    now = [time.time()]
-    app = AgentMon(demo=True, clock=lambda: now[0])
+    now = [pinned_now()]
+    app = demo_app(clock=lambda: now[0])
     async with app.run_test(size=(180, 52)) as pilot:
         await pilot.pause()
         canvas = app.query_one(Canvas)
@@ -754,13 +758,57 @@ async def test_demo_live_sessions_advance(tmp_path, demo_runs):
         assert "3 live" in text.split("\n")[0] and "3 running" in text
 
 
+async def test_a_scope_on_a_device_that_was_unlinked_goes_back_to_all_devices(tmp_path, monkeypatch):
+    """The filter bar's devices are how the scope is shown. A device that is unlinked while it is in scope is
+    not among them any more, so nothing would show the scope: it is reset, and a toast says so."""
+    monkeypatch.setattr(app_module, "TOAST_SECONDS", 30.0)
+    app = demo_app()
+    async with app.run_test(size=(180, 52)) as pilot:
+        await pilot.pause()
+        canvas = app.query_one(Canvas)
+        await pilot.press("v", "v")
+        assert app.st.device == "win-desk" and "── all time · win-desk ─" in canvas.text_dump()
+        scoped = app.vm.alltime["tokens"]
+        app._rebuild()                                                   # the data read again: a device that is there stays in scope
+        assert app.st.device == "win-desk" and app.toast == ""
+        await pilot.press("2", "down", "down")
+        assert app.st.sel == 2
+        app.store.conn.execute("DELETE FROM devices WHERE id='win-desk'")           # ``mntr unlink``, from another terminal
+        app.store.commit()
+        app._rebuild()                                                   # the next read of the data: a scan or a pull
+        assert app.st.device == "all" and app.st.sel == 0 and app.st.tab == SESSIONS
+        assert [d["id"] for d in app.vm.devices] == ["", "win-laptop"] and app.vm.alltime["tokens"] > scoped
+        rows = canvas.text_dump().split("\n")
+        assert rows[1].startswith("  all devices   █ macbook   █ win-laptop ") and "win-desk" not in rows[1]
+        frame = canvas.frame
+        assert {(frame.get(x, 1).fg, frame.get(x, 1).bold) for x in range(2, 13)} == {(C["accent"], True)}   # all devices
+        assert "device:" not in rows[1] and app.toast == app_module.SCOPE_GONE
+        assert rows[48].rstrip().endswith("│ that device is no longer linked · showing all devices │")
+        await pilot.press("1")
+        assert "── all time · all 2 devices ─" in canvas.text_dump()
+        app._rebuild()
+        assert app.st.device == "all"                                    # and it stays so
+
+
+async def test_a_scope_on_this_machine_outlives_every_unlink(tmp_path):
+    app = demo_app()
+    async with app.run_test(size=(180, 52)) as pilot:
+        await pilot.pause()
+        await pilot.press("v")
+        assert app.st.device == ""
+        app.store.conn.execute("DELETE FROM devices")
+        app.store.commit()
+        app._rebuild()
+        assert app.st.device == "" and app.toast == "" and [d["id"] for d in app.vm.devices] == [""]
+
+
 async def test_demo_without_batches_keeps_its_clock(tmp_path):
-    app = AgentMon(demo=True)                                            # held still by the fixture
+    app = demo_app()                                            # held still by the fixture
     async with app.run_test(size=(120, 40)) as pilot:
         await pilot.pause()
         total = app.vm.alltime["tokens"]
         app._tick()
-        assert app.vm.alltime["tokens"] == total and abs(app.vm.now - time.time()) < 5
+        assert app.vm.alltime["tokens"] == total and app.vm.now == pinned_now()
 
 
 async def test_an_app_on_a_store_has_no_demo_batches(tmp_path):
@@ -773,7 +821,7 @@ async def test_an_app_on_a_store_has_no_demo_batches(tmp_path):
 
 
 async def test_key_bar_offers_the_day_keys_only_with_a_calendar(tmp_path):
-    app = AgentMon(demo=True)
+    app = demo_app()
     async with app.run_test(size=(180, 30)) as pilot:
         await pilot.pause()
         canvas = app.query_one(Canvas)
@@ -790,7 +838,7 @@ async def test_key_bar_offers_the_day_keys_only_with_a_calendar(tmp_path):
 
 
 async def test_rescan_and_pull_keys_do_not_break_without_collectors(tmp_path):
-    app = AgentMon(demo=True)
+    app = demo_app()
     async with app.run_test(size=(120, 40)) as pilot:
         await pilot.press("R", "p")
         await pilot.pause()
@@ -799,7 +847,7 @@ async def test_rescan_and_pull_keys_do_not_break_without_collectors(tmp_path):
 
 async def test_motion_runs_only_while_something_moves(tmp_path, monkeypatch):
     monkeypatch.delenv("AGENTMON_MOTION", raising=False)
-    app = AgentMon(demo=True)
+    app = demo_app()
     async with app.run_test(size=(180, 52)) as pilot:
         await pilot.pause()
         assert not app.still and app._anim is None                       # a first number starts still
@@ -816,7 +864,7 @@ async def test_motion_runs_only_while_something_moves(tmp_path, monkeypatch):
 
 async def test_still_motion_never_animates(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTMON_MOTION", "still")
-    app = AgentMon(demo=True)
+    app = demo_app()
     async with app.run_test(size=(180, 52)) as pilot:
         await pilot.pause()
         canvas = app.query_one(Canvas)
@@ -831,13 +879,13 @@ async def test_still_motion_never_animates(tmp_path, monkeypatch):
 
 def test_motion_setting_comes_from_config_or_the_environment(tmp_path, monkeypatch):
     monkeypatch.delenv("AGENTMON_MOTION", raising=False)
-    assert not AgentMon(demo=True).still
+    assert not demo_app().still
     monkeypatch.setenv("AGENTMON_MOTION", "Still")
-    assert AgentMon(demo=True).still
+    assert demo_app().still
     monkeypatch.delenv("AGENTMON_MOTION")
     (tmp_path / "config.toml").write_text('motion = "still"\nglyphs = "sextant"\n')
     monkeypatch.setenv("AGENTMON_CONFIG_DIR", str(tmp_path))
-    app = AgentMon(demo=True)
+    app = demo_app()
     assert app.still and app.gs == "sextant"
 
 
@@ -856,7 +904,7 @@ def test_cli_still_launches_the_app(monkeypatch):
 
 async def test_still_mode_has_no_timer(monkeypatch):
     monkeypatch.setenv("AGENTMON_MOTION", "still")
-    app = AgentMon(demo=True)
+    app = demo_app()
     async with app.run_test(size=(180, 52)) as pilot:
         await pilot.pause(); a = app.query_one(Canvas).water_text_dump()
         await pilot.pause(0.5); assert app.query_one(Canvas).water_text_dump() == a
@@ -874,7 +922,7 @@ async def test_still_mode_has_no_timer(monkeypatch):
 
 async def test_the_water_swims_behind_the_data(monkeypatch):
     monkeypatch.delenv("AGENTMON_MOTION", raising=False)
-    app = AgentMon(demo=True)
+    app = demo_app()
     async with app.run_test(size=(180, 52)) as pilot:
         await pilot.pause()
         canvas, world = app.query_one(Canvas), app.world
@@ -895,7 +943,7 @@ async def test_the_water_swims_behind_the_data(monkeypatch):
 
 async def test_the_water_is_painted_a_row_at_a_time(monkeypatch):
     monkeypatch.delenv("AGENTMON_MOTION", raising=False)
-    app = AgentMon(demo=True)
+    app = demo_app()
     async with app.run_test(size=(180, 52)) as pilot:
         await pilot.pause()
         canvas = app.query_one(Canvas)
@@ -919,7 +967,7 @@ async def test_data_on_the_ground_colour_stands_in_the_water(monkeypatch):
     from agentmon.tui.water import ground_colors
 
     monkeypatch.setenv("AGENTMON_MOTION", "still")
-    app = AgentMon(demo=True)
+    app = demo_app()
     async with app.run_test(size=(180, 52)) as pilot:
         await pilot.pause()
         canvas, ground = app.query_one(Canvas), ground_colors(52)
@@ -940,7 +988,7 @@ async def test_data_on_the_ground_colour_stands_in_the_water(monkeypatch):
 
 async def test_the_water_follows_the_terminal_the_tab_and_the_batches(monkeypatch):
     monkeypatch.delenv("AGENTMON_MOTION", raising=False)
-    app = AgentMon(demo=True)
+    app = demo_app()
     async with app.run_test(size=(180, 52)) as pilot:
         await pilot.pause()
         canvas, world = app.query_one(Canvas), app.world
@@ -966,7 +1014,7 @@ async def test_help_dims_the_water_and_leaves_it_open(monkeypatch):
     from agentmon.tui.views.tabs import HELP_DIM
 
     monkeypatch.setenv("AGENTMON_MOTION", "still")
-    app = AgentMon(demo=True)
+    app = demo_app()
     async with app.run_test(size=(180, 52)) as pilot:
         await pilot.pause()
         canvas, world = app.query_one(Canvas), app.world
@@ -997,7 +1045,7 @@ async def test_help_dims_the_water_and_leaves_it_open(monkeypatch):
 
 async def test_a_data_frame_that_moves_no_open_cell_leaves_the_mask_alone(monkeypatch):
     monkeypatch.delenv("AGENTMON_MOTION", raising=False)
-    app = AgentMon(demo=True)
+    app = demo_app()
     async with app.run_test(size=(180, 52)) as pilot:
         await pilot.pause()
         app._water_timer.stop()

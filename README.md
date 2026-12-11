@@ -70,9 +70,11 @@ and uv stays installed.
 A quota belongs to the account, so it counts every device signed in to it, linked or not. Its bar
 has two tones: the brighter part is what one device used (an estimate), the rest was used elsewhere.
 On a device's card that is the card's device; in the table it is this device, or the one `v` picked.
+With no other device linked a bar has one tone. A bar turns yellow from 75% used and red from 90%.
 
 The top bar filters everything at once: harness, metric (tokens / cost / output / sessions)
-and time range (24h / 7d / 30d / 90d / all). A search, a device or a picked row shows up as a
+and time range (24h / 7d / 30d / 90d / all). With other devices linked it starts with the devices:
+the one in scope is lit (`v` moves on, a click picks one). A search or a picked row shows up as a
 chip next to it; `c` clears them all.
 
 Each live session is a fish in its harness colour, swimming in the empty part of the screen.

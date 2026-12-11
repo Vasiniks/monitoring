@@ -1,7 +1,9 @@
 import time
 from dataclasses import dataclass
 
-from agentmon.demo import LABELS, build_demo_store
+from conftest import demo_store, pinned_now
+
+from agentmon.demo import LABELS
 from agentmon.query import Filters, Query
 from agentmon.store import Store
 from agentmon.tui.model import LiveTracker, ViewModel, build_view_model, quota_names
@@ -14,14 +16,14 @@ class St:
     search: str = ""
     metric: str = "tokens"
 
-    def filters(self):
-        return Filters.for_range("30d")
+    def filters(self, now=None):
+        return Filters.for_range("30d", now)
 
 
 def test_demo_view_model():
-    store, live = build_demo_store()
+    store, live = demo_store()
     q = Query(store.reader())
-    vm = build_view_model(q, St(), live, LiveTracker(), True)
+    vm = build_view_model(q, St(), live, LiveTracker(), True, now=pinned_now())
     assert isinstance(vm, ViewModel) and vm.demo
     assert vm.alltime["tokens"] > 0 and len(vm.daily) == 385
     assert vm.ring_items and vm.ring_items[0][1] >= vm.ring_items[-1][1]
@@ -46,8 +48,8 @@ def test_quota_rows_name_an_account_without_its_note():
     assert names("alex@ (personal)", "alex@") == ["alex@ (personal)", "alex@"]
     assert names("(personal)", "a (b) c", "a  (b (c))", "", None) == ["(personal)", "a (b) c", "a  (b (c))", "", ""]
     assert quota_names([]) == {}
-    store, live = build_demo_store()
-    vm = build_view_model(Query(store.reader(), dict(LABELS)), St(), live, LiveTracker(), True)
+    store, live = demo_store()
+    vm = build_view_model(Query(store.reader(), dict(LABELS)), St(), live, LiveTracker(), True, now=pinned_now())
     assert [(x["account"], x["window"], x["used_pct"]) for x in sorted(vm.quotas, key=lambda x: -x["used_pct"])] == [
         ("work@acme", "weekly", 88), ("work@acme", "5h window", 82), ("codex plus", "5h window", 75),
         ("alex@", "weekly", 59), ("gemini free", "daily", 22), ("alex@", "5h window", 18)]
@@ -55,15 +57,15 @@ def test_quota_rows_name_an_account_without_its_note():
 
 
 def test_harnesses_ignore_the_filters(tmp_path):
-    store, live = build_demo_store()
+    store, live = demo_store()
     q = Query(store.reader())
 
     @dataclass
     class OnlyCodex(St):
-        def filters(self):
-            return Filters.for_range("24h", harnesses=frozenset({"codex"}))
+        def filters(self, now=None):
+            return Filters.for_range("24h", now, harnesses=frozenset({"codex"}))
 
-    vm = build_view_model(q, OnlyCodex(), live, LiveTracker(), True)
+    vm = build_view_model(q, OnlyCodex(), live, LiveTracker(), True, now=pinned_now())
     assert set(vm.alltime["by_harness"]) == {"codex"} and len(vm.harnesses) == 5
     st = Store(tmp_path / "t.sqlite", device_id="me")
     st.add_usage("qwen:1", "qwen", "qwen:default", "qwen3-coder", time.time(), input=5)
@@ -76,14 +78,14 @@ def test_harnesses_ignore_the_filters(tmp_path):
 
 
 def test_device_filter_search_metric(tmp_path):
-    store, live = build_demo_store()
+    store, live = demo_store()
     q = Query(store.reader())
-    a = build_view_model(q, St(), live, LiveTracker(), True)
-    b = build_view_model(q, St(device="win-desk"), live, LiveTracker(), True)
+    a = build_view_model(q, St(), live, LiveTracker(), True, now=pinned_now())
+    b = build_view_model(q, St(device="win-desk"), live, LiveTracker(), True, now=pinned_now())
     assert 0 < sum(r["tokens"] for r in b.models["rows"]) < sum(r["tokens"] for r in a.models["rows"])
-    c = build_view_model(q, St(metric="sessions"), live, LiveTracker(), True)
+    c = build_view_model(q, St(metric="sessions"), live, LiveTracker(), True, now=pinned_now())
     assert c.models["rows"][0]["peak"] >= 1
-    s = build_view_model(q, St(search="zzz-no-match"), live, LiveTracker(), True)
+    s = build_view_model(q, St(search="zzz-no-match"), live, LiveTracker(), True, now=pinned_now())
     assert s.sessions == []
 
 

@@ -11,7 +11,8 @@ from datetime import date
 
 import pytest
 
-from agentmon.demo import build_demo_store
+from conftest import demo_store, pinned_now
+
 from agentmon.query import Query
 from agentmon.store import Store
 from agentmon.tui.cells import Buffer
@@ -197,8 +198,8 @@ def test_two_charts_at_least_while_the_calendar_shows():
 
 @pytest.fixture(scope="module")
 def demo_vm():
-    store, live = build_demo_store()
-    return build_view_model(Query(store.reader()), UiState(), live, LiveTracker(), True)
+    store, live = demo_store()
+    return build_view_model(Query(store.reader()), UiState(), live, LiveTracker(), True, now=pinned_now())
 
 
 def rows_text(buf):
