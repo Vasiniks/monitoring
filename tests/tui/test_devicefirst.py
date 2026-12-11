@@ -108,10 +108,10 @@ def alone(vm):
 
 @pytest.fixture(scope="module")
 def vm():
-    return vm_with(UiState())
+    return vm_with(UiState(range="30d"))
 
 
-def screen(vm, st: UiState = UiState(), cols: int = 180, rows: int = 52, motion: Motion | None = None) -> Buffer:
+def screen(vm, st: UiState = UiState(range="30d"), cols: int = 180, rows: int = 52, motion: Motion | None = None) -> Buffer:
     buf = Buffer(cols, rows)
     draw_screen(buf, vm, st, "octant", "blocks", **({} if motion is None else {"motion": motion}))
     return buf
@@ -1385,7 +1385,7 @@ def test_a_window_the_device_in_scope_used_none_of_is_all_elsewhere(vm):
 
 # ── the details ──
 
-def details(vm, st=UiState(details=True), cols=180, rows=52, p=1.0) -> Buffer:
+def details(vm, st=UiState(range="30d", details=True), cols=180, rows=52, p=1.0) -> Buffer:
     b = Buffer(cols, rows)
     draw_screen(b, vm, replace(st, details=False), "octant", "blocks")
     draw_details(b, vm, st, p)
@@ -1471,7 +1471,7 @@ def test_details_unfold_from_their_middle_row(vm):
     assert text(b, t1 - 1) == text(under, t1 - 1) and "details" not in text(b, t1)              # the words on the border come last
     assert b.get(2, 0).fg == mix(under.get(2, 0).fg, C["bg0"], DETAILS_DIM * 0.5)               # the veil deepens with it
     assert all_cells(details(vm, p=1.0)) == all_cells(full)
-    st, _ = apply_key(opened(UiState(), 0.0), "enter", {"now": 50.0})                           # and through the screen
+    st, _ = apply_key(opened(UiState(range="30d"), 0.0), "enter", {"now": 50.0})                           # and through the screen
     assert st.details and st.overlay_at == 50.0
     early = screen(vm, st, motion=Motion(st, 50.0 + OVERLAY_MS / 2000))
     late = screen(vm, st, motion=Motion(st, 50.0 + OVERLAY_MS / 1000))
@@ -1483,7 +1483,7 @@ def test_details_unfold_from_their_middle_row(vm):
 
 
 def test_help_opens_over_the_details_which_are_open_already(vm):
-    st, _ = apply_key(opened(UiState(), 0.0), "enter", {"now": 50.0})
+    st, _ = apply_key(opened(UiState(range="30d"), 0.0), "enter", {"now": 50.0})
     st, _ = apply_key(st, "question_mark", {"now": 60.0})
     assert st.help and st.details and st.overlay_at == 60.0
     b = screen(vm, st, motion=Motion(st, 60.0))                          # help at p = 0: the details whole under it

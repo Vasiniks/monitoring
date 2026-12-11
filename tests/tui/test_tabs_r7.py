@@ -513,7 +513,7 @@ def test_one_device_shows_no_empty_groups(cols, rows):
 
 def test_a_linked_device_with_no_usage_and_no_device_at_all():
     for tab in THE_TABS:
-        st = UiState(tab=tab)
+        st = UiState(range="30d", tab=tab)
         vm = vm_with(st)
         vm.devices[2].update(accounts=[], totals={"today": 0, "range": 0, "all": 0}, share=0.0, tokens=0, daily=[0] * 30)
         vm.matrix = [m for m in vm.matrix if m.device_id != "win-laptop"]
@@ -670,18 +670,18 @@ def test_another_devices_card_never_shows_this_machines_share():
 
 def test_devices_are_a_ring_a_row_each_their_days_and_the_pulls():
     """mockups/v4/r7-motion, drawDevicesTab: the ring beside the table, a device every four rows, the days from row 19."""
-    vm = vm_with(UiState(tab=DEVICES))
+    vm = vm_with(UiState(range="30d", tab=DEVICES))
     assert devices_layout(180, 48, 3) == {"x": 2, "width": 176, "avail": 43, "size": (24.0, 25, 13), "pitch": 4, "vis": 3,
                                           "ring": (3, 2, 25, 13), "table": (32, 2, 146, 12), "chart": (2, 16, 128, 24),
                                           "pulls": (134, 16, 44, 27)}
-    b = screen(vm, UiState(tab=DEVICES))
+    b = screen(vm, UiState(range="30d", tab=DEVICES))
     rows = text_of(b).split("\n")
     assert rows[3].startswith("  ── devices ─") and rows[3].rstrip().endswith("─ 3 linked over the tailnet · pulled every 30 s · 1 asleep ──")
     head = rows[5]
     assert [head.index(w) for w in ("device", "system", "state", "share of all devices")] == [36, 48, 62, 140]
     assert [head.index(w) + len(w) - 1 for w in ("last pull", "today", "30d", "all time")] == [100, 112, 124, 136]
     whole = sum(d["totals"]["all"] for d in vm.devices)
-    tones = device_tones(vm, UiState(tab=DEVICES))
+    tones = device_tones(vm, UiState(range="30d", tab=DEVICES))
     assert [tones[d["id"]] for d in vm.devices] == list(GREYS)
     book = account_book(vm)
     for k, d in enumerate(vm.devices):
@@ -788,7 +788,7 @@ def test_a_pull_lights_its_devices_rows():
 
 def test_models_are_a_ring_the_list_with_its_devices_and_filled_charts():
     """mockups/v4/r7-motion, drawModelsTab: ten models beside the ring, five filled charts from row 18."""
-    st = UiState(tab=MODELS)
+    st = UiState(range="30d", tab=MODELS)
     vm = vm_with(st)
     rows_ = vm.models["rows"]
     assert models_layout(180, 48, len(rows_)) == {"x": 2, "width": 176, "avail": 43, "size": (24.0, 25, 13), "vis": 10,
@@ -845,10 +845,10 @@ def test_models_are_a_ring_the_list_with_its_devices_and_filled_charts():
     assert rows[45].rstrip().endswith("today") and b.get(161, 45).fg == C["accent"] and "Nov" in rows[45]
     assert all(not b.claimed(x, y) for y in range(46, 51) for x in range(180))      # the tank is left alone
 
-    picked = vm_with(UiState(tab=MODELS, harness="claude"))              # one harness: its models are its steps
-    b = screen(picked, UiState(tab=MODELS, harness="claude"))
+    picked = vm_with(UiState(range="30d", tab=MODELS, harness="claude"))              # one harness: its models are its steps
+    b = screen(picked, UiState(range="30d", tab=MODELS, harness="claude"))
     assert {r["harness"] for r in picked.models["rows"]} == {"claude"} and b.get(58, 7).fg == HARNESS["claude"]
-    scoped = UiState(tab=MODELS, device="win-desk")                      # a device in scope: the bar is that device's alone
+    scoped = UiState(range="30d", tab=MODELS, device="win-desk")                      # a device in scope: the bar is that device's alone
     b = screen(vm_with(scoped), scoped)
     assert {b.get(x, 7).fg for x in range(153, 165)} == {C["fg1"]}
     for cols, rows_n in SIZES + SMALLER:

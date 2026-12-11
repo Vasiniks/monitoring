@@ -199,7 +199,7 @@ def test_two_charts_at_least_while_the_calendar_shows():
 @pytest.fixture(scope="module")
 def demo_vm():
     store, live = demo_store()
-    return build_view_model(Query(store.reader()), UiState(), live, LiveTracker(), True, now=pinned_now())
+    return build_view_model(Query(store.reader()), UiState(range="30d"), live, LiveTracker(), True, now=pinned_now())
 
 
 def rows_text(buf):
@@ -212,7 +212,7 @@ def find_row(text, word):
 
 def test_demo_frame_follows_the_notes_table(demo_vm):
     buf = Buffer(180, 52)
-    draw_screen(buf, demo_vm, UiState(), "octant", "blocks")
+    draw_screen(buf, demo_vm, UiState(range="30d"), "octant", "blocks")
     text = rows_text(buf)
     assert text[0].lstrip().startswith("mntr") and "1 dashboard" in text[0] and "6 projects" in text[0]
     assert text[1].lstrip().startswith("all") and "range 30d" in text[1] and "daily" in text[1]

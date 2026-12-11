@@ -42,7 +42,7 @@ MARKED = re.compile(r"≈[\d.]+[KMB]?")           # a marked total: not the ``�
 IMPORTED_DAYS = sum(tokens for _, tokens in ESTIMATED_DAYS)
 
 
-def screen(vm, st: UiState = UiState(), cols: int = 180, rows: int = 52, gs: str = "octant", **kw) -> Buffer:
+def screen(vm, st: UiState = UiState(range="30d"), cols: int = 180, rows: int = 52, gs: str = "octant", **kw) -> Buffer:
     b = Buffer(cols, rows)
     draw_screen(b, vm, st, gs, "blocks", **kw)
     return b
@@ -56,7 +56,7 @@ def marks(b: Buffer, x0: int = 0, x1: int | None = None, y0: int = 0, y1: int | 
 
 @pytest.fixture(scope="module")
 def vm():
-    return vm_with(UiState())
+    return vm_with(UiState(range="30d"))
 
 
 def test_a_total_is_marked_when_any_of_it_is_estimated():
@@ -129,7 +129,7 @@ def test_the_dashboards_number_is_marked_while_its_total_has_estimated_tokens(vm
 # ── accounts ──
 
 def test_an_accounts_total_is_marked_on_the_accounts_tab_and_in_the_details(vm):
-    st = UiState(tab=ACCOUNTS)
+    st = UiState(range="30d", tab=ACCOUNTS)
     tab_vm = vm_with(st)
     b = screen(tab_vm, st)
     me = tab_vm.devices[0]
@@ -188,7 +188,7 @@ def test_a_devices_total_is_marked_on_the_panel_the_devices_tab_and_the_cards(vm
         {"today": 0, "range": ESTIMATED_DAYS[0][1], "all": IMPORTED_DAYS}] + [{"today": 0, "range": 0, "all": 0}] * 2
 
     # the devices tab: this machine's 30 days and all time; today has none of it
-    st = UiState(tab=DEVICES)
+    st = UiState(range="30d", tab=DEVICES)
     tab = screen(vm_with(st), st)
     me = vm.devices[0]
     assert marks(tab, y1=19) == ["≈" + fmt_tokens(me["totals"]["range"]), "≈" + fmt_tokens(me["totals"]["all"])]
@@ -198,14 +198,14 @@ def test_a_devices_total_is_marked_on_the_panel_the_devices_tab_and_the_cards(vm
     assert row[136] != " " and row[124] != " "                           # right-aligned where they were: the mark goes left
 
     # a card of the accounts tab, with its figures' column where it was
-    st = UiState(tab=ACCOUNTS)
+    st = UiState(range="30d", tab=ACCOUNTS)
     cards = screen(vm_with(st), st)
     mine, other = text(cards, 5, 3, 59), text(cards, 5, 62, 118)
     assert mine[18:].rstrip() == f"{'≈' + fmt_tokens(me['totals']['all']):>6} tokens, all time"     # before the five cells, or in them
     assert other[18] == " " and other[19:].rstrip() == f"{fmt_tokens(vm.devices[1]['totals']['all']):>5} tokens, all time"
     assert mine.index(" tokens, all time") == other.index(" tokens, all time")
 
-    codex = UiState(tab=DEVICES, harness="codex")                        # a scope the imported days are not in
+    codex = UiState(range="30d", tab=DEVICES, harness="codex")                        # a scope the imported days are not in
     assert marks(screen(vm_with(codex), codex)) == []
 
 

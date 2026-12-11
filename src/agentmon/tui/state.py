@@ -53,7 +53,7 @@ Effect = str | tuple | None
 class UiState:
     tab: int = 0                    # 0 dashboard, 1 sessions, 2 devices, 3 accounts, 4 models, 5 projects
     harness: str = "all"
-    range: str = "30d"
+    range: str = "all"
     view: str = "daily"             # the bins of the model charts: daily or hourly
     metric: str = "tokens"
     day: date | None = None         # the day the calendar's cursor is on

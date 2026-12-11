@@ -437,7 +437,7 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("-v", "--verbose", action="store_true")
     s.set_defaults(func=cmd_scan)
     s = sub.add_parser("stats", help="print a summary without the TUI")
-    s.add_argument("--range", default="30d", choices=["24h", "7d", "30d", "90d", "all"])
+    s.add_argument("--range", default="all", choices=["24h", "7d", "30d", "90d", "all"])
     s.add_argument("--no-scan", action="store_true")
     s.set_defaults(func=cmd_stats)
     sub.add_parser("doctor", help="show which harnesses were found and where").set_defaults(func=cmd_doctor)

@@ -23,7 +23,7 @@ EST_SQL = f"sum(CASE WHEN u.est=1 THEN {TOKENS_SQL} ELSE 0 END)"    # the tokens
 
 @dataclass(frozen=True)
 class Filters:
-    range: str = "30d"
+    range: str = "all"
     since: float | None = None
     until: float | None = None
     harnesses: frozenset[str] | None = None

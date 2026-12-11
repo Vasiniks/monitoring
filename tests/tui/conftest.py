@@ -110,8 +110,8 @@ def demo_app(**kw):
 
 @pytest.fixture
 def vm_fixture() -> ViewModel:
-    """The demo data as the app first shows it: ``UiState()`` and a fresh ``LiveTracker``."""
-    return vm_with(UiState())
+    """The demo data as the app shows it on the last 30 days: ``UiState(range="30d")`` and a fresh ``LiveTracker``."""
+    return vm_with(UiState(range="30d"))
 
 
 def demo_frame_180x52():

@@ -91,7 +91,7 @@ def test_the_once_fragile_tests_pass_at_any_time_of_day(test, hhmm):
     the tests hold at all of them."""
     with clock_at(hhmm):
         assert datetime.fromtimestamp(pinned_now()).strftime("%H:%M") == hhmm
-        test(vm_with(UiState()))
+        test(vm_with(UiState(range="30d")))
 
 
 def test_the_demo_is_another_at_another_time_of_day():

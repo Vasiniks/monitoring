@@ -17,7 +17,7 @@ from agentmon import config
 from conftest import demo_app, demo_store, demo_vm_of, pinned_now
 
 from agentmon.demo import DemoLive
-from agentmon.query import Query, fmt_tokens
+from agentmon.query import Filters, Query, fmt_tokens
 from agentmon.store import Store
 from agentmon.tui.app import AgentMon
 from agentmon.tui.canvas import Canvas
@@ -40,15 +40,15 @@ def demo_holds_still(monkeypatch):
 # ── the brief's tests ──
 
 def test_apply_key_cycles():
-    st, _ = apply_key(UiState(), "t", {}); assert st.range == "90d"
-    st, _ = apply_key(UiState(), "h", {"harnesses": ["claude", "opencode"]}); assert st.harness == "claude"
-    st, eff = apply_key(UiState(), "escape", {}); assert eff == "quit"
-    st, eff = apply_key(UiState(day=date(2026, 1, 1)), "escape", {}); assert st.day is None and eff is None
-    st, _ = apply_key(UiState(), "m", {}); assert st.metric == "cost"
-    st, _ = apply_key(UiState(tab=4, sel=0), "enter", {"row": ("model", "claude-opus-5-5")})
+    st, _ = apply_key(UiState(range="30d"), "t", {}); assert st.range == "90d"
+    st, _ = apply_key(UiState(range="30d"), "h", {"harnesses": ["claude", "opencode"]}); assert st.harness == "claude"
+    st, eff = apply_key(UiState(range="30d"), "escape", {}); assert eff == "quit"
+    st, eff = apply_key(UiState(range="30d", day=date(2026, 1, 1)), "escape", {}); assert st.day is None and eff is None
+    st, _ = apply_key(UiState(range="30d"), "m", {}); assert st.metric == "cost"
+    st, _ = apply_key(UiState(range="30d", tab=4, sel=0), "enter", {"row": ("model", "claude-opus-5-5")})
     assert ("model", "claude-opus-5-5") in st.chips and st.filters().models == frozenset({"claude-opus-5-5"})
     st, _ = apply_key(st, "c", {}); assert st.chips == () and st.search == ""
-    st, eff = apply_key(UiState(), "p", {}); assert eff == "pull"
+    st, eff = apply_key(UiState(range="30d"), "p", {}); assert eff == "pull"
 
 
 def test_search_input_flow():
@@ -87,13 +87,19 @@ def keys(st, *names, ctx=None):
 
 
 def test_state_defaults_and_what_the_view_model_reads():
-    st = UiState()
+    st = UiState(range="30d")
     assert (st.tab, st.harness, st.range, st.view, st.metric, st.day, st.sel) == (0, "all", "30d", "daily", "tokens", None, 0)
     assert (st.help, st.detail, st.device, st.chips, st.search, st.input) == (False, None, "all", (), "", None)
     f = st.filters()                                          # R23: filters(), view, device, search, metric
     assert f.range == "30d" and f.since and f.until is None and f.metric == "tokens"
     assert f.harnesses is None and f.accounts is None and f.models is None and f.projects is None
     assert f.devices is None and f.search == ""
+
+
+def test_the_app_and_the_query_open_on_all_time():
+    """All time is what opencode stats and Claude Code's /usage count, so the totals match them at first."""
+    assert UiState().range == "all" and Filters().range == "all"
+    assert UiState().filters().since is None and Filters().since is None
 
 
 def test_filters_from_every_field():
@@ -116,27 +122,27 @@ def test_filters_from_every_field():
 
 def test_tabs_harness_range_view_metric_device():
     for i, k in enumerate("123456"):
-        assert apply_key(UiState(tab=3, sel=4, detail="x"), k, {})[0].tab == i
-    st = apply_key(UiState(tab=1, sel=4, detail="x"), "3", {})[0]
+        assert apply_key(UiState(range="30d", tab=3, sel=4, detail="x"), k, {})[0].tab == i
+    st = apply_key(UiState(range="30d", tab=1, sel=4, detail="x"), "3", {})[0]
     assert st.sel == 0 and st.detail is None                                # a new tab starts at its top
-    assert apply_key(UiState(tab=1, sel=4), "2", {})[0].sel == 4            # the same tab keeps its place
-    assert apply_key(UiState(tab=5), "tab", {})[0].tab == 0 and apply_key(UiState(), "shift+tab", {})[0].tab == 5
+    assert apply_key(UiState(range="30d", tab=1, sel=4), "2", {})[0].sel == 4            # the same tab keeps its place
+    assert apply_key(UiState(range="30d", tab=5), "tab", {})[0].tab == 0 and apply_key(UiState(range="30d"), "shift+tab", {})[0].tab == 5
 
     ctx = {"harnesses": ["claude", "opencode"]}
-    st, _ = keys(UiState(), "h", "h", ctx=ctx); assert st.harness == "opencode"
+    st, _ = keys(UiState(range="30d"), "h", "h", ctx=ctx); assert st.harness == "opencode"
     st, _ = apply_key(st, "h", ctx); assert st.harness == "all"
     st, _ = apply_key(st, "H", ctx); assert st.harness == "opencode"
-    assert apply_key(UiState(harness="gone"), "h", ctx)[0].harness == "all"  # a harness no longer there
-    assert apply_key(UiState(harness="claude"), "a", ctx)[0].harness == "all"
-    assert apply_key(UiState(), "h", {})[0].harness == "all"
+    assert apply_key(UiState(range="30d", harness="gone"), "h", ctx)[0].harness == "all"  # a harness no longer there
+    assert apply_key(UiState(range="30d", harness="claude"), "a", ctx)[0].harness == "all"
+    assert apply_key(UiState(range="30d"), "h", {})[0].harness == "all"
 
     order = []
-    st = UiState()
+    st = UiState(range="30d")
     for _ in range(5):
         st, _ = apply_key(st, "t", {}); order.append(st.range)
     assert order == ["90d", "all", "24h", "7d", "30d"]
-    assert apply_key(UiState(), "T", {})[0].range == "7d"
-    assert apply_key(UiState(), "d", {})[0].view == "hourly" and apply_key(UiState(view="hourly"), "d", {})[0].view == "daily"
+    assert apply_key(UiState(range="30d"), "T", {})[0].range == "7d"
+    assert apply_key(UiState(range="30d"), "d", {})[0].view == "hourly" and apply_key(UiState(range="30d", view="hourly"), "d", {})[0].view == "daily"
     order = []
     for _ in range(4):
         st, _ = apply_key(st, "m", {}); order.append(st.metric)
@@ -144,7 +150,7 @@ def test_tabs_harness_range_view_metric_device():
 
     ctx = {"devices": ["", "win-desk"]}                                     # R7: v goes through all and the ids
     seen = []
-    st = UiState()
+    st = UiState(range="30d")
     for _ in range(4):
         st, _ = apply_key(st, "v", ctx); seen.append(st.device)
     assert seen == ["", "win-desk", "all", ""]
@@ -194,18 +200,18 @@ def test_enter():
 
 
 def test_enter_opens_the_dashboards_details_and_enter_or_escape_closes_them():
-    st, effect = apply_key(UiState(), "enter", {})
-    assert st == UiState(details=True) and effect is None
-    assert apply_key(st, "enter", {})[0] == UiState() and apply_key(st, "escape", {}) == (UiState(), None)
-    held = UiState(details=True, device="win-desk", chips=(("model", "m"),))
+    st, effect = apply_key(UiState(range="30d"), "enter", {})
+    assert st == UiState(range="30d", details=True) and effect is None
+    assert apply_key(st, "enter", {})[0] == UiState(range="30d") and apply_key(st, "escape", {}) == (UiState(range="30d"), None)
+    held = UiState(range="30d", details=True, device="win-desk", chips=(("model", "m"),))
     assert apply_key(held, "escape", {})[0] == replace(held, details=False)          # escape closes them first, alone
     assert apply_key(st, "down", {"span": (date(2026, 1, 1), date(2026, 12, 3))})[0] == st     # the arrows wait
     assert apply_key(st, "t", {})[0] == UiState(details=True, range="90d")           # the filters still answer
-    assert apply_key(st, "v", {"devices": ["", "win-desk"]})[0] == UiState(details=True, device="")
-    assert apply_key(st, "2", {})[0] == UiState(tab=SESSIONS) and apply_key(st, "tab", {})[0] == UiState(tab=SESSIONS)   # a tab closes them
+    assert apply_key(st, "v", {"devices": ["", "win-desk"]})[0] == UiState(range="30d", details=True, device="")
+    assert apply_key(st, "2", {})[0] == UiState(range="30d", tab=SESSIONS) and apply_key(st, "tab", {})[0] == UiState(range="30d", tab=SESSIONS)   # a tab closes them
     assert apply_key(st, "slash", {})[0].details is False
-    assert apply_action(st, "tab:2", {}) == (UiState(), None)                        # a click closes them, and does no more
-    assert apply_action(st, "details:close", {}) == (UiState(), None)
+    assert apply_action(st, "tab:2", {}) == (UiState(range="30d"), None)                        # a click closes them, and does no more
+    assert apply_action(st, "details:close", {}) == (UiState(range="30d"), None)
     over, _ = apply_key(st, "question_mark", {})                                     # help opens over them,
     assert over.help and over.details
     back, _ = apply_key(over, "escape", {})
@@ -484,10 +490,11 @@ async def test_every_size_renders_and_resizes(tmp_path):
 
 async def test_keys_change_the_state_and_the_frame(tmp_path):
     app = demo_app()
+    app.st = UiState(range="30d")                      # the app opens on the last 30 days
     async with app.run_test(size=(180, 52)) as pilot:
         await pilot.pause()
         canvas = app.query_one(Canvas)
-        assert app.st == UiState() and "range 30d" in canvas.text_dump()
+        assert app.st == UiState(range="30d") and "range 30d" in canvas.text_dump()
         await pilot.press("t")
         assert app.st.range == "90d" and "range 90d" in canvas.text_dump()
         await pilot.press("m", "d")
@@ -547,6 +554,7 @@ async def test_q_quits(tmp_path):
 
 async def test_clicks_go_through_the_hit_map(tmp_path):
     app = demo_app()
+    app.st = UiState(range="30d")                      # the app opens on the last 30 days
     async with app.run_test(size=(180, 52)) as pilot:
         await pilot.pause()
         canvas = app.query_one(Canvas)

@@ -212,14 +212,14 @@ def test_peer_session_detail_has_no_resume_and_no_path(vm_fixture):
 
 def test_view_model_counts_sessions_with_and_without_the_search(vm_fixture):
     q, _ = demo_query()
-    assert vm_fixture.sessions_matched == vm_fixture.sessions_total == q.session_count(UiState().filters(pinned_now()))
+    assert vm_fixture.sessions_matched == vm_fixture.sessions_total == q.session_count(UiState(range="30d").filters(pinned_now()))
     assert vm_fixture.sessions_matched >= len(vm_fixture.sessions) > 100 and vm_fixture.detail is None
     project = vm_fixture.sessions[0]["project"]
-    for st in (UiState(search="websocket"), UiState(chips=(("project", project),)),
-               UiState(chips=(("day", date.fromtimestamp(vm_fixture.now).isoformat()),))):
+    for st in (UiState(range="30d", search="websocket"), UiState(range="30d", chips=(("project", project),)),
+               UiState(range="30d", chips=(("day", date.fromtimestamp(vm_fixture.now).isoformat()),))):
         vm = vm_with(st)
         assert 0 < vm.sessions_matched == len(vm.sessions) < vm.sessions_total == vm_fixture.sessions_total
-    harness = vm_with(UiState(harness="codex"))                         # the harness is no chip: it is the whole list
+    harness = vm_with(UiState(range="30d", harness="codex"))                         # the harness is no chip: it is the whole list
     assert harness.sessions_matched == harness.sessions_total < vm_fixture.sessions_total
     everything = vm_with(UiState(range="all"))
     assert everything.sessions_matched > len(everything.sessions) == SESSIONS_LISTED
@@ -286,7 +286,7 @@ def test_details_come_with_the_view_model(vm_fixture):
 # ── the sessions table ──
 
 def test_sessions_are_on_the_mockups_columns(vm_fixture):
-    b = screen(vm_fixture, UiState(tab=1))
+    b = screen(vm_fixture, UiState(range="30d", tab=1))
     rows = text_of(b).split("\n")
     assert rows[3].startswith("  ── sessions ─") and rows[3].rstrip().endswith(", newest first ──") and len(rows[3].rstrip()) == 178
     assert rows[3].rstrip().endswith(f" {vm_fixture.sessions_matched:,} · by device, newest first ──")
@@ -408,7 +408,7 @@ def test_the_selection_is_never_on_a_devices_line(vm_fixture):
 
 def test_search_and_chips_narrow_the_list_and_the_rule_says_so(vm_fixture):
     total = vm_fixture.sessions_total
-    st = UiState(tab=1, search="websocket")
+    st = UiState(range="30d", tab=1, search="websocket")
     vm = vm_with(st)
     rows = text_of(screen(vm, st)).split("\n")
     assert rows[3].rstrip().endswith(f" {len(vm.sessions)} of {total:,} · by device, newest first ──")
@@ -416,17 +416,17 @@ def test_search_and_chips_narrow_the_list_and_the_rule_says_so(vm_fixture):
     listed = [y for y in range(7, 46) if (b.hit_at(10, y) or "").startswith("row:")]
     assert "search: websocket ×" in rows[1] and len(listed) == len(vm.sessions) and all("websocket" in rows[y] for y in listed)
     for text, field in (("feat/fix", "branch"), ("sqlite-utils", "project"), ("gpt-5.5", "model")):
-        found = vm_with(UiState(tab=1, search=text)).sessions
+        found = vm_with(UiState(range="30d", tab=1, search=text)).sessions
         assert found and all(text in s[field] for s in found)
     sid = vm_fixture.sessions[4]["sid"]
-    assert [s["sid"] for s in vm_with(UiState(tab=1, search=sid)).sessions] == [sid]
+    assert [s["sid"] for s in vm_with(UiState(range="30d", tab=1, search=sid)).sessions] == [sid]
     key = next(s["project"] for s in vm_fixture.sessions if not s["device"])
-    st = UiState(tab=1, chips=(("project", key),))
+    st = UiState(range="30d", tab=1, chips=(("project", key),))
     vm = vm_with(st)
     assert 0 < len(vm.sessions) < total and all(s["project"].rsplit("/", 1)[-1] == key.rsplit("/", 1)[-1] for s in vm.sessions)
     assert f" {len(vm.sessions)} of {total:,} · by device, newest first ──" in screen(vm, st).row_text(3)
 
-    st = UiState(tab=1, search="zzz-no-match")
+    st = UiState(range="30d", tab=1, search="zzz-no-match")
     b = screen(vm_with(st), st)
     text = text_of(b)
     assert f"0 of {total:,} · by device, newest first" in text and "no sessions match the filters" in text
@@ -437,11 +437,11 @@ def test_search_and_chips_narrow_the_list_and_the_rule_says_so(vm_fixture):
 
 def test_more_sessions_than_are_listed(vm_fixture):
     vm_fixture.sessions_matched = vm_fixture.sessions_total = 12345
-    assert sessions_note(vm_fixture, UiState(tab=1)) == f"12,345 · by device, newest {len(vm_fixture.sessions)}"
+    assert sessions_note(vm_fixture, UiState(range="30d", tab=1)) == f"12,345 · by device, newest {len(vm_fixture.sessions)}"
     vm_fixture.sessions_matched = None
-    assert sessions_note(vm_fixture, UiState(tab=1)) == f"{len(vm_fixture.sessions)} · by device, newest first"   # a view model with no counts
+    assert sessions_note(vm_fixture, UiState(range="30d", tab=1)) == f"{len(vm_fixture.sessions)} · by device, newest first"   # a view model with no counts
     vm_fixture.devices = vm_fixture.devices[:1]                          # one device: nothing to group by
-    assert sessions_note(vm_fixture, UiState(tab=1)) == f"{len(vm_fixture.sessions)} · newest first"
+    assert sessions_note(vm_fixture, UiState(range="30d", tab=1)) == f"{len(vm_fixture.sessions)} · newest first"
 
 
 LONG = "Wwwwwwwwww 汉字汉字 " * 30
@@ -504,7 +504,7 @@ def test_columns_fit_and_keep_their_order_at_every_width():
 
 def detail_state(vm, pick):
     s = next(s for s in vm.sessions if pick(s))
-    st = UiState(tab=1, sel=vm.sessions.index(s), detail=s["uid"])
+    st = UiState(range="30d", tab=1, sel=vm.sessions.index(s), detail=s["uid"])
     return vm_with(st), st
 
 
@@ -641,7 +641,7 @@ CARDS = (3, 62, 121)        # where the three devices' cards start at 180 column
 
 def test_accounts_are_a_card_per_device_and_a_table(vm_fixture):
     """mockups/v4/r7-motion, drawAccountsTab: three cards from row 3, the table of every account from row 35."""
-    b = screen(vm_fixture, UiState(tab=3))
+    b = screen(vm_fixture, UiState(range="30d", tab=3))
     rows = text_of(b).split("\n")
     assert {a["label"]: (a["harness"], a["plan"]) for a in vm_fixture.accounts} == {k: v[:2] for k, v in MOCKUP_ACCOUNTS.items()}
     assert accounts_plan(180, 48, 3, 6) == {"margin": 3, "gap": 3, "cols": 3, "cw": 56, "card": 31, "k": 4, "pitch": 3,
@@ -1065,14 +1065,14 @@ def test_a_click_on_a_row_selects_it():
 
 def test_search_hint_counts_the_sessions_left(vm_fixture):
     total = vm_fixture.sessions_total
-    open_ = UiState(tab=1, input=InputLine("/", "", 0))
+    open_ = UiState(range="30d", tab=1, input=InputLine("/", "", 0))
     assert input_hint(vm_fixture, open_) == f"{total:,} sessions · enter keep · esc clear"
     st = replace(open_, input=InputLine("/", "websocket", 9), search="websocket")
     vm = vm_with(st)
     assert input_hint(vm, st) == f"{len(vm.sessions)} of {total:,} sessions · enter keep · esc clear"
     assert screen(vm, st).row_text(51).rstrip().endswith(f"{len(vm.sessions)} of {total:,} sessions · enter keep · esc clear")
-    assert input_hint(vm, UiState(tab=2, input=InputLine("rename a ▸", "a", 1), rename="k")) == "enter save · esc cancel"
-    assert input_hint(vm, UiState(tab=1)) == ""
+    assert input_hint(vm, UiState(range="30d", tab=2, input=InputLine("rename a ▸", "a", 1), rename="k")) == "enter save · esc cancel"
+    assert input_hint(vm, UiState(range="30d", tab=1)) == ""
     vm.sessions_matched = vm.sessions_total = None                        # a view model with no counts
     assert input_hint(vm, st).startswith(f"{len(vm.sessions)} of {len(vm.sessions)} sessions")
 
@@ -1192,6 +1192,7 @@ async def test_details_close_when_their_session_leaves_the_list(tmp_path):
 
 async def test_help_opens_from_any_tab_and_takes_the_keys(tmp_path):
     app = demo_app()
+    app.st = UiState(range="30d")                      # the app opens on the last 30 days
     async with app.run_test(size=(180, 52)) as pilot:
         await pilot.pause()
         canvas = app.query_one(Canvas)
@@ -1257,6 +1258,7 @@ async def test_clicks_select_a_session_and_an_account(tmp_path):
 
 async def test_search_filters_the_sessions_as_it_is_typed(tmp_path):
     app = demo_app()
+    app.st = UiState(range="30d")                      # the app opens on the last 30 days
     async with app.run_test(size=(180, 52)) as pilot:
         await pilot.pause()
         canvas = app.query_one(Canvas)
