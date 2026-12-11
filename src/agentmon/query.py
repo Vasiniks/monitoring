@@ -584,3 +584,96 @@ class Query:
     def last_scan(self) -> float | None:
         r = self.conn.execute("SELECT value FROM meta WHERE key='last_scan'").fetchone()
         return float(r[0]) if r else None
+
+
+# ---- r7: device x account ---------------------------------------------------
+@dataclass(frozen=True)
+class MatrixRow:
+    """Tokens one device used on one account. ``device_id`` is "" for this machine, as in the usage rows."""
+
+    device_id: str
+    device_name: str
+    is_self: bool
+    harness: str
+    account: str
+    tokens: int
+
+
+def _query(store) -> Query:
+    return store if isinstance(store, Query) else Query(store.conn)
+
+
+def _self_ids(store) -> tuple[str, ...]:
+    own = getattr(store, "device_id", None)
+    return ("", own) if own else ("",)
+
+
+def _range_filters(store, start, end, harness, filters, this_name=None):
+    base = filters or Filters(range="all")
+    f = replace(base, since=start, until=end, devices=None,
+                harnesses=frozenset({harness}) if harness else base.harnesses)
+    return _query(store), f
+
+
+def _cube(store, start, end, harness, filters, device=None):
+    """Tokens per (device, harness, account, hour) for hours in [start, end): the one query behind the
+    matrix and the daily split."""
+    q, f = _range_filters(store, start, end, harness, filters)
+    if device is not None:
+        f = replace(f, devices=frozenset({device}))
+    w, p = q._usage_where(f)
+    return q, q.conn.execute(
+        f"SELECT u.device, u.harness, u.account, u.hour, sum({TOKENS_SQL}) FROM usage u WHERE {w} "
+        "GROUP BY 1,2,3,4", p).fetchall()
+
+
+def _matrix(q: Query, cube: list, this_name: str | None) -> list[MatrixRow]:
+    tot: dict[tuple, int] = {}
+    for dev, h, acct, _hour, t in cube:
+        if t:
+            tot[(dev, h, acct)] = tot.get((dev, h, acct), 0) + int(t)
+    names = {r[0]: r[1] for r in q.conn.execute("SELECT id, name FROM devices")}
+    me = this_name or platform.node() or "this device"
+    out = [MatrixRow(d, me if d == "" else (names.get(d) or d), d == "", h, a, t) for (d, h, a), t in tot.items() if t > 0]
+    out.sort(key=lambda m: (not m.is_self, m.device_name, m.device_id, -m.tokens, m.account))
+    return out
+
+
+def _daily(cube: list, by: str) -> dict[date, dict[str, int]]:
+    if by not in ("device", "account"):
+        raise ValueError("by must be 'device' or 'account'")
+    i = 0 if by == "device" else 2
+    out: dict[date, dict[str, int]] = {}
+    for row in cube:
+        if row[4]:
+            day = out.setdefault(datetime.fromtimestamp(row[3]).date(), {})
+            day[row[i]] = day.get(row[i], 0) + int(row[4])
+    return dict(sorted(out.items()))
+
+
+def device_account_matrix(store, start: float | None, end: float | None, *, harness: str | None = None,
+                          filters: Filters | None = None, this_name: str | None = None) -> list[MatrixRow]:
+    """Tokens per (device, account) for hours in [start, end). This machine's rows come first, then the
+    other devices by name; within a device the biggest account first. ``filters`` adds the view's other
+    filters (its range and devices are replaced)."""
+    q, cube = _cube(store, start, end, harness, filters)
+    return _matrix(q, cube, this_name)
+
+
+def device_daily(store, start: float | None, end: float | None, *, by: str = "device",
+                 device: str | None = None, filters: Filters | None = None) -> dict[date, dict[str, int]]:
+    """Tokens per local calendar day and per ``by`` ("device": the device id, "" for this machine, or
+    "account": the account key), for hours in [start, end). ``device`` keeps one device's rows only."""
+    return _daily(_cube(store, start, end, None, filters, device)[1], by)
+
+
+def quota_split(store, account: str, window_start: float, window_end: float, device_id: str) -> tuple[int, int]:
+    """(tokens ``device_id`` used on ``account`` in the window, tokens every device used there).
+    A quota counts every device signed in to the account, so the rest is "elsewhere"."""
+    conn = _query(store).conn
+    here = "" if device_id in _self_ids(store) else device_id
+    r = conn.execute(
+        f"SELECT sum(CASE WHEN u.device=? THEN {TOKENS_SQL} ELSE 0 END), sum({TOKENS_SQL}) FROM usage u "
+        "WHERE u.account=? AND u.hour >= ? AND u.hour < ?",
+        (here, account, hour_of(window_start), window_end)).fetchone()
+    return int(r[0] or 0), int(r[1] or 0)

@@ -202,7 +202,7 @@ def test_a_pull_counts_devices_rows_and_live(tmp_path, monkeypatch):
     live = {"deva": [{"uid": "claude:s1", "harness": "claude", "since": 1.0}], "devb": [], "gone": [{"uid": "x", "harness": "y", "since": 1}]}
     pulls = Pulls(monkeypatch, then, live)
     got = pull_linked(lambda: b, "dev0")                                    # nothing answers a hello here: no serve
-    assert got == Pulled("pulled", 2, 1, 2, {"deva": live["deva"]})         # a device that was not pulled has no live
+    assert got == Pulled("pulled", 2, 1, 2, {"deva": live["deva"]}, {"deva": 900})         # a device that was not pulled has no live
     assert pulls.calls[0][0] is b and pulls.calls[0][2] == KEY
 
 

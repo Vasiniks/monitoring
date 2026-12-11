@@ -48,7 +48,7 @@ from textual.timer import Timer
 
 from .. import config
 from ..collectors import build, live_sessions, scan_all
-from ..query import Query
+from ..query import TOKENS_SQL, Query
 from ..store import Store
 from ..sync import LinkConfig, puller
 from .calendar import day_span
@@ -57,7 +57,7 @@ from .cells import Buffer
 from .glyphs import detect_glyphs, detect_hero_font
 from .hero import DigitFlash, hero_text
 from .layout import dashboard_layout
-from .model import LiveTracker, ViewModel, build_view_model, peer_live_map
+from .model import LiveTracker, ViewModel, build_view_model, peer_live_map, pull_log, record_pulls
 from .modelchart import TodayGrow
 from .palette import C
 from .state import DASHBOARD, SESSIONS, UiState, apply_action, apply_key, apply_paste
@@ -82,6 +82,7 @@ class Pulled:
     reached: int = 0            # those that answered
     rows: int = 0               # the rows they sent
     live: dict[str, list[dict]] = field(default_factory=dict)   # their live sessions, by device id
+    tokens: dict[str, int] = field(default_factory=dict)        # tokens newly inserted, by device id
 
     def words(self) -> str:
         """The toast after ``p``."""
@@ -97,6 +98,12 @@ class Pulled:
             return "no linked device answered"
         of = f" of {self.devices}" if self.reached < self.devices else ""
         return f"pulled {self.reached}{of} device{'' if self.devices == 1 else 's'}"
+
+
+def _device_tokens(into: Store) -> dict[str, int]:
+    """All-time tokens per device id in the index."""
+    return {r[0]: int(r[1] or 0) for r in into.conn.execute(
+        f"SELECT u.device, sum({TOKENS_SQL}) FROM usage u GROUP BY u.device")}
 
 
 def pull_linked(store: Callable[[], Store], device_id: str) -> Pulled:
@@ -116,10 +123,14 @@ def pull_linked(store: Callable[[], Store], device_id: str) -> Pulled:
         live = puller.fetch_peer_live(link, key, device_id=device_id)
         return Pulled("serve", live={pid: found for pid, found in live.items() if found})
     into = store()
+    before = _device_tokens(into)
     rows = puller.pull_all(into, link, key)
+    after = _device_tokens(into)
+    gained = {pid: after.get(pid, 0) - before.get(pid, 0) for pid in rows}
     synced = {r[0] for r in into.conn.execute("SELECT id FROM devices WHERE state='synced'")}
     live = {pid: found for pid, found in puller.peer_live().items() if pid in rows and found}
-    return Pulled("pulled", len(rows), len(synced & set(rows)), sum(rows.values()), live)
+    return Pulled("pulled", len(rows), len(synced & set(rows)), sum(rows.values()), live,
+                  {pid: n for pid, n in gained.items() if n > 0})
 
 
 class AgentMon(App):
@@ -151,6 +162,7 @@ class AgentMon(App):
         self.pulling = False
         self._pull_asked = False                        # ``p`` waits for the pull under way: it gets a toast
         self._pull_status = "unlinked"                  # what the last pull came to; none yet is no link yet
+        self.pull_log = pull_log()                      # the PullEvents of the last pulls, for the view model
         self._pull_store: Store | None = None           # the puller's own connection, never the scanner's
         self.scanning = False
         self.progress_msg = ""
@@ -283,6 +295,8 @@ class AgentMon(App):
         changed = (result.status in ("pulled", "serve") or result.status != self._pull_status
                    or result.live != self.peer_live)
         self._pull_status, self.peer_live = result.status, result.live
+        if result.tokens:
+            record_pulls(self.pull_log, result.tokens, self.clock())
         if changed:
             self._rebuild()
         if asked:
@@ -300,7 +314,7 @@ class AgentMon(App):
     def _rebuild(self) -> None:
         """Read the data for the current state again, then draw."""
         live = {**peer_live_map(self.peer_live), **self.live_map}       # this device's own win a clash of uids
-        self.vm = build_view_model(self.q, self.st, live, self.tracker, self.demo)
+        self.vm = build_view_model(self.q, self.st, live, self.tracker, self.demo, self.pull_log)
         self.vm.now = self.clock()
         batches = self.tracker.update({s["uid"]: s.get("tokens") or 0 for s in self.vm.live}, self.vm.now)
         self.vm.tokens_per_min = self.tracker.per_min
