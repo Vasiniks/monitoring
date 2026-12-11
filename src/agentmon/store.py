@@ -106,6 +106,7 @@ CREATE TABLE IF NOT EXISTS devices(
   epoch TEXT
 );
 CREATE TABLE IF NOT EXISTS seen(key TEXT PRIMARY KEY) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS stats_hw(day TEXT NOT NULL, model TEXT NOT NULL, tokens INTEGER NOT NULL, PRIMARY KEY(day, model));
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
 """
 
@@ -434,19 +435,38 @@ class Store:
                 changed += 1
         return changed
 
-    def zero_estimated_of_other_accounts(self, listed: set[tuple[str, str]], accounts: set[str]) -> int:
-        """Set to 0 the estimates of a ``(YYYY-MM-DD, model)`` in ``listed`` that sit under an account none of
-        ``accounts`` is: the config dir was signed in to another account when they were made."""
-        n = 0
-        for uid, model, hour, account in self.conn.execute(
-                "SELECT uid,model,hour,account FROM usage WHERE est=1 AND device='' AND cache_read>0").fetchall():
-            if account not in accounts and (uid.rsplit(":", 1)[-1], model) in listed:
+    def raise_stats_hw(self, items: dict[tuple[str, str], int]) -> None:
+        """Local high-water marks of what stats files said per (``YYYY-MM-DD``, model): they only go up.
+        Never synced: they are this device's memory of what Claude Code counted."""
+        self.conn.executemany(
+            "INSERT INTO stats_hw(day,model,tokens) VALUES(?,?,?) ON CONFLICT(day,model) DO UPDATE SET "
+            "tokens=max(tokens, excluded.tokens)", [(d, m, int(n)) for (d, m), n in items.items()])
+
+    def stats_hw(self) -> dict[tuple[str, str], int]:
+        return {(r[0], r[1]): int(r[2]) for r in self.conn.execute("SELECT day, model, tokens FROM stats_hw")}
+
+    def estimated_accounts(self) -> dict[tuple[str, str], str]:
+        """The account each estimated (uid, model) is on now (the row with tokens, else any)."""
+        out: dict[tuple[str, str], str] = {}
+        for uid, model, account, n in self.conn.execute(
+                "SELECT uid, model, account, cache_read FROM usage WHERE est=1 AND device='' ORDER BY cache_read"):
+            out[(uid, model)] = account
+        return out
+
+    def take_legacy_estimates(self) -> dict[tuple[str, str], int]:
+        """Estimates written per account (``cc-stats:<account>:<day>``, an earlier layout): set them to 0 and
+        return their tokens per (day, model), to seed the high-water marks."""
+        out: dict[tuple[str, str], int] = {}
+        for uid, model, hour, account, n in self.conn.execute(
+                "SELECT uid, model, hour, account, cache_read FROM usage WHERE est=1 AND device='' "
+                "AND uid LIKE 'cc-stats:%:%' AND (cache_read>0 OR 1)").fetchall():
+            if n:
+                k = (uid.rsplit(":", 1)[-1], model)
+                out[k] = out.get(k, 0) + int(n)
                 self.conn.execute(
-                    "UPDATE usage SET input=0, output=0, cache_read=0, cache_write=0, reasoning=0, requests=0, "
-                    "cost=0, rev=? WHERE uid=? AND model=? AND hour=? AND account=?",
+                    "UPDATE usage SET cache_read=0, rev=? WHERE uid=? AND model=? AND hour=? AND account=?",
                     (self.next_rev(), uid, model, hour, account))
-                n += 1
-        return n
+        return out
 
     def clear_usage(self, uid: str) -> None:
         self.conn.execute("DELETE FROM usage WHERE uid=?", (uid,))

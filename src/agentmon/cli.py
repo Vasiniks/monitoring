@@ -431,7 +431,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = p.add_subparsers(dest="cmd")
     s = sub.add_parser("scan", help="update the index and exit")
     s.add_argument("--reset", action="store_true", help="rebuild the index from scratch: this drops history whose transcripts are gone "
-                   "(Claude days that stats-cache.json still has come back, marked ≈)")
+                   "(days imported from Claude's stats-cache.json are kept, marked ≈)")
     s.add_argument("-v", "--verbose", action="store_true")
     s.set_defaults(func=cmd_scan)
     s = sub.add_parser("stats", help="print a summary without the TUI")

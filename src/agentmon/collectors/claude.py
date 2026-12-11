@@ -127,60 +127,75 @@ class ClaudeCollector(Collector):
     def scan(self, store: Store, progress: Progress) -> set[str]:
         touched: set[str] = set()
         active: dict[Path, str | None] = {}
+        # One copy of each transcript: when several config dirs hold the same path under ``projects`` (a
+        # stale backup, a copy), the largest file is read, the newest on a tie, so two sizes never alternate
+        # in one file state.
+        best: dict[tuple[str, ...], tuple[tuple[int, float], Path, Path]] = {}
         for cfg_dir in self.dirs:
             active[cfg_dir] = self._scan_accounts(store, cfg_dir)
             proj = cfg_dir / "projects"
             if not proj.is_dir():
                 continue
-            files = sorted(f for f in proj.rglob("*.jsonl") if paths.claude_rel_sid(f.relative_to(proj).parts))
-            total = len(files)
-            for i, f in enumerate(files):
+            for f in proj.rglob("*.jsonl"):
+                rel = f.relative_to(proj).parts
+                if not paths.claude_rel_sid(rel):
+                    continue
                 try:
                     st = os.stat(f)
                 except OSError:
                     continue
-                sig = (st.st_size, st.st_mtime)
-                rel = f.relative_to(proj).parts
-                # A transcript is named by its place under ``projects``: the same file through another
-                # config dir, a symlink, a renamed dir, or a rewrite done by temp file + rename is one file.
-                key = "rel:" + "/".join(rel)
-                prev, old = store.file_state(key), None
-                if prev is None:                 # state kept under an older name: its path, or its inode
-                    for old in (str(f), f"id:{st.st_dev}:{st.st_ino}"):
-                        prev = store.file_state(old)
-                        # An inode can be given to a new file: that state counts only if it was this name's.
-                        if prev and (old == str(f) or _state_is_of(prev, rel)):
-                            break
-                    else:
-                        prev = old = None
-                if prev and prev["size"] == sig[0] and prev["mtime"] == sig[1]:
-                    pst = json.loads(prev["state"]) if prev["state"] else {}
-                    was = pst.get("path")
-                    if old or (was != str(f) and not (was and os.path.exists(was))):   # it has moved
-                        pst["path"] = str(f)
-                        store.set_file_state(key, sig[0], sig[1], prev["offset"], pst)
-                        if old:
-                            store.conn.execute("DELETE FROM files WHERE path=?", (old,))
-                        if len(rel) == 2:
-                            store.upsert_session(f"{H}:{paths.claude_rel_sid(rel)}", path=str(f))
-                        store.conn.execute("DELETE FROM meta WHERE key LIKE 'claude:stats%'")
-                    continue
-                # A file that got shorter was rewritten: read on from its end, never from 0 again, or
-                # every token it already gave would be counted twice.
-                offset = min(prev["offset"], sig[0]) if prev else 0
-                state = json.loads(prev["state"]) if prev and prev["state"] and offset else {}
-                progress(f"Claude Code  {i + 1}/{total}  {f.parent.name[-28:]}")
-                uid, new_offset, state = self._scan_file(store, f, offset, state, cfg_dir)
-                state["path"] = str(f)
-                store.set_file_state(key, sig[0], sig[1], new_offset, state)
-                if old:
-                    store.conn.execute("DELETE FROM files WHERE path=?", (old,))
-                # Same transaction as the rows: if the scan dies before the stats import, the next one redoes it.
-                store.conn.execute("DELETE FROM meta WHERE key LIKE 'claude:stats%'")
-                if uid:
-                    touched.add(uid)
-                if i % 20 == 0:
-                    store.commit()
+                rank = (st.st_size, st.st_mtime)
+                if rel not in best or rank > best[rel][0]:
+                    best[rel] = (rank, f, cfg_dir)
+        files = sorted(best.items(), key=lambda kv: str(kv[1][1]))
+        total = len(files)
+        for i, (rel, (_, f, cfg_dir)) in enumerate(files):
+            proj = cfg_dir / "projects"
+            try:
+                st = os.stat(f)
+            except OSError:
+                continue
+            sig = (st.st_size, st.st_mtime)
+            # A transcript is named by its place under ``projects``: the same file through another
+            # config dir, a symlink, a renamed dir, or a rewrite done by temp file + rename is one file.
+            key = "rel:" + "/".join(rel)
+            prev, old = store.file_state(key), None
+            if prev is None:                 # state kept under an older name: its path, or its inode
+                for old in (str(f), f"id:{st.st_dev}:{st.st_ino}"):
+                    prev = store.file_state(old)
+                    # An inode can be given to a new file: that state counts only if it was this name's.
+                    if prev and (old == str(f) or _state_is_of(prev, rel)):
+                        break
+                else:
+                    prev = old = None
+            if prev and prev["size"] == sig[0] and prev["mtime"] == sig[1]:
+                pst = json.loads(prev["state"]) if prev["state"] else {}
+                was = pst.get("path")
+                if old or (was != str(f) and not (was and os.path.exists(was))):   # it has moved
+                    pst["path"] = str(f)
+                    store.set_file_state(key, sig[0], sig[1], prev["offset"], pst)
+                    if old:
+                        store.conn.execute("DELETE FROM files WHERE path=?", (old,))
+                    if len(rel) == 2:
+                        store.upsert_session(f"{H}:{paths.claude_rel_sid(rel)}", path=str(f))
+                    store.conn.execute("DELETE FROM meta WHERE key LIKE 'claude:stats%'")
+                continue
+            # A file that got shorter was rewritten: read on from its end, never from 0 again, or
+            # every token it already gave would be counted twice.
+            offset = min(prev["offset"], sig[0]) if prev else 0
+            state = json.loads(prev["state"]) if prev and prev["state"] and offset else {}
+            progress(f"Claude Code  {i + 1}/{total}  {f.parent.name[-28:]}")
+            uid, new_offset, state = self._scan_file(store, f, offset, state, cfg_dir)
+            state["path"] = str(f)
+            store.set_file_state(key, sig[0], sig[1], new_offset, state)
+            if old:
+                store.conn.execute("DELETE FROM files WHERE path=?", (old,))
+            # Same transaction as the rows: if the scan dies before the stats import, the next one redoes it.
+            store.conn.execute("DELETE FROM meta WHERE key LIKE 'claude:stats%'")
+            if uid:
+                touched.add(uid)
+            if i % 20 == 0:
+                store.commit()
         store.recompute_sessions(touched)
         store.commit()
         try:
@@ -238,17 +253,18 @@ class ClaudeCollector(Collector):
     def _import_stats(self, store: Store, active: dict[Path, str | None]) -> None:
         """Store the tokens Claude Code counted for a day that mntr has not seen in transcripts, as estimated.
 
-        The stats file names no account, so a config dir's days go to the account it is signed in to now.
-        Per account A, local day D and model M that a stats file lists:
-        estimate = max(0, sum of stats(D, M) over the dirs of A - the tokens mntr counted itself for D and M).
-        Tokens mntr counted under an account that no config dir is signed in to (an earlier login, an
-        owner not recorded) are taken off too, as they came from the same dirs. It is recomputed on every
-        scan, so it shrinks as more transcripts are read and the sum stays at the stats figure. A file that
-        cannot be read, or that no longer lists a day, changes nothing: an imported day is kept. The whole
-        amount goes in ``cache_read`` (the file has no split; that is most of what Claude Code counts), at
-        local noon of D, in a row ``cc-stats:<account>:<day>`` with ``est=1``.
+        One estimate per local day D and model M on this device: ``max(0, S_hw(D, M) - T(D, M))``.
+        ``T`` is every Claude transcript token mntr counted itself for D and M, under any account.
+        ``S_hw`` is a local high-water mark of what the stats files said: for the stats files present, the
+        dirs are grouped by their account, a group takes the max of its dirs per (D, M) (a copy of a dir
+        adds nothing) and the groups are added; the mark only ever goes up, so a deleted dir, a deleted or
+        truncated file or a file rebuilt with fewer days keeps its figure. A file that cannot be read
+        changes nothing. The shown total of a day is max(S_hw, T), so it is never more than either. The
+        estimate shrinks as transcripts are read. The stats file has no token split: it all goes in
+        ``cache_read``, in one row ``cc-stats:<day>`` at local noon, on the account of the group that had
+        the most that day (else the one it was on).
         """
-        dirs: list[tuple[Path, str]] = []
+        groups: dict[str, list[dict]] = {}
         sigs = []
         for cfg_dir in self.dirs:
             try:
@@ -256,57 +272,55 @@ class ClaudeCollector(Collector):
             except OSError:
                 continue
             acct = self._dir_account(store, cfg_dir, active.get(cfg_dir))
-            dirs.append((cfg_dir, acct))
             sigs.append(f"{acct}:{st.st_size}:{st.st_mtime}")
-        if not dirs or store.get_meta("claude:stats") == "|".join(sigs):
-            return
-        combined: dict[tuple[str, date, str], int] = {}
-        read: list[tuple[str, dict]] = []
-        for cfg_dir, acct in dirs:
             stats = self.read_stats(cfg_dir)
-            if stats is None or (acct, stats) in read:      # unreadable, or a copy of a dir already counted
+            if stats is not None:
+                groups.setdefault(acct, []).append(stats)
+        sig = "|".join(sigs)
+        if store.get_meta("claude:stats:v3") == sig:
+            return
+        group_max: dict[str, dict[tuple[date, str], int]] = {}
+        for acct, many in groups.items():
+            g = group_max[acct] = {}
+            for stats in many:
+                for k, n in stats.items():
+                    g[k] = max(g.get(k, 0), n)
+        now: dict[tuple[date, str], int] = {}
+        best: dict[tuple[date, str], tuple[int, str]] = {}
+        for acct, g in group_max.items():
+            for k, n in g.items():
+                now[k] = min(now.get(k, 0) + n, STATS_MAX_TOKENS)
+                if k not in best or (n, acct) > best[k]:
+                    best[k] = (n, acct)
+        ours = self._transcript_tokens(store)
+        legacy = store.take_legacy_estimates()          # an earlier layout: per account; seed the marks, then zero
+        store.raise_stats_hw({(d, m): n + ours.get((date.fromisoformat(d), m), 0) for (d, m), n in legacy.items()
+                              if _iso_day(d) is not None})
+        store.raise_stats_hw({(d.isoformat(), m): n for (d, m), n in now.items()})
+        on = store.estimated_accounts()
+        fallback = f"{H}:unknown"
+        desired: dict[tuple[str, str, int, str], int] = {}
+        for (day_s, model), hw in store.stats_hw().items():
+            day = _iso_day(day_s)
+            if day is None:
                 continue
-            read.append((acct, stats))
-            for (day, model), n in stats.items():
-                k = (acct, day, model)
-                combined[k] = min(combined.get(k, 0) + n, STATS_MAX_TOKENS)
-        if read:
-            accounts = {a for _, a in dirs}
-            own, pool = self._transcript_tokens(store, accounts)
-            by_day: dict[tuple[date, str], list[str]] = {}
-            for acct, day, model in combined:
-                by_day.setdefault((day, model), []).append(acct)
-            desired: dict[tuple[str, str, int, str], int] = {}
-            for (day, model), accts in by_day.items():
-                left = {a: max(0, combined[(a, day, model)] - own.get((a, day, model), 0)) for a in accts}
-                rest = pool.get((day, model), 0)
-                for a in sorted(accts):                      # what no dir's account owns is taken off, in turn
-                    take = min(rest, left[a])
-                    left[a] -= take
-                    rest -= take
-                hour = hour_of(datetime.combine(day, dtime(12)).timestamp())
-                for a, n in left.items():
-                    uid = f"{STATS_PREFIX}{a.split(':', 1)[-1].replace(':', '_')}:{day.isoformat()}"
-                    desired[(uid, model, hour, a)] = n
-            store.replace_estimated(STATS_PREFIX, H, desired)
-            store.zero_estimated_of_other_accounts({(d.isoformat(), m) for _, d, m in combined}, accounts)
-        store.set_meta("claude:stats", "|".join(sigs))
+            uid = f"{STATS_PREFIX}{day_s}"
+            acct = best[(day, model)][1] if (day, model) in best else on.get((uid, model), fallback)
+            hour = hour_of(datetime.combine(day, dtime(12)).timestamp())
+            desired[(uid, model, hour, acct)] = max(0, min(hw, STATS_MAX_TOKENS) - ours.get((day, model), 0))
+        store.replace_estimated(STATS_PREFIX, H, desired)
+        store.set_meta("claude:stats:v3", sig)
 
     @staticmethod
-    def _transcript_tokens(store: Store, accounts: set[str]):
-        """Tokens mntr read from transcripts on this device: ``({(account, day, model): n}`` for the accounts
-        in ``accounts``, ``{(day, model): n}`` for every other account)``."""
-        own: dict[tuple[str, date, str], int] = {}
-        pool: dict[tuple[date, str], int] = {}
-        for hour, model, acct, n in store.conn.execute(
-            "SELECT u.hour, u.model, u.account, sum(u.input+u.output+u.cache_read+u.cache_write) FROM usage u "
-            "WHERE u.harness=? AND u.device='' AND u.est=0 GROUP BY 1,2,3", (H,)):
-            day = datetime.fromtimestamp(hour).date()
-            if acct in accounts:
-                own[(acct, day, model)] = own.get((acct, day, model), 0) + int(n or 0)
-            else:
-                pool[(day, model)] = pool.get((day, model), 0) + int(n or 0)
-        return own, pool
+    def _transcript_tokens(store: Store) -> dict[tuple[date, str], int]:
+        """Tokens mntr read from Claude transcripts on this device, per local day and model, any account."""
+        out: dict[tuple[date, str], int] = {}
+        for hour, model, n in store.conn.execute(
+            "SELECT u.hour, u.model, sum(u.input+u.output+u.cache_read+u.cache_write) FROM usage u "
+            "WHERE u.harness=? AND u.device='' AND u.est=0 GROUP BY 1,2", (H,)):
+            k = (datetime.fromtimestamp(hour).date(), model)
+            out[k] = out.get(k, 0) + int(n or 0)
+        return out
 
     def _scan_file(self, store: Store, f: Path, offset: int, state: dict, cfg_dir: Path):
         rel = f.relative_to(cfg_dir / "projects").parts
