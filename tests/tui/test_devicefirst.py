@@ -1111,9 +1111,12 @@ def test_the_side_column_is_measured_once_for_a_view_model(vm, monkeypatch):
 def test_a_quiet_column_names_the_session_last_active_on_any_device(vm):
     quiet = copy.copy(vm)
     quiet.live = []
-    newest = max(vm.sessions, key=lambda s: s["updated"])
-    quiet.sessions = sorted(vm.sessions, key=lambda s: (s.get("device") != "win-desk", -s["updated"]))   # grouped by device
-    assert quiet.sessions[0] is not newest and quiet.sessions[0]["device"] == "win-desk"
+    sessions = sorted((dict(s) for s in vm.sessions), key=lambda s: (s.get("device") != "win-desk", -s["updated"]))
+    first = sessions[0]                                                  # grouped by device: another device's leads the list
+    newest = next(s for s in sessions if not s["device"] and s["title"][:24] != first["title"][:24])
+    newest["updated"] = max(s["updated"] for s in sessions) + 60        # the one last active, on this machine
+    quiet.sessions = sessions
+    assert first["device"] == "win-desk" and sessions.index(newest) > 0
     b = screen(quiet)
     assert text(b, 5, 136).startswith("nothing running") and text(b, 3, 136, 178).rstrip().endswith(" quiet ──")
     assert text(b, 6, 136).startswith("last: " + newest["title"][:24])  # not the first of the list: the newest of them all
@@ -1265,7 +1268,9 @@ def test_details_give_the_range_by_device_then_account(vm):
     x, desk = find(b, top + 4, "█ macbook"), row_of(b, "█ win-desk", 100)
     assert x == 102 and [b.get(x, top + 4).fg, b.get(x, desk).fg] == TONES[:2]                  # the devices' tones,
     assert b.get(x + 2, top + 5).fg == HARNESS["claude"] and b.get(x + 2, top + 6).fg == account_colours(vm.accounts)["claude:work"]
-    assert {b.get(xx, y).bg for y in range(top, top + 29) for xx in range(28, 152)} == {C["bg1"]}
+    bottom = row_of(b, "╰─")                                             # as tall as its table: the demo's follows the clock
+    assert bottom - top >= 20 and text(b, bottom, 28, 152) == "╰" + "─" * 122 + "╯"
+    assert {b.get(xx, y).bg for y in range(top, bottom + 1) for xx in range(28, 152)} == {C["bg1"]}
     assert b.hit_at(5, 5) == "details:close" and b.hit_at(90, 20) == "details:close"
     assert b.get(2, 0).fg == mix(screen(vm).get(2, 0).fg, C["bg0"], DETAILS_DIM)                # the veil over the rest
 
@@ -1285,7 +1290,8 @@ def test_details_show_only_what_is_counted(vm):
 def test_details_unfold_from_their_middle_row(vm):
     full = details(vm)
     under = screen(vm)
-    top, h = 11, 29
+    top = row_of(full, "╭─ last 30 days · details ")
+    h = row_of(full, "╰─") - top + 1
     b = details(vm, p=0.0)
     t0, open0 = unfold(top, h, 0.0)
     assert open0 == 3 and text(b, t0)[28] == "╭" and text(b, t0 + 2)[28] == "╰" and "details" not in text(b, t0)
@@ -1352,9 +1358,9 @@ def test_details_follow_the_scope_and_the_terminal(vm):
         assert 1 <= top < bottom <= rows - 2 and text(b, bottom).index("╰") == x0 and "╯" in text(b, bottom)
         assert text(b, top).index("╮") == text(b, bottom).index("╯") <= cols - 3
         assert "tokens" in text(b, top + 4) and x0 >= 2
-    for rows, left_out in ((36, 0), (28, 3), (20, 3)):                   # too short for every account: it says how many it left out
+    for rows, cut in ((40, False), (26, True), (20, True)):              # too short for every account: it says how many it left out
         whole = dump(details(vm, cols=140, rows=rows))
-        assert whole.count(" more ") == left_out and whole.count("█ win-laptop") >= 1, rows
+        assert (" more " in whole) == cut and whole.count("█ win-laptop") >= 1, rows
         listed = whole.count("│    █ ")
         assert listed + sum(int(m) for m in re.findall(r"and (\d+) more", whole)) == sum(m.tokens > 0 for m in vm.matrix)
     for cols, rows in ((30, 20), (180, 8), (3, 3)):                      # no room for a box: the veil alone
