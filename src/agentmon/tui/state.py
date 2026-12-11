@@ -3,8 +3,9 @@
 ``UiState`` is a value: the tab, the filters, the cursor, what is open. ``apply_key`` and
 ``apply_action`` give back the state after a key (by its Textual name) or after a click on a
 target a draw function registered, and with it a side effect for the app to carry out:
-``"quit"``, ``"copy"``, ``"rescan"``, ``"pull"`` or ``("rename", account key, label)``.
-``apply_paste`` gives the state after a paste, which only an open input takes.
+``"quit"``, ``"copy"``, ``"rescan"``, ``"pull"``, ``"replay"``, ``"motion"`` or
+``("rename", account key, label)``. ``apply_paste`` gives the state after a paste, which only
+an open input takes.
 
 What the state cannot know comes in ``ctx``:
 
@@ -14,15 +15,22 @@ What the state cannot know comes in ``ctx``:
 - ``rows``: how many rows the tab lists
 - ``keys``: the key of every row the tab lists, in its order
 - ``span``: the first and the last day the calendar shows, or ``None`` when it is not on screen
+- ``now``: the time on the app's steady clock, in seconds; left out or ``None`` while motion is still
 
 Filters are the harness, the device, the search and the chips. A chip is ``(kind, key)`` with a
 kind of ``account``, ``model``, ``project`` or ``day`` (an ISO date); there is one chip of a
 kind. The filter bar draws the device and the search as chips too.
+
+The state also holds the clocks of the motion (``motion.py``): the moments the screen opened, the
+tab on show came in, the tab was switched, an overlay opened and a pull from a device landed. A key
+or a click that does one of these sets its clock to ``ctx["now"]``. With no ``now`` no clock is
+set, and a state without clocks is drawn complete. The clocks are not data: ``data_key`` leaves
+them out.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 
 from ..query import Filters
@@ -56,6 +64,15 @@ class UiState:
     search: str = ""
     input: InputLine | None = None  # the open one-line input: a search, or a rename
     rename: str | None = None       # the account key the open input renames; None while it searches
+    # The clocks of the motion: seconds on the app's steady clock, or None for what never happened
+    # (and for everything while motion is still).
+    opened_at: float | None = None      # the opening: the app started, or r replays it
+    entered_at: float | None = None     # the tab on show came in: the opening, or a tab switch
+    switched_at: float | None = None    # the tab was switched
+    switch_dir: int = 1                 # 1: the new tab is to the right of the one that was left; -1: to the left
+    switch_from: int | None = None      # the tab that was left
+    overlay_at: float | None = None     # an overlay opened
+    pulled_at: dict[str, float] = field(default_factory=dict, hash=False)   # a pull landed, by device id
 
     @property
     def searching(self) -> bool:
@@ -102,6 +119,40 @@ def _step(values, current, by: int = 1):
     """The value ``by`` places after ``current``, going round; the first one when ``current`` is not there."""
     values = list(values)
     return values[(values.index(current) + by) % len(values)] if current in values else values[0]
+
+
+def opened(st: UiState, now: float | None) -> UiState:
+    """The opening starts at ``now``: the water fills, the chrome arrives, the tab on show comes in.
+    With no ``now`` (still) every clock is cleared: the screen is simply there."""
+    if now is None:
+        return at_rest(st)
+    return replace(st, opened_at=now, entered_at=now, switched_at=None, switch_from=None)
+
+
+def at_rest(st: UiState) -> UiState:
+    """``st`` with no clock running: what motion still shows."""
+    if (st.opened_at, st.entered_at, st.switched_at, st.overlay_at) == (None, None, None, None) and not st.pulled_at:
+        return st
+    return replace(st, opened_at=None, entered_at=None, switched_at=None, switch_from=None, overlay_at=None,
+                   pulled_at={})
+
+
+def pulled(st: UiState, device: str, now: float | None) -> UiState:
+    """A pull from ``device`` landed at ``now``. With no ``now`` (still) nothing is noted."""
+    return st if now is None else replace(st, pulled_at={**st.pulled_at, device: now})
+
+
+def _clocked(old: UiState, new: UiState, now: float | None) -> UiState:
+    """``new`` with the clocks of what changed since ``old`` started at ``now``: another tab is a
+    switch and an entrance, help opening is an overlay. With no ``now`` no clock is touched."""
+    if new is old or now is None:
+        return new
+    clocks: dict = {}
+    if new.tab != old.tab:
+        clocks.update(switched_at=now, switch_dir=1 if new.tab > old.tab else -1, switch_from=old.tab, entered_at=now)
+    if new.help != old.help:
+        clocks["overlay_at"] = now if new.help else None
+    return replace(new, **clocks) if clocks else new
 
 
 def _to_tab(st: UiState, tab: int) -> UiState:
@@ -170,7 +221,17 @@ def apply_key(st: UiState, key: str, ctx: dict) -> tuple[UiState, Effect]:
     ``q``. Otherwise ``esc`` closes one thing at a time: the details, the day the calendar has
     selected (on the dashboard), then the chips with the device and the search; with nothing
     left it quits.
+
+    ``r`` plays the opening again (``"replay"``), which is nothing while motion is still. ``M``
+    switches motion between full and still (``"motion"``): that is the app's setting, not the
+    state's. ``R`` scans again. A key that changes the tab or opens help starts that clock at
+    ``ctx["now"]``.
     """
+    new, effect = _key(st, key, ctx)
+    return _clocked(st, new, ctx.get("now")), effect
+
+
+def _key(st: UiState, key: str, ctx: dict) -> tuple[UiState, Effect]:
     if st.input is not None:
         return _input_key(st, key)
     if st.help:
@@ -222,6 +283,11 @@ def apply_key(st: UiState, key: str, ctx: dict) -> tuple[UiState, Effect]:
     if key == "p":
         return st, "pull"
     if key == "r":
+        now = ctx.get("now")
+        return (st, None) if now is None else (opened(st, now), "replay")
+    if key == "M":
+        return st, "motion"
+    if key == "R":
         return st, "rescan"
     if key == "q":
         return st, "quit"
@@ -267,7 +333,13 @@ def apply_action(st: UiState, action: str, ctx: dict) -> tuple[UiState, Effect]:
     ``chip:KIND`` takes that filter off. ``row:N`` selects row N of the tab; on the session
     that is selected already it opens the details, or closes them. A click closes help, and
     does nothing while an input is open. An action that names nothing known changes nothing.
+    A click that changes the tab starts that clock at ``ctx["now"]``, as a key does.
     """
+    new, effect = _action(st, action, ctx)
+    return _clocked(st, new, ctx.get("now")), effect
+
+
+def _action(st: UiState, action: str, ctx: dict) -> tuple[UiState, Effect]:
     if st.input is not None:
         return st, None
     if st.help:

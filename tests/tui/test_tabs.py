@@ -717,9 +717,9 @@ def test_accounts_at_other_sizes_and_with_none(vm_fixture):
 HELP_KEYS = {"1 - 6": "switch tab", "tab": "next tab", "↑ ↓": "select a row", "enter": "details, or filter to the row",
              "click": "tabs, filters, days, rows", "?": "toggle this help", "esc": "back, one step at a time", "q": "quit",
              "h  H": "next / previous harness", "a": "all harnesses", "t  T": "next / previous range",
-             "d": "charts: daily / hourly", "m": "metric", "v": "next device", "/": "search sessions", "c": "clear filters",
-             "← →": "a week back or forward", "y": "copy the resume command", "e": "rename the account",
-             "p": "pull from devices now", "r": "rescan"}
+             "d": "charts: daily / hourly", "m  M": "metric / motion", "v": "next device", "/": "search sessions",
+             "c": "clear filters", "← →": "a week back or forward", "y": "copy the resume command",
+             "e": "rename the account", "p": "pull from devices now", "r  R": "replay / rescan"}
 
 
 def test_help_is_the_mockups_box_with_every_key(vm_fixture):
@@ -748,7 +748,7 @@ def test_help_is_the_mockups_box_with_every_key(vm_fixture):
         assert inside[y].strip() == title and b.get(52, y).fg == C["fg2"]
     assert inside[34].strip() == "A quota bar turns warn from 75% and over from 90%. Below that it is neutral."
     assert inside[40].strip() == "it ends. The school grows with the live tokens per minute."
-    assert inside[43].strip() == "model charts grows when tokens land. Nothing else animates."
+    assert inside[43].strip() == "device lights up. With motion still, every change is simply there."
     assert inside[45].strip() == "All data is made up. Costs are estimates at list prices." and inside[46].strip() == ""
     assert all(b.get(x, y).bg == C["bg1"] for y in range(4, 48) for x in range(48, 132))
     assert max(len(row.rstrip()) for row in inside[5:47]) <= 80         # nothing reaches the border

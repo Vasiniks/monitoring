@@ -1,6 +1,11 @@
 """What the tests of the tabs share: a view model of the demo data.
 
 The demo store is built once for the run and only read; every test gets a view model of its own.
+
+Most tests look at the screen as it stands once nothing moves any more. So by default no clock of
+the motion is ever started here (``clocks_stay_off``): the app opens complete, a tab switch and
+help are there at once, and the water and its timer run as always. A test of the motion itself
+asks for the ``moving`` fixture and gets the clocks as the app has them.
 """
 
 from __future__ import annotations
@@ -13,6 +18,20 @@ from agentmon.tui.model import LiveTracker, ViewModel, build_view_model
 from agentmon.tui.state import UiState
 
 _demo: tuple[Query, dict] | None = None
+
+
+@pytest.fixture
+def moving() -> None:
+    """For a test of the motion itself: the clocks start as they do in the app."""
+
+
+@pytest.fixture(autouse=True)
+def clocks_stay_off(request, monkeypatch) -> None:
+    """No opening, no nudge and no unfolding in the middle of a test that is about something else."""
+    if "moving" in request.fixturenames:
+        return
+    monkeypatch.setattr("agentmon.tui.app.opened", lambda st, now: st)
+    monkeypatch.setattr("agentmon.tui.state._clocked", lambda old, new, now: new)
 
 
 def demo_query() -> tuple[Query, dict]:

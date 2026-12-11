@@ -40,7 +40,8 @@ from ..query import fmt_ago, fmt_tokens, short_project
 from .cells import Buffer, rule, truncate
 from .inputline import InputLine
 from .modelchart import short_model
-from .palette import C, harness_color
+from .motion import ACCENT_MS, REST, Motion
+from .palette import C, harness_color, mix
 
 TABS = ("dashboard", "sessions", "accounts", "devices", "models", "projects")
 RANGES = ("24h", "7d", "30d", "90d", "all")
@@ -128,11 +129,15 @@ def _round(v: float) -> int:
 
 # ── top bar ──
 
-def draw_top_bar(buf: Buffer, w: int, tab: int, n_live: int, clock: str) -> None:
+def draw_top_bar(buf: Buffer, w: int, tab: int, n_live: int, clock: str, motion: Motion = REST) -> None:
     """Row 0: ``mntr``, the six tabs with ``tab`` (from 0) in the accent, ``n_live`` live and the clock.
 
     Each tab answers a click with ``tab:N``. Narrower than the mockup, the tabs move closer,
     then only the selected one keeps its name, then the count goes, then the clock.
+
+    With ``motion``: at the opening the tabs wipe in from the left in 400 ms, and the count and
+    the clock fade in after them. After a tab switch the accent moves from the tab that was left
+    to the one that is on, in ``ACCENT_MS``.
     """
     bg = C["bg1"]
     buf.fill(0, 0, w, 1, bg)
@@ -145,16 +150,25 @@ def draw_top_bar(buf: Buffer, w: int, tab: int, n_live: int, clock: str) -> None
         start = w - 2 - _seg_len(right)
         if _TABS_X + sum(map(len, labels)) + gap * (len(labels) - 1) + 3 <= start:
             break
+    turn = motion.switch(0, ACCENT_MS)                  # 1.0: the accent is where it belongs
+    left = motion.st.switch_from if turn < 1.0 else None
     x = _TABS_X
     for i, name in enumerate(TABS):
         on = i == tab
         x0 = x
-        x = buf.put(x, 0, str(i + 1), C["accent"] if on else C["fg2"], bg, bold=on)
+        digit, word = (C["accent"], C["accent"]) if on else (C["fg2"], C["fg1"])
+        if turn < 1.0 and on:
+            digit, word = mix(C["fg2"], digit, turn), mix(C["fg1"], word, turn)
+        elif i == left:
+            digit, word = mix(C["accent"], digit, turn), mix(C["accent"], word, turn)
+        x = buf.put(x, 0, str(i + 1), digit, bg, bold=on)
         if named or on:
-            x = buf.put(x, 0, " " + name, C["accent"] if on else C["fg1"], bg, bold=on)
+            x = buf.put(x, 0, " " + name, word, bg, bold=on)
         buf.hit(x0 - 1, 0, x - x0 + 2, 1, f"tab:{i}")
         x += gap
+    buf.wipe(_TABS_X, 0, x - _TABS_X, 1, motion.opening(0, 400), bg)
     _segs(buf, start, 0, right, bg)
+    buf.fade(start, 0, w - start, 1, motion.opening(200, 330), keep_bg=True)
 
 
 # ── filter bar ──

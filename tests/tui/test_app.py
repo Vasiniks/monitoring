@@ -218,7 +218,8 @@ def test_clear_copy_pull_rescan_quit():
     assert (st.range, st.view, st.metric, st.day, st.tab, st.sel) == ("7d", "hourly", "cost", date(2026, 12, 3), 2, 2)
     assert apply_key(UiState(tab=1), "y", {"row": ("session", "u")}) == (UiState(tab=1), "copy")
     assert apply_key(UiState(), "y", {}) == (UiState(), None)                        # sessions only
-    assert apply_key(UiState(tab=3), "p", {})[1] == "pull" and apply_key(UiState(), "r", {})[1] == "rescan"
+    assert apply_key(UiState(tab=3), "p", {})[1] == "pull" and apply_key(UiState(), "R", {})[1] == "rescan"
+    assert apply_key(UiState(), "r", {}) == (UiState(), None)                        # r7: r replays the opening
     assert apply_key(UiState(tab=4), "q", {})[1] == "quit"
     assert apply_key(UiState(), "f5", {}) == (UiState(), None)
 
@@ -318,7 +319,7 @@ def test_any_keys_at_any_size_draw_without_error():
                "label": row[2] if row else "", "rows": len(listed), "keys": [r[1] for r in listed],
                "span": day_span(vm.daily, calendar[2]) if calendar else None}
         st, effect = apply_key(st, rng.choice(pool), ctx)
-        assert effect in (None, "quit", "copy", "pull", "rescan") or effect[0] == "rename"
+        assert effect in (None, "quit", "copy", "pull", "rescan", "replay", "motion") or effect[0] == "rename"
         assert 0 <= st.tab <= 5 and st.sel >= 0
         seen.add((st.tab, bool(st.chips), st.device != "all", st.input is not None, st.help, st.day is not None,
                   st.detail is not None))
@@ -727,7 +728,7 @@ async def test_key_bar_offers_the_day_keys_only_with_a_calendar(tmp_path):
 async def test_rescan_and_pull_keys_do_not_break_without_collectors(tmp_path):
     app = AgentMon(demo=True)
     async with app.run_test(size=(120, 40)) as pilot:
-        await pilot.press("r", "p")
+        await pilot.press("R", "p")
         await pilot.pause()
         assert not app.scanning and app.is_running
 

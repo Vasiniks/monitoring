@@ -50,6 +50,7 @@ from ..model import ViewModel
 from ..modelchart import _HOW_MANY as HOW_MANY
 from ..modelchart import _short as short_day
 from ..modelchart import draw_model_charts, short_model
+from ..motion import unfold
 from ..palette import C, harness_color
 from ..side import _half_bar as half_bar
 from ..side import quota_color, window_words
@@ -1104,12 +1105,13 @@ def draw_projects(buf: Buffer, rect: Rect, vm: ViewModel, st: UiState) -> None:
 _NAVIGATE = (("1 - 6", "switch tab"), ("tab", "next tab"), ("↑ ↓", "select a row"),
              ("enter", "details, or filter to the row"), ("click", "tabs, filters, days, rows"),
              ("?", "toggle this help"), ("esc", "back, one step at a time"), ("q", "quit"))
+# r7 added r and M and moved the rescan to R. The box keeps its rows, so each shares one with its neighbour.
 _FILTER = (("h  H", "next / previous harness"), ("a", "all harnesses"), ("t  T", "next / previous range"),
-           ("d", "charts: daily / hourly"), ("m", "metric"), ("v", "next device"), ("/", "search sessions"),
-           ("c", "clear filters"))
+           ("d", "charts: daily / hourly"), ("m  M", "metric / motion"), ("v", "next device"),
+           ("/", "search sessions"), ("c", "clear filters"))
 _ON_DASHBOARD = (("← →", "a week back or forward"), ("↑ ↓", "a day back or forward"), ("enter", "that day's sessions"))
 _ACTIONS = (("y", "copy the resume command"), ("e", "rename the account"), ("p", "pull from devices now"),
-            ("r", "rescan"))
+            ("r  R", "replay / rescan"))
 _ABOUT = ("Tokens, quotas and live sessions for every AI coding agent, account and", "device.")
 _PROSE = (
     ("colour", ("A harness colour only ever means that harness. The accent marks what is",
@@ -1119,15 +1121,19 @@ _PROSE = (
                    "session's tokens, it swims faster while the session works, and every batch",
                    "of tokens lets out bubbles. It swims in when a session starts and out when",
                    "it ends. The school grows with the live tokens per minute.")),
-    (None, ("Besides the water, a changed digit brightens briefly and today's end of the",
-            "model charts grows when tokens land. Nothing else animates.")),
+    (None, ("Things draw in when a tab opens, numbers roll to new values, and a pulled",
+            "device lights up. With motion still, every change is simply there.")),
 )
 _ESTIMATES = "Costs are estimates at list prices."
 _MADE_UP = "All data is made up. "
 
 
-def draw_help(buf: Buffer, vm: ViewModel) -> None:
+def draw_help(buf: Buffer, vm: ViewModel, p: float = 1.0) -> None:
     """Dim everything by one even veil and draw the keys over it, in a box in the middle of the screen.
+
+    ``p`` is how far help has unfolded (``Motion.overlay()``): the box opens from its middle row
+    (``motion.unfold``), what is in it shows in the rows that are open so far, and the veil
+    deepens with it. The words on its border come when it is open.
 
     Every key is listed at every size. From 46 rows and 88 columns the box also says what
     the colours, the quota bars and the water mean, as the mockup's does; a smaller screen
@@ -1142,7 +1148,7 @@ def draw_help(buf: Buffer, vm: ViewModel) -> None:
     if cols < 1 or rows < 1:
         return
     buf.hold_open()
-    buf.dim(C["bg0"], HELP_DIM)
+    buf.dim(C["bg0"], HELP_DIM * min(1.0, max(0.0, p)))
     buf.hit(0, 0, cols, rows, "help:close")
     w = min(HELP_W, cols - 4)
     if w < 24:
@@ -1152,10 +1158,21 @@ def draw_help(buf: Buffer, vm: ViewModel) -> None:
     airy = rows >= 21
     h = 44 if prose else 22 if named else 19 if airy else 16
     x, y, bg = (cols - w) // 2, max(0, (rows - h) // 2), C["bg1"]
-    _box(buf, x, y, w, h, bg)
+    top, open_ = unfold(y, h, p)
+    _box(buf, x, top, w, open_, bg)
+    if open_ < h:                                   # still unfolding: the text that the open rows have room for
+        with buf.clip_rows(top + 1, top + open_ - 1):
+            _help_text(buf, vm, x, y, w, bg, prose, named, airy)
+        return
     buf.put(x + 2, y, " keys ", C["fg1"], bg)
     if w >= 40:
         buf.put_right(x + w - 3, y, " q / esc close ", C["fg2"], bg)
+    _help_text(buf, vm, x, y, w, bg, prose, named, airy)
+
+
+def _help_text(buf: Buffer, vm: ViewModel, x: int, y: int, w: int, bg: str, prose: bool, named: bool,
+               airy: bool) -> None:
+    """What the help box at (x, y), ``w`` wide, holds between its borders."""
     left, right = x + 4, x + w // 2 + 4
     keys = 11 if w == HELP_W else 8                 # the width of the column the keys are in
 

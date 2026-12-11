@@ -2,6 +2,10 @@
 
 ``draw_screen`` draws only from a ``ViewModel`` and a ``UiState``; it reads no file, no clock
 and no database. The app builds the view model, the canvas shows the buffer.
+
+Motion comes in as a ``Motion``: the frame's time and the state's clocks. The screen's own
+part of it is here: the bars arriving at the opening, the body's nudge after a tab switch
+(``nudge``), and help unfolding. Without one the frame is at rest.
 """
 
 from __future__ import annotations
@@ -13,6 +17,7 @@ from ..cells import Buffer
 from ..layout import dashboard_layout
 from ..model import ViewModel
 from ..modelchart import short_model
+from ..motion import FILL_MS, NUDGE_COLS, REST, SWITCH_MS, Motion, progress
 from ..side import draw_filter_bar, draw_key_bar, draw_top_bar
 from ..state import ACCOUNTS, DASHBOARD, DEVICES, MODELS, PROJECTS, SESSIONS, UiState
 from .dashboard import draw_dashboard, live_shown
@@ -25,6 +30,7 @@ from .tabs import (
     draw_sessions,
     draw_toast,
 )
+from ..water import ground_colors
 
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 BODY_TOP = 3                # the row of a tab's rule: the two bars, then an empty row
@@ -100,8 +106,26 @@ def _clock(now: float) -> str:
     return datetime.fromtimestamp(now).strftime("%H:%M")
 
 
+def nudge(buf: Buffer, motion: Motion) -> None:
+    """After a tab switch the body, just drawn, starts ``NUDGE_COLS`` columns toward the side the new
+    tab is on and settles there in ``SWITCH_MS``, fading in a little faster than it moves.
+
+    The body is the rows between the bars and the key bar. The water keeps the open cells of the
+    settled body all the while (``Buffer.hold_open``): it shows wherever the moved body leaves room
+    and does not have to find its way again for every frame.
+    """
+    p = motion.switch(0, SWITCH_MS)
+    top, bottom = BODY_TOP, buf.rows - 1
+    if p >= 1.0 or bottom <= top:
+        return
+    buf.hold_open()
+    buf.shift(top, bottom, int((1.0 - p) * NUDGE_COLS + 0.5) * (1 if motion.st.switch_dir >= 0 else -1))
+    buf.fade(0, top, buf.cols, bottom - top, min(1.0, p * 1.25))
+
+
 def draw_screen(buf: Buffer, vm: ViewModel, st: UiState, gs: str, hero_font: str, *,
-                flash: list[float] | None = None, grow: float = 1.0, status: str = "", toast: str = "") -> None:
+                flash: list[float] | None = None, grow: float = 1.0, status: str = "", toast: str = "",
+                motion: Motion = REST) -> None:
     """Draw the screen for ``st`` into ``buf``: the top bar, the filter bar, the tab's view and the key bar.
 
     ``gs`` is the glyph set and ``hero_font`` the font of the big number (``glyphs.detect_*``).
@@ -109,14 +133,24 @@ def draw_screen(buf: Buffer, vm: ViewModel, st: UiState, gs: str, hero_font: str
     charts, 0..1) and ``status`` (a note for the dashboard's title rule) are the app's to pass;
     left out, the frame is at rest. Open help is drawn over everything, and ``toast``, a short
     note at the bottom right, over that.
+
+    ``motion`` is the frame's time and the clocks of ``st`` (``Motion(st, now, roller)``); left
+    out, everything is at its end. With it the bars arrive at the opening (the tabs wipe in, the
+    clock, the filter bar and the key bar fade in), the body is nudged in after a tab switch,
+    and help unfolds from its middle row. ``motion.busy`` says afterwards whether another frame
+    is due.
     """
     cols, rows = buf.cols, buf.rows
     if cols <= 0 or rows <= 0:
         return
-    draw_top_bar(buf, cols, st.tab, len(live_shown(vm, st, any_device=True)), _clock(vm.now))
+    if buf.ground is None:                              # what a fade brings a cell up out of: the water, where it stands
+        fill = 1.0 if motion.still else progress(motion.st.opened_at, motion.now, 0, FILL_MS, "inout")
+        buf.ground = ground_colors(rows, 0.0, fill)
+    draw_top_bar(buf, cols, st.tab, len(live_shown(vm, st, any_device=True)), _clock(vm.now), motion)
     if rows >= 2:
         draw_filter_bar(buf, cols, vm.harnesses, st.harness, st.range, st.view if st.tab == DASHBOARD else None,
                         chip_labels(vm, st), st.metric)
+        buf.fade(0, 1, cols, 1, motion.opening(130, 330))
     body = (0, BODY_TOP, cols, rows - 1 - BODY_TOP)     # between the bars and the key bar
     if st.tab == DASHBOARD:
         draw_dashboard(buf, vm, st, gs, hero_font, flash=flash, grow=grow, status=status)
@@ -134,7 +168,9 @@ def draw_screen(buf: Buffer, vm: ViewModel, st: UiState, gs: str, hero_font: str
         rate = vm.tokens_per_min if vm.live else None   # with nothing live there is no rate to show
         draw_key_bar(buf, cols, rows - 1, st.tab, rate, st.input, input_hint(vm, st), filtered=st.filtered,
                      calendar=dashboard_layout(cols, rows)["calendar"] is not None)
+        buf.fade(0, rows - 1, cols, 1, motion.opening(650, 330), keep_bg=True)
+    nudge(buf, motion)                                  # after the key bar: it holds the open cells of the whole screen
     if st.help:
-        draw_help(buf, vm)
+        draw_help(buf, vm, motion.overlay())
     if toast:
         draw_toast(buf, toast)

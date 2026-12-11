@@ -19,6 +19,11 @@ and ``draw_water`` returns their rows.
 
 A frame is drawn 15 times a second, so it makes as few containers as it can: what lies in a cell is one
 integer, the two cell tables swap from frame to frame, and the lists a shape is stamped with are kept.
+
+At the opening the tank fills from the bottom (r7, the mockup's ``ambient``): ``fill`` is the level, 0 an
+empty tank and 1 a full one. The surface stands in one row, an eighth of a row at a time. Above it is bare
+ground, and fish, grass and bubbles show only below it. While the level moves every row is drawn again;
+a full tank is drawn as it was before there was a level.
 """
 
 from __future__ import annotations
@@ -45,6 +50,8 @@ MINNOW = [
      "b": ["....###..", "#..###.#.", "#########", "#..#####.", "....###.."], "t": [".#.", "###", "###", "###", ".#."]},
 ]
 BUBBLE = [["#"], [".#.", "#.#", ".#."], [".##.", "#..#", "#..#", ".##."]]
+SURFACE = " ▁▂▃▄▅▆▇█"   # the water's surface in its row: this many eighths of the row are under water
+SURFACE_TEXT = 4        # from this many eighths the data standing in the surface row stands in water
 
 _floor, _ceil, _sin, _cos, _sqrt = math.floor, math.ceil, math.sin, math.cos, math.sqrt
 _PI = math.pi
@@ -67,10 +74,31 @@ def _ground(rows: int, step: int) -> tuple[str, ...]:
     return tuple(out)
 
 
-def ground_colors(rows: int, dim: float = 0.0) -> list[str]:
+def surface(rows: int, fill: float) -> tuple[int, int] | None:
+    """Where the water stands in a tank of ``rows`` rows filled to ``fill`` (0..1): the row its surface
+    is in, and how many eighths of that row are under water. ``None`` for a full tank.
+
+    The water rises from the key bar's row to the row under the two bars. A screen too short to have
+    water between them is full."""
+    if fill >= 1.0 or rows < 4:
+        return None
+    level = 2 + (1.0 - max(0.0, fill)) * (rows - 3)
+    row = _floor(level)
+    return row, _floor((1.0 - (level - row)) * 8 + 0.5)
+
+
+def ground_colors(rows: int, dim: float = 0.0, fill: float = 1.0) -> list[str]:
     """The water's colour in each of ``rows`` rows: the water token under the top bars, the ground colour
-    toward the bottom. ``dim`` sinks it toward the ground, as open help does to everything under it."""
-    return list(_ground(rows, int(min(1.0, max(0.0, dim)) * 100 + 0.5)))
+    toward the bottom. ``dim`` sinks it toward the ground, as open help does to everything under it.
+
+    With ``fill`` under 1 (the tank filling at the opening) the rows above the surface are bare ground,
+    and so is the surface's row until half of it is under water."""
+    out = list(_ground(rows, int(min(1.0, max(0.0, dim)) * 100 + 0.5)))
+    at = surface(rows, fill)
+    if at is not None:
+        bare = min(rows, at[0] + (0 if at[1] >= SURFACE_TEXT else 1))
+        out[:bare] = [C["bg0"]] * bare
+    return out
 
 
 # ── sprites ──
@@ -419,26 +447,44 @@ class _Painter:
         self.shapes: list[Sprite | None] = [None] * _SHAPES
         self.grass_of: list | None = None
         self.grass: list[list] = []                 # per tuft: [beat, base, sprite]
+        self.inked = -1                             # the row that holds the surface's ink, while the tank fills
 
-    def draw(self, buf: Buffer, world: World, open_mask: list[list[bool]], gs: str, dim: float) -> set[int]:
+    def draw(self, buf: Buffer, world: World, open_mask: list[list[bool]], gs: str, dim: float,
+             fill: float = 1.0) -> set[int]:
         cols, rows = buf.cols, buf.rows
         step = int(min(1.0, max(0.0, dim)) * 100 + 0.5)
+        level = None if fill >= 1.0 else surface(rows, fill)
         changed: set[int] = set()
-        if self.key != (cols, rows, gs, step):
-            self.key = (cols, rows, gs, step)
-            self.gs, self.cols, self.rows = gs, cols, rows
-            self.lit, self.ground, self.dim = _ground(rows, 0), _ground(rows, step), step / 100
-            self.chars = _chars(gs)
-            self.shades, self.outs, self.grass_of = {}, {}, None
+        if self.key != (cols, rows, gs, step, level):
+            if self.key is None or self.key[:4] != (cols, rows, gs, step):
+                self.gs, self.cols, self.rows = gs, cols, rows
+                self.lit, self.dim = _ground(rows, 0), step / 100
+                self.chars = _chars(gs)
+                self.shades, self.grass_of = {}, None
+                self.shapes = [None] * _SHAPES
+            self.key = (cols, rows, gs, step, level)
+            self.ground = _ground(rows, step)
+            self.outs = {}                          # they hold a row's ground
             self.prev.clear()
-            self.shapes = [None] * _SHAPES
+            if level is not None:
+                self.ground = self._fill_ground(level)
             for y in range(rows):
                 buf.fill(0, y, cols, 1, self.ground[y])
+            if 0 <= self.inked < rows:              # a fill keeps the ink: empty water is one run of one style
+                blank, bg, put = C["fg1"], self.ground[self.inked], buf.set
+                for x in range(cols):
+                    put(x, self.inked, " ", blank, bg)
+            self.inked = -1
+            if level is not None:
+                self._surface(buf, level)
             changed = set(range(rows))
         if open_mask is not self.mask:
             self.mask = open_mask
             self.open = b"".join(bytes(row) for row in open_mask)
         self.opn = self.open if cols and len(self.open) == cols * rows else bytes(cols * rows)
+        if level is not None:                       # nothing lives in the surface's row or above it
+            dry = min(len(self.opn), (level[0] + 1) * cols)
+            self.opn = bytes(dry) + self.opn[dry:]
 
         W, H, t = world.w, world.h, world.t
         cache, shapes, stamp = SPRITES, self.shapes, self._stamp
@@ -515,6 +561,25 @@ class _Painter:
             prev.clear()
         self.prev, self.top = top, prev
         return changed
+
+    def _fill_ground(self, level: tuple[int, int]) -> tuple[str, ...]:
+        """The ground while the tank fills: bare above the surface, and in its row until all of it is under water."""
+        row, eighths = level
+        bare = min(self.rows, row + (0 if eighths >= 8 and 2 <= row < self.rows - 1 else 1))
+        return (C["bg0"],) * bare + self.ground[bare:]
+
+    def _surface(self, buf: Buffer, level: tuple[int, int]) -> None:
+        """The surface: its row filled from below by eighths, in a colour just lighter than the water there."""
+        row, eighths = level
+        if not 0 < eighths < 8 or not 2 <= row < self.rows - 1:
+            return
+        ink = mix(self.lit[row], C["fish"], 0.1)
+        if self.dim:
+            ink = mix(ink, C["bg0"], self.dim)
+        ch, put = SURFACE[eighths], buf.set
+        for x in range(self.cols):
+            put(x, row, ch, ink, C["bg0"])
+        self.inked = row
 
     def _stamp(self, sprite: Sprite, ax: int, ay: int, color: str, alpha: float, lo: float, hi: float) -> None:
         """Lay a shape over what is in ``top``, its sprite placed in cell (ax, ay).
@@ -613,7 +678,8 @@ class _Painter:
 _PAINTERS: WeakKeyDictionary[Buffer, _Painter] = WeakKeyDictionary()
 
 
-def draw_water(buf: Buffer, world: World, open_mask: list[list[bool]], gs: str, dim: float = 0.0) -> set[int]:
+def draw_water(buf: Buffer, world: World, open_mask: list[list[bool]], gs: str, dim: float = 0.0,
+               fill: float = 1.0) -> set[int]:
     """Draw ``world`` into the water buffer ``buf`` and return the rows that changed since the last call.
 
     Only cells that are open in ``open_mask`` (``Buffer.open_mask`` of the data layer) get a character;
@@ -621,9 +687,13 @@ def draw_water(buf: Buffer, world: World, open_mask: list[list[bool]], gs: str, 
     another glyph set or ``dim``, draws every row. ``dim`` (0..1) sinks the water toward the ground, for
     under the help overlay.
 
+    ``fill`` (0..1) is how full the tank is, for the opening: under 1 the water stands up to
+    ``surface(rows, fill)``, the rows above it are bare ground, and nothing lives in the surface's row
+    or above it. Every row is drawn again when the surface has moved.
+
     A mask is read once: pass a new list when the open cells change, not the same one with other values.
     """
     painter = _PAINTERS.get(buf)
     if painter is None:
         painter = _PAINTERS[buf] = _Painter()
-    return painter.draw(buf, world, open_mask, gs, dim)
+    return painter.draw(buf, world, open_mask, gs, dim, fill)

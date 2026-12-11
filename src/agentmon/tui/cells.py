@@ -7,12 +7,19 @@ renders each row as a ``Strip``.
 A wide character (CJK, most emoji) takes two cells: its own, and an empty continuation
 cell (``ch == ""``) to its right. The two halves are never split: a half that gets
 overwritten, or would hang over the right edge, turns into a space.
+
+For motion (``motion.py``) a buffer can take back part of what was drawn: ``wipe`` and ``fade``
+show a region at a progress from 0 (not there yet) to 1 (as drawn), ``shift`` moves rows
+sideways, and ``clip_rows`` keeps what is drawn inside a band of rows. At progress 1 they do
+nothing, so a frame at rest costs what it did without them.
 """
 
 from __future__ import annotations
 
+import math
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from typing import NamedTuple
 
 from rich.cells import get_character_cell_size
@@ -122,13 +129,17 @@ class Buffer:
         self._claim = bytearray(n)
         self._hits: list[tuple[int, int, int, int, str]] = []
         self._held: list[list[bool]] | None = None      # the open mask, once an overlay holds it
+        self._y0, self._y1 = 0, rows                    # the rows that take writes: all, or a clip
+        self.ground: Sequence[str] | None = None
+        """What shows behind a cell on the ground colour, per row: the water's colours. ``fade`` brings
+        a cell up out of it. ``None``: the ground colour itself."""
 
     # ── writing ──
 
     def set(self, x: int, y: int, ch: str, fg: str | None = None, bg: str | None = None, bold: bool = False) -> None:
         """Write one character and claim its cell. A wide one also takes the cell to its right."""
         cols = self.cols
-        if x < 0 or y < 0 or x >= cols or y >= self.rows:
+        if x < 0 or y < self._y0 or x >= cols or y >= self._y1:
             return
         i = y * cols + x
         if ch == " ":
@@ -205,8 +216,24 @@ class Buffer:
         return x
 
     def _span(self, x: int, y: int, w: int, h: int) -> tuple[int, int, int, int]:
-        """A rectangle clipped to the grid, as x0, x1, y0, y1 (ends exclusive)."""
+        """A rectangle clipped to the grid and to the rows that take writes, as x0, x1, y0, y1 (ends exclusive)."""
+        return max(0, x), min(self.cols, x + w), max(self._y0, y), min(self._y1, y + h)
+
+    def _rect(self, x: int, y: int, w: int, h: int) -> tuple[int, int, int, int]:
+        """A rectangle clipped to the grid alone: what is taken back is taken back under a clip too."""
         return max(0, x), min(self.cols, x + w), max(0, y), min(self.rows, y + h)
+
+    @contextmanager
+    def clip_rows(self, y0: int, y1: int) -> Iterator[None]:
+        """While this is open, only rows ``y0`` up to ``y1`` (exclusive) take writes: ``set``, ``put``,
+        ``fill`` and ``claim`` leave every other row alone. For an overlay that unfolds: its content
+        is drawn where it belongs, and shows in the rows that are open so far."""
+        before = self._y0, self._y1
+        self._y0, self._y1 = max(before[0], y0), min(before[1], y1)
+        try:
+            yield
+        finally:
+            self._y0, self._y1 = before
 
     def fill(self, x: int, y: int, w: int, h: int, bg: str | None) -> None:
         """Clear a rectangle to spaces on ``bg`` and claim it. The foreground stays."""
@@ -242,9 +269,88 @@ class Buffer:
 
     def dim(self, toward: str, t: float) -> None:
         """Blend the colours of every cell toward ``toward`` by ``t``: one even veil, for under an overlay."""
+        if t <= 0:
+            return
         shade = {c: mix(c, toward, t) for c in {*self._fg, *self._bg}}
         self._fg = [shade[c] for c in self._fg]
         self._bg = [shade[c] for c in self._bg]
+
+    # ── motion: taking back part of what was drawn ──
+
+    def wipe(self, x: int, y: int, w: int, h: int, p: float, bg: str | None = None) -> None:
+        """Show a rectangle that was just drawn as far as a front that crosses it from the left: at
+        ``p`` = 0 none of it is there yet, at 1 all of it. What is right of the front becomes
+        spaces on ``bg`` (the ground colour when left out). Claims stay, so no water comes into
+        a section that is still drawing itself."""
+        if p >= 1.0:
+            return
+        x0, x1, y0, y1 = self._rect(x, y, w, h)
+        x0 = max(x0, x + math.floor(w * max(0.0, p) + 0.5))
+        n = x1 - x0
+        if n <= 0:
+            return
+        cols, kinds = self.cols, self._kind
+        paint = [_BG if bg is None else bg] * n
+        for j in range(y0, y1):
+            a = j * cols + x0
+            b = a + n
+            if kinds[a] == _CONT:               # the front cuts a wide character: it goes whole
+                self._blank(a - 1)
+            if b < (j + 1) * cols and kinds[b] == _CONT:
+                self._blank(b)
+            self._ch[a:b] = [" "] * n
+            self._bg[a:b] = paint
+            self._bold[a:b] = bytes(n)
+            kinds[a:b] = bytes(n)
+
+    def fade(self, x: int, y: int, w: int, h: int, p: float, keep_bg: bool = False) -> None:
+        """Show a rectangle that was just drawn at strength ``p``: at 0 its text and its fills are
+        the colour of what is behind them, at 1 they are as drawn. Behind a cell on the ground
+        colour is the water of its row (``ground``); behind text on a fill is the fill. With
+        ``keep_bg`` the fills stay and only the text comes up, as on a bar. Nothing moves: the
+        characters and the claims are the final ones."""
+        if p >= 1.0:
+            return
+        x0, x1, y0, y1 = self._rect(x, y, w, h)
+        if x1 <= x0:
+            return
+        p = max(0.0, p)
+        cols, chs, fgs, bgs, ground = self.cols, self._ch, self._fg, self._bg, self.ground
+        for j in range(y0, y1):
+            water = ground[j] if ground is not None and j < len(ground) else _BG
+            for i in range(j * cols + x0, j * cols + x1):
+                bg = bgs[i]
+                if bg == _BG:
+                    if chs[i] != " ":
+                        fgs[i] = mix(water, fgs[i], p)
+                    continue
+                if not keep_bg:
+                    bg = bgs[i] = mix(water, bg, p)
+                if chs[i] != " ":
+                    fgs[i] = mix(water if bg == _BG else bg, fgs[i], p)
+
+    def shift(self, y0: int, y1: int, dx: int) -> None:
+        """Move rows ``y0`` up to ``y1`` (exclusive) ``dx`` cells to the right, or to the left for a
+        negative ``dx``: characters, colours and claims. What leaves the grid is gone, and the
+        cells it leaves behind are empty and unclaimed. Click targets stay where they are."""
+        cols = self.cols
+        y0, y1 = max(0, y0), min(self.rows, y1)
+        if not dx or cols <= 0 or y1 <= y0:
+            return
+        n = min(abs(dx), cols)
+        keep = cols - n
+        gap = bytes(n)
+        for j in range(y0, y1):
+            a, b = j * cols, (j + 1) * cols
+            for cells, blank in ((self._ch, " "), (self._fg, _FG), (self._bg, _BG)):
+                cells[a:b] = [blank] * n + cells[a:a + keep] if dx > 0 else cells[a + n:b] + [blank] * n
+            for cells in (self._bold, self._kind, self._claim):
+                cells[a:b] = gap + cells[a:a + keep] if dx > 0 else cells[a + n:b] + gap
+            if keep:                            # half of a wide character went over the edge: the other goes too
+                if dx > 0 and self._kind[b - 1] == _WIDE:
+                    self._blank(b - 1)
+                elif dx < 0 and self._kind[a] == _CONT:
+                    self._blank(a)
 
     # ── reading ──
 
@@ -381,11 +487,16 @@ class Buffer:
 RightNote = str | Sequence[tuple]
 
 
-def rule(buf: Buffer, x: int, y: int, w: int, title: str, right: RightNote | None = None) -> int:
+def rule(buf: Buffer, x: int, y: int, w: int, title: str, right: RightNote | None = None, p: float = 1.0) -> int:
     """The one section-title style: ``── title ───── right ──``. Returns the x after the title.
 
     ``right`` is a note in the label colour, or segments ``(text, fg)`` / ``(text, fg, bold)``.
     A title or note too long for the rule is cut with ``…``; neither goes past ``x + w``.
+
+    ``p`` is how far the rule has drawn itself, from the left: 0 none of it, 1 (the default) all
+    of it. Its row is the rule's own at every ``p``. ``Motion.rule()`` gives the ``p`` of the
+    next rule in drawing order, each a little after the one before. The x returned is the same
+    at every ``p``.
     """
     for i in range(x, x + w):
         buf.set(i, y, "─", C["rule"])
@@ -409,6 +520,8 @@ def rule(buf: Buffer, x: int, y: int, w: int, title: str, right: RightNote | Non
             for s in segs:
                 rx = buf.put(rx, y, s[0], s[1], bold=len(s) > 2 and bool(s[2]))
             buf.put(rx, y, " ")
+    if p < 1.0:
+        buf.wipe(x, y, w, 1, p)
     return end
 
 

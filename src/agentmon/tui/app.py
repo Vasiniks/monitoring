@@ -12,12 +12,18 @@ of the data which sessions are live, what they just used and the tokens per minu
 moves it on ``WATER_FPS`` times a second and repaints the rows that changed. A terminal of
 another size gets a new water.
 
-Two things move outside the water: a changed digit of the big number brightens, and today's
-end of the model charts grows. A short timer runs only while one of them does.
+Outside the water, motion is clocks (``motion.py``): the state holds the moments the screen
+opened, a tab came in, the tab was switched, an overlay opened and a pull landed, and a frame is
+drawn for the time since them. With the first frame that has a size, and again on ``r``, the
+opening plays: the water fills the tank and the bars arrive. A changed digit of the big number
+also brightens, and today's end of the model charts grows. A short timer draws frames only
+while a frame says that something in it is still under way (``Motion.busy``), or one of those
+two is; then it is stopped. The water's own timer carries the tank filling.
 
 With ``motion = "still"`` (or ``AGENTMON_MOTION=still``) nothing moves and no timer of either
-kind runs: the water is run for six seconds and drawn once, and again only when the tab or the
-set of live sessions changes.
+kind runs: no clock is started, every frame is drawn complete, and the water is run for six
+seconds and drawn once, and again only when the tab or the set of live sessions changes. ``M``
+switches between the two while the app runs; the setting on disk stays as it is.
 
 On demo data the live sessions work: ``demo.DemoLive`` writes a made-up batch of tokens to
 one of them every few seconds, off the same one-second tick as the clock.
@@ -59,11 +65,12 @@ from .hero import DigitFlash, hero_text
 from .layout import dashboard_layout
 from .model import LiveTracker, ViewModel, build_view_model, peer_live_map, pull_log, record_pulls
 from .modelchart import TodayGrow
+from .motion import FILL_MS, OVERLAY_MS, Motion, Roller, progress
 from .palette import C
-from .state import DASHBOARD, SESSIONS, UiState, apply_action, apply_key, apply_paste
+from .state import DASHBOARD, SESSIONS, UiState, apply_action, apply_key, apply_paste, at_rest, opened
 from .views import draw_screen, tab_rows
 from .views.tabs import HELP_DIM, device_name
-from .water import World, draw_water, ground_colors
+from .water import World, draw_water, ground_colors, surface
 
 MOTION_FPS = 30
 WATER_FPS = 15
@@ -141,12 +148,15 @@ class AgentMon(App):
     """
 
     def __init__(self, demo: bool = False, store: Store | None = None, collectors=None, live: dict | None = None,
-                 clock: Callable[[], float] = time.time) -> None:
-        """``clock`` gives the time of the frame and of the demo's batches; tests pass their own."""
+                 clock: Callable[[], float] = time.time,
+                 mono: Callable[[], float] = time.monotonic) -> None:
+        """``clock`` gives the time of the frame and of the demo's batches; tests pass their own.
+        ``mono`` is the steady clock all motion is timed by, in seconds; tests pass their own."""
         super().__init__()
         self.cfg = config.load()
         self.demo = demo
         self.clock = clock
+        self.mono = mono
         self.demo_live = None
         if demo and store is None:
             from ..demo import DemoLive, build_demo_store
@@ -182,6 +192,8 @@ class AgentMon(App):
         self.vm: ViewModel | None = None
         self._flash = DigitFlash()
         self._grow = TodayGrow()
+        self._roller = Roller()                         # the numbers on their way to a new value
+        self._opened = False                            # whether the opening has started: it does with the first frame
         self._anim: Timer | None = None
         self._canvas: Canvas | None = None
         self.world: World | None = None                 # the water, once the canvas has a size
@@ -352,18 +364,23 @@ class AgentMon(App):
         vm, canvas = self.vm, self._canvas
         if vm is None or canvas is None:
             return
-        flash, grow, moving = None, 1.0, False
-        if not self.still:
-            now, key = time.monotonic(), self.st.data_key()
+        flash, grow, moving, now = None, 1.0, False, self._now()
+        if not self._opened and canvas.size.width > 0 and canvas.size.height > 0:
+            self._opened = True                         # the first frame there is room for: the opening starts with
+            self.st = opened(self.st, now)              # it, not with the work before it. Still, it is simply there
+        if now is not None:
+            key = self.st.data_key()
             flash = self._flash.update(hero_text(vm.alltime.get("tokens")), now, key)
             today = sum((row.get("series") or [0])[-1] or 0 for row in vm.models.get("rows") or [])
             grow = self._grow.update(today, now, key)
             moving = self.st.tab == 0 and (max(flash, default=0.0) > 0 or abs(grow - 1.0) > 1e-9)
+        motion = Motion(self.st, now, self._roller)     # still: no time, so everything is at its end
         buf = Buffer(canvas.size.width, canvas.size.height)
         draw_screen(buf, vm, self.st, self.gs, self.hero_font, flash=flash, grow=grow, status=self._status(),
-                    toast=self.toast)
+                    toast=self.toast, motion=motion)
         canvas.set_frame(buf)
         self._water_frame(buf, batches)
+        moving = moving or motion.busy                  # a clock that has not run out: another frame is due
         if moving and self._anim is None:
             self._anim = self.set_interval(1 / MOTION_FPS, self._draw)
         elif not moving and self._anim is not None:
@@ -405,29 +422,54 @@ class AgentMon(App):
             world.set_rate(vm.tokens_per_min)
         if fresh:
             world.warm(WATER_WARM)
-            self._water_at = time.monotonic()
+            self._water_at = self.mono()
         self._paint_water()
 
     def _swim(self) -> None:
         """A frame of the water: move it on by the time that passed and repaint the rows that changed."""
         if self.world is None or self.still:
             return
-        now = time.monotonic()
+        now = self.mono()
         self.world.step(now - self._water_at)
         self._water_at = now
         self._paint_water()
 
     def _paint_water(self) -> None:
-        """Draw the water into its layer. Open help sinks it toward the ground with everything else."""
+        """Draw the water into its layer. Open help sinks it toward the ground with everything else,
+        as far as help has unfolded. At the opening the tank fills from the bottom."""
         canvas, world = self._canvas, self.world
         if canvas is None or world is None or canvas.water is None or self._open is None:
             return
-        water = canvas.water
-        dim = HELP_DIM if self.st.help else 0.0
-        if self._ground_key != (water.rows, dim):
-            self._ground_key = (water.rows, dim)
-            canvas.ground = ground_colors(water.rows, dim)
-        canvas.water_rows_changed(draw_water(water, world, self._open, self.gs, dim))
+        water, st, now = canvas.water, self.st, self._now()
+        dim = HELP_DIM * progress(st.overlay_at, now, 0, OVERLAY_MS) if st.help else 0.0
+        fill = progress(st.opened_at, now, 0, FILL_MS, "inout")
+        key = (water.rows, dim, surface(water.rows, fill))
+        if self._ground_key != key:
+            self._ground_key = key
+            canvas.ground = ground_colors(water.rows, dim, fill)
+        canvas.water_rows_changed(draw_water(water, world, self._open, self.gs, dim, fill))
+
+    # ------------------------------------------------------------------ motion
+    def _now(self) -> float | None:
+        """The time on the steady clock that motion is drawn for, or ``None`` while it is still."""
+        return None if self.still else self.mono()
+
+    def _toggle_motion(self) -> None:
+        """``M``: motion full or still, from now on and until the app closes. Still stops both timers
+        and every clock; full starts the water again and plays the opening."""
+        self.still = not self.still
+        self._roller.clear()
+        self._flash, self._grow = DigitFlash(), TodayGrow()
+        if self.still:
+            for timer in (self._water_timer, self._anim):
+                if timer is not None:
+                    timer.stop()
+            self._water_timer = self._anim = None
+            self.st = at_rest(self.st)
+        else:
+            self._water_timer = self.set_interval(1 / WATER_FPS, self._swim)
+            self.st = opened(self.st, self.mono())
+        self._show_toast("motion: still" if self.still else "motion: full")
 
     # ------------------------------------------------------------------ keys and clicks
     def _ctx(self) -> dict:
@@ -447,6 +489,7 @@ class AgentMon(App):
             "rows": len(rows),
             "keys": [r[1] for r in rows],
             "span": day_span(vm.daily, calendar[2]) if calendar else None,
+            "now": self._now(),
         }
 
     def on_key(self, event: events.Key) -> None:
@@ -482,6 +525,14 @@ class AgentMon(App):
             self.action_pull()
         elif effect == "copy":
             self._copy_resume()
+        elif effect == "motion":
+            self._toggle_motion()
+            return
+        if effect == "replay":                          # the opening again: every figure counts up, and no digit
+            self._roller.clear()                        # is lit for it
+            self._flash = DigitFlash()
+        elif st.tab != old.tab:                         # another tab comes in: its own figures count up again
+            self._roller.enter()
         if st.data_key() != old.data_key():
             self._rebuild()
         elif st != old:
