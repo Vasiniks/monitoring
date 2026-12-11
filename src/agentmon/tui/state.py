@@ -91,7 +91,7 @@ class UiState:
     def filters(self, now: float | None = None) -> Filters:
         """The query filters: harness, range, metric, device, search and chips. A day chip is that day alone.
         The range is counted back from ``now``: the time it is, when not given."""
-        f = Filters.for_range(self.range if self.range in RANGES else "30d", now, metric=self.metric,
+        f = Filters.for_range(self.range if self.range in RANGES else "all", now, metric=self.metric,
                               search=self.search)
         sets: dict[str, frozenset[str]] = {}
         if self.harness != "all":
