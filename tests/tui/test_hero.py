@@ -29,11 +29,20 @@ def test_hero_text():
     # from 1B: B, two decimals
     (1_000_000_000, "1.00B"), (4_870_000_000, "4.87B"), (9_999_999_999, "9.99B"),
     (10_000_000_000, "10.00B"), (48_719_999_999, "48.71B"), (99_999_999_999, "99.99B"),
-    (123_456_000_000, "123.45B"),            # past the mockup's four digits: nothing is dropped
+    (115_800_000_000, "115.8B"), (999_999_999_999, "999.9B"), (1_000_000_000_000, "1.00T"),
+    (1_200_000_000_000, "1.20T"), (500_000_000_000_000, "500.0T"),
+    (123_456_000_000, "123.4B"),             # from 100B one decimal: four figures at most
     (-5, "0"), (None, "0"), (2_500_000.0, "2.50M"),
 ])
 def test_hero_text_follows_the_mockups_bands(tokens, want):
     assert hero_text(tokens) == want
+
+
+def test_hero_text_keeps_four_figures_so_the_big_font_fits():
+    for tokens in (18_900_000_000, 115_800_000_000, 999_900_000_000, 1_200_000_000_000, 500_000_000_000_000):
+        assert hero_size(hero_text(tokens), "blocks")[0] <= 74, hero_text(tokens)
+    assert hero_size(hero_text(18_900_000_000), "blocks")[0] == 74
+    assert hero_text(999_999_999_999) == "999.9B" and hero_text(99_960_000) == "99.9M"   # cut, never rounded up
 
 
 def test_hero_text_has_no_thousands_unit():
@@ -42,7 +51,7 @@ def test_hero_text_has_no_thousands_unit():
 
 def test_every_character_of_a_hero_text_has_a_glyph_in_both_fonts():
     chars = set("".join(hero_text(n) for n in (0, 7, 5_678_901, 98_789_012, 345_678_901, 23_456_789_012, 10**13)))
-    assert chars == set("0123456789.BM")
+    assert chars == set("0123456789.BMT")
     assert chars <= set(BLOCKS) and chars <= set(LINES)
 
 

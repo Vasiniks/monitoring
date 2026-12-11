@@ -32,7 +32,6 @@ from .palette import C, mix
 
 # The mockup's odoFormat: from how many tokens, the unit's size, its letter, the decimals shown.
 _BANDS = (
-    (10**9, 10**9, "B", 2),      # 48.71B, 4.87B
     (10**8, 10**6, "M", 0),      # 912M
     (10**7, 10**6, "M", 1),      # 91.2M
     (0, 10**6, "M", 2),          # 9.12M, 0.45M
@@ -42,9 +41,13 @@ _BANDS = (
 def _wheels(t: int) -> tuple[int, int, str, int]:
     """``t`` tokens as an odometer reads them: the number in units of its last digit, how many
     digits that takes, the unit's letter and the decimals. 48.71B is ``(4871, 4, "B", 2)``."""
-    for floor, div, unit, dec in _BANDS:
-        if t >= floor:
-            break
+    if t >= 10**9:
+        div, unit = (10**9, "B") if t < 10**12 else (10**12, "T")
+        dec = 1 if t >= 100 * div else 2      # four figures at most: 48.71B, 115.8B, 1.20T, 500.0T
+    else:
+        for floor, div, unit, dec in _BANDS:
+            if t >= floor:
+                break
     units = t * 10**dec // div
     return units, max(len(str(units)), dec + 1), unit, dec
 
@@ -56,10 +59,11 @@ def _wheel_text(units: int, digits: int, unit: str, dec: int) -> str:
 
 
 def hero_text(tokens: int | None) -> str:
-    """The number as the hero shows it: about three figures and a unit, ``48.71B``; ``0`` for nothing.
+    """The number as the hero shows it: at most four figures and a unit, ``48.71B``; ``0`` for nothing.
 
-    Cut, not rounded, like an odometer: a figure shows only once it is reached, so 99.96M is
-    ``99.9M`` and never ``100.0M``.
+    Under 100 in its unit two decimals (``9.99B``, ``48.71B``), from 100 one (``115.8B``), and from
+    1000B the next unit (``1.20T``). Cut, not rounded, like an odometer: a figure shows only once it
+    is reached, so 99.96M is ``99.9M`` and never ``100.0M``.
     """
     t = max(0, int(tokens or 0))
     return _wheel_text(*_wheels(t)) if t else "0"
@@ -81,6 +85,7 @@ _BIG: dict[str, tuple[str, ...]] = {
     "9": (" ###### ", "########", "##    ##", "##    ##", "##    ##", "########", " #######", "      ##", "      ##", "##    ##", "########", " ###### "),
     "B": ("####### ", "########", "##    ##", "##    ##", "##    ##", "####### ", "####### ", "##    ##", "##    ##", "##    ##", "########", "####### "),
     "M": ("##    ##", "###  ###", "########", "## ## ##", "##    ##", "##    ##", "##    ##", "##    ##", "##    ##", "##    ##", "##    ##", "##    ##"),
+    "T": ("########", "########", "   ##   ", "   ##   ", "   ##   ", "   ##   ", "   ##   ", "   ##   ", "   ##   ", "   ##   ", "   ##   ", "   ##   "),
     "K": ("##    ##", "##   ## ", "##  ##  ", "## ##   ", "####    ", "###     ", "####    ", "## ##   ", "##  ##  ", "##   ## ", "##    ##", "##    ##"),
     ".": ("  ", "  ", "  ", "  ", "  ", "  ", "  ", "  ", "  ", "  ", "##", "##"),
 }
@@ -182,7 +187,7 @@ LINES: dict[str, tuple[str, str, str]] = {
     "0": ("┏━┓", "┃ ┃", "┗━┛"), "1": ("╺┓ ", " ┃ ", "╺┻╸"), "2": ("╺━┓", "┏━┛", "┗━╸"), "3": ("╺━┓", " ━┫", "╺━┛"),
     "4": ("╻ ╻", "┗━┫", "  ╹"), "5": ("┏━╸", "┗━┓", "╺━┛"), "6": ("┏━╸", "┣━┓", "┗━┛"), "7": ("╺━┓", "  ┃", "  ╹"),
     "8": ("┏━┓", "┣━┫", "┗━┛"), "9": ("┏━┓", "┗━┫", "╺━┛"), ".": (" ", " ", "•"), "B": ("┳━┓", "┣━┫", "┻━┛"),
-    "M": ("┏┳┓", "┃╹┃", "╹ ╹"),
+    "M": ("┏┳┓", "┃╹┃", "╹ ╹"), "T": ("━┳━", " ┃ ", " ╹ "),
 }
 _LINE_ROWS = 3
 
