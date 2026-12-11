@@ -720,19 +720,20 @@ def test_p1_a_backup_without_the_home_account_file_counts_once(tmp_path, cfg, st
 
 def test_p2_a_backup_taken_before_a_login_switch_counts_once(tmp_path, store):
     import shutil
-    d = day_ago(30)
+    d1, d2, d3 = day_ago(32), day_ago(31), day_ago(30)
     c2 = tmp_path / "c2"
     (c2 / "projects").mkdir(parents=True)
     (c2 / ".claude.json").write_text(json.dumps({"oauthAccount": {"accountUuid": "acct-a"}}))
-    stats_file(c2, {d: {MODEL: 1_000}})
+    stats_file(c2, {d1: {MODEL: 700}, d2: {MODEL: 800}, d3: {MODEL: 1_000}})
     backup = tmp_path / "c2-backup"
     shutil.copytree(c2, backup)
-    stats_file(backup, {d: {MODEL: 900}})
+    # the backup repeats the days that were fully computed; its last day was taken part-way
+    stats_file(backup, {d1: {MODEL: 700}, d2: {MODEL: 800}, d3: {MODEL: 900}})
     (c2 / ".claude.json").write_text(json.dumps({"oauthAccount": {"accountUuid": "acct-b"}}))
     for order in ([c2, backup], [backup, c2]):
         ClaudeCollector(dirs=order).scan(store, lambda m: None)
-        assert all_tokens(store, "est=1") == 1_000
-        assert [r["account"] for r in est_rows(store).values()] == ["claude:acct-b"]
+        assert all_tokens(store, "est=1") == 2_500
+        assert {r["account"] for r in est_rows(store).values()} == {"claude:acct-b"}
 
 
 def test_two_accounts_with_transcripts_and_no_shared_paths_add_up_overlapping_or_not(tmp_path, cfg, store):
@@ -770,19 +771,20 @@ def test_two_accounts_without_transcripts_and_with_days_of_their_own_add_up(tmp_
 
 
 def test_copy_groups_rule():
-    k1, k2 = (day_ago(3), MODEL), (day_ago(4), MODEL)
+    k1, k2, k3 = (day_ago(3), MODEL), (day_ago(4), MODEL), (day_ago(4), "other-model")
     g = ClaudeCollector._copy_groups
-    # a dir without transcripts covered by another is left out; equal copies: one stays
-    assert g([("claude:a", {k1: 900}, set()), ("claude:b", {k1: 1_000}, set())]) == [[1]]
-    assert g([("claude:a", {k1: 5}, set()), ("claude:b", {k1: 5}, set())]) == [[1]]
-    # covered, but it has transcripts: kept, and on its own account it adds up
-    assert g([("claude:a", {k1: 900}, {("p", "s.jsonl")}), ("claude:b", {k1: 1_000}, set())]) == [[0], [1]]
-    # one figure above the other dir's, or a day the other has not: kept
-    assert g([("claude:a", {k1: 900, k2: 1}, set()), ("claude:b", {k1: 1_000}, set())]) == [[0], [1]]
-    # a shared transcript path joins two accounts; a left-out dir joins nothing
+    # two equal (day, model) figures above 0 join two dirs, whatever their accounts and transcripts
+    assert g([("claude:a", {k1: 7, k2: 9}, {("x", "1.jsonl")}), ("claude:b", {k1: 7, k2: 9, k3: 1}, set())]) == [[0, 1]]
+    assert g([("claude:a", {k2: 9, k3: 4}, set()), ("claude:b", {k2: 9, k3: 4}, set())]) == [[0, 1]]
+    # one equal figure, or equal zeros, do not
+    assert g([("claude:a", {k1: 7, k2: 9}, set()), ("claude:b", {k1: 7, k2: 8}, set())]) == [[0], [1]]
+    assert g([("claude:a", {k1: 0, k2: 0, k3: 3}, set()), ("claude:b", {k1: 0, k2: 0, k3: 2}, set())]) == [[0], [1]]
+    # a dir below another on every day is not taken for a copy any more (round 4 dropped it)
+    assert g([("claude:a", {k1: 900}, set()), ("claude:b", {k1: 1_000}, set())]) == [[0], [1]]
+    # a shared transcript path joins two accounts; so does an account
     assert g([("claude:a", {k1: 1}, {("p", "s.jsonl")}), ("claude:unknown", {k1: 2}, {("p", "s.jsonl")})]) == [[0, 1]]
     assert g([("claude:a", {k1: 1}, {("x", "1.jsonl")}), ("claude:b", {k1: 9}, {("y", "2.jsonl")}),
-              ("claude:a", {k1: 1}, set())]) == [[0], [1]]
+              ("claude:a", {k1: 3}, set())]) == [[0, 2], [1]]
 
 
 def test_p6_estimates_of_the_unreleased_per_account_layout_are_dropped_not_carried(cfg, store):
@@ -836,3 +838,115 @@ def test_p5_scan_reset_clears_a_capped_spike_and_takes_the_marks_from_the_files_
     scan(store, cfg)
     assert all_tokens(store, "est=1") == 5_000                   # the day known only from the gone file is lost
     assert store.stats_hw() == {(d.isoformat(), MODEL): 5_000}
+
+
+# ---- fix round 5: a backup kept after the original pruned the transcripts both had ----
+
+D_OLDEST, D_OLD, D_MID, D_NEW = day_ago(63), day_ago(62), day_ago(61), day_ago(2)
+ORIG_STATS = {D_OLDEST: {MODEL: 1_000}, D_OLD: {MODEL: 2_000}, D_MID: {MODEL: 5_000}, D_NEW: {MODEL: 1_110}}
+# the backup repeats the two days fully computed when it was taken; it was taken part-way through D_MID
+BACKUP_STATS = {D_OLDEST: {MODEL: 1_000}, D_OLD: {MODEL: 2_000}, D_MID: {MODEL: 4_900}}
+ORIG_TOTAL = 9_110
+
+
+def _account(d: Path, acct: str) -> None:
+    d.mkdir(parents=True, exist_ok=True)
+    (d / ".claude.json").write_text(json.dumps({"oauthAccount": {"accountUuid": acct}}))
+
+
+@pytest.mark.parametrize("copy", ["copy2", "copyfile"])
+def test_b1_an_index_that_saw_both_keeps_one_copy_after_the_original_prunes(tmp_path, cfg, store, monkeypatch, copy):
+    import shutil
+    monkeypatch.setattr(paths, "HOME", tmp_path)
+    _account(tmp_path, "acct-a")                                   # ~/.claude.json
+    write(cfg / "projects" / "p" / "s1.jsonl", [line("s1", "m1", "r1", at_local_noon(D_MID))])
+    stats_file(cfg, {D_OLDEST: {MODEL: 1_000}, D_OLD: {MODEL: 2_000}, D_MID: {MODEL: 5_000}})
+    scan(store, cfg)
+    backup = tmp_path / ".claude-backup"
+    shutil.copytree(cfg, backup, copy_function=getattr(shutil, copy))
+    ClaudeCollector(dirs=[cfg, backup]).scan(store, lambda m: None)
+    (cfg / "projects" / "p" / "s1.jsonl").unlink()                 # Claude Code prunes; the backup keeps s1
+    write(cfg / "projects" / "p" / "s2.jsonl", [line("s2", "m2", "r2", at_local_noon(D_NEW))])
+    stats_file(cfg, ORIG_STATS)
+    for _ in range(2):
+        ClaudeCollector(dirs=[cfg, backup]).scan(store, lambda m: None)
+        assert all_tokens(store) == ORIG_TOTAL and all_tokens(store, "est=0") == 2 * 1110
+    assert sum(store.stats_hw().values()) == ORIG_TOTAL
+
+
+def test_b3_a_fresh_index_finds_an_old_backup_of_the_home_dir(tmp_path, cfg, store, monkeypatch):
+    monkeypatch.setattr(paths, "HOME", tmp_path)
+    _account(tmp_path, "acct-a")
+    backup = tmp_path / ".claude-backup"
+    write(backup / "projects" / "p" / "s1.jsonl", [line("s1", "m1", "r1", at_local_noon(D_MID))])
+    stats_file(backup, BACKUP_STATS)
+    write(cfg / "projects" / "p" / "s2.jsonl", [line("s2", "m2", "r2", at_local_noon(D_NEW))])
+    stats_file(cfg, ORIG_STATS)
+    for _ in range(2):
+        ClaudeCollector(dirs=[cfg, backup]).scan(store, lambda m: None)
+        assert all_tokens(store) == ORIG_TOTAL
+    assert {r["account"] for r in est_rows(store).values()} == {"claude:acct-a"}
+
+
+def test_b4_a_fresh_index_finds_an_old_backup_taken_before_a_login_switch(tmp_path, store, monkeypatch):
+    monkeypatch.setattr(paths, "HOME", tmp_path)
+    c2, backup = tmp_path / "c2", tmp_path / "c2-backup"
+    _account(c2, "acct-b")
+    _account(backup, "acct-a")
+    write(backup / "projects" / "p" / "s1.jsonl", [line("s1", "m1", "r1", at_local_noon(D_MID))])
+    stats_file(backup, BACKUP_STATS)
+    write(c2 / "projects" / "p" / "s2.jsonl", [line("s2", "m2", "r2", at_local_noon(D_NEW))])
+    stats_file(c2, ORIG_STATS)
+    for _ in range(2):
+        ClaudeCollector(dirs=[c2, backup]).scan(store, lambda m: None)
+        assert all_tokens(store) == ORIG_TOTAL
+
+
+def test_b5_an_index_that_saw_both_keeps_one_copy_after_a_login_switch_and_pruning(tmp_path, store, monkeypatch):
+    import shutil
+    monkeypatch.setattr(paths, "HOME", tmp_path)
+    c2 = tmp_path / "c2"
+    _account(c2, "acct-a")
+    write(c2 / "projects" / "p" / "s1.jsonl", [line("s1", "m1", "r1", at_local_noon(D_MID))])
+    stats_file(c2, {D_OLDEST: {MODEL: 1_000}, D_OLD: {MODEL: 2_000}, D_MID: {MODEL: 5_000}})
+    backup = tmp_path / "c2-backup"
+    shutil.copytree(c2, backup)
+    stats_file(backup, BACKUP_STATS)
+    ClaudeCollector(dirs=[c2, backup]).scan(store, lambda m: None)
+    _account(c2, "acct-b")
+    (c2 / "projects" / "p" / "s1.jsonl").unlink()
+    write(c2 / "projects" / "p" / "s2.jsonl", [line("s2", "m2", "r2", at_local_noon(D_NEW))])
+    stats_file(c2, ORIG_STATS)
+    for _ in range(2):
+        ClaudeCollector(dirs=[c2, backup]).scan(store, lambda m: None)
+        assert all_tokens(store) == ORIG_TOTAL
+    assert sum(store.stats_hw().values()) == ORIG_TOTAL
+
+
+def test_a_lightly_used_second_account_idle_for_months_is_added(tmp_path, cfg, store):
+    d1, d2, d3 = day_ago(70), day_ago(69), day_ago(68)
+    _account(cfg, "acct-a")
+    write(cfg / "projects" / "p" / "s1.jsonl", [line("s1", "m1", "r1", NOW - 3600)])
+    stats_file(cfg, {d1: {MODEL: 5_000}, d2: {MODEL: 6_000}, d3: {MODEL: 7_000}})
+    two = tmp_path / ".claude-work"                                # no transcripts left; every day below cfg's
+    (two / "projects").mkdir(parents=True)
+    _account(two, "acct-b")
+    stats_file(two, {d1: {MODEL: 40}, d2: {MODEL: 50}})
+    ClaudeCollector(dirs=[cfg, two]).scan(store, lambda m: None)
+    assert all_tokens(store, "est=1") == 18_000 + 90
+
+
+@pytest.mark.parametrize("with_transcripts", [True, False])
+def test_two_accounts_with_one_equal_figure_by_chance_are_added(tmp_path, cfg, store, with_transcripts):
+    d1, d2, d3 = day_ago(20), day_ago(21), day_ago(22)
+    _account(cfg, "acct-a")
+    two = tmp_path / ".claude-two"
+    (two / "projects").mkdir(parents=True)
+    _account(two, "acct-b")
+    if with_transcripts:
+        write(cfg / "projects" / "p" / "s1.jsonl", [line("s1", "m1", "r1", NOW - 3600)])
+        write(two / "projects" / "q" / "s2.jsonl", [line("s2", "m2", "r2", NOW - 3600)])
+    stats_file(cfg, {d1: {MODEL: 1_000}, d2: {MODEL: 2_000}})
+    stats_file(two, {d1: {MODEL: 1_000}, d3: {MODEL: 500}})
+    ClaudeCollector(dirs=[cfg, two]).scan(store, lambda m: None)
+    assert all_tokens(store, "est=1") == 4_500

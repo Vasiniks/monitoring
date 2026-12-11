@@ -32,6 +32,7 @@ STATS_FIRST_DAY = date(2020, 1, 1)
 STATS_MAX_TOKENS = 10**12       # one day of one model; more than that is not a real figure
 STATS_MAX_DAYS = 5000
 STATS_MAX_MODELS = 64
+STATS_SAME_CELLS = 2          # equal (day, model) figures that make two stats files copies of one
 
 _SKIP_PROMPT_PREFIXES = (
     "<command-", "<local-command", "Caveat:", "<system-reminder>", "[Request interrupted",
@@ -322,28 +323,17 @@ class ClaudeCollector(Collector):
     @staticmethod
     def _copy_groups(dirs: list[tuple[str, dict[tuple[date, str], int], set[tuple[str, ...]]]]) -> list[list[int]]:
         """Group the readable stats files ``(account, stats, transcripts)`` so that copies of one dir are
-        counted once (a group gives the max per (D, M), groups are added).
+        counted once (a group gives the max per (D, M), groups are added). Dirs are joined (union-find) when:
 
-        1. A dir with no transcripts at all is left out when another dir that is not left out lists every
-           (D, M) it has above 0, each with at least as many tokens (a backup taken before a login switch,
-           a copy without its account file). Its figures are then all inside a dir still counted, so leaving
-           it out never puts a (D, M) below the largest single dir's figure; it only removes a term from the
-           sum. Dirs are tried in order, so of two equal copies one stays. A dir with transcripts is never
-           left out: two accounts that both still have transcripts always add up.
-        2. The rest are joined (union-find) when they share an account, or any transcript path under
-           ``projects`` (one session file in two dirs means one dir was copied from the other: accounts
-           never share session ids).
+        - they share an account;
+        - they share any transcript path under ``projects`` (one session file in two dirs means one dir was
+          copied from the other: accounts never share session ids);
+        - their stats files give exactly the same figure for at least ``STATS_SAME_CELLS`` (D, M) cells above
+          0. A copy repeats every day that was fully computed when it was taken, even after the original
+          has pruned the transcripts both had and whatever account files say; two real accounts practically
+          never land on the same token count twice.
         """
-        dropped: set[int] = set()
-        for i, (_, sx, rx) in enumerate(dirs):
-            pos = [(k, n) for k, n in sx.items() if n > 0]
-            if rx or not pos:
-                continue
-            for j, (_, sy, _) in enumerate(dirs):
-                if j != i and j not in dropped and all(sy.get(k, 0) >= n for k, n in pos):
-                    dropped.add(i)
-                    break
-        parent = {i: i for i in range(len(dirs)) if i not in dropped}
+        parent = list(range(len(dirs)))
 
         def find(i: int) -> int:
             while parent[i] != i:
@@ -352,15 +342,24 @@ class ClaudeCollector(Collector):
             return i
 
         first: dict[object, int] = {}
-        for i in parent:
-            acct, _, rs = dirs[i]
+        for i, (acct, _, rs) in enumerate(dirs):
             for key in [("a", acct)] + [("r", r) for r in rs]:
                 if key in first:
                     parent[find(i)] = find(first[key])
                 else:
                     first[key] = i
+        for i, (_, sx, _) in enumerate(dirs):
+            for j in range(i + 1, len(dirs)):
+                sy = dirs[j][1]
+                same = 0
+                for k, n in (sx.items() if len(sx) <= len(sy) else sy.items()):
+                    if n > 0 and sx.get(k) == sy.get(k):
+                        same += 1
+                        if same >= STATS_SAME_CELLS:
+                            parent[find(i)] = find(j)
+                            break
         out: dict[int, list[int]] = {}
-        for i in parent:
+        for i in range(len(dirs)):
             out.setdefault(find(i), []).append(i)
         return sorted(out.values())
 
