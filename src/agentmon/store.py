@@ -265,7 +265,8 @@ class Store:
     def reset(self) -> None:
         with self._lock:
             self.conn.rollback()
-            for t in ("sessions", "usage", "files", "accounts", "seen", "meta"):
+            # The stats high-water marks go too: the next scan takes them again from the stats files present.
+            for t in ("sessions", "usage", "files", "accounts", "seen", "meta", "stats_hw"):
                 self.conn.execute(f"DELETE FROM {t}")
             # Pulled rows are gone, so every peer restarts from cursor 0.
             self.conn.execute("UPDATE devices SET cursor=0")
@@ -453,20 +454,21 @@ class Store:
             out[(uid, model)] = account
         return out
 
-    def take_legacy_estimates(self) -> dict[tuple[str, str], int]:
-        """Estimates written per account (``cc-stats:<account>:<day>``, an earlier layout): set them to 0 and
-        return their tokens per (day, model), to seed the high-water marks."""
-        out: dict[tuple[str, str], int] = {}
-        for uid, model, hour, account, n in self.conn.execute(
-                "SELECT uid, model, hour, account, cache_read FROM usage WHERE est=1 AND device='' "
-                "AND uid LIKE 'cc-stats:%:%' AND (cache_read>0 OR 1)").fetchall():
-            if n:
-                k = (uid.rsplit(":", 1)[-1], model)
-                out[k] = out.get(k, 0) + int(n)
-                self.conn.execute(
-                    "UPDATE usage SET cache_read=0, rev=? WHERE uid=? AND model=? AND hour=? AND account=?",
-                    (self.next_rev(), uid, model, hour, account))
-        return out
+    def drop_legacy_estimates(self) -> int:
+        """Set to 0 the estimates written per account (``cc-stats:<account>:<day>``, a layout no release had).
+        They are not carried over: the stats files still present rebuild the estimates. Zeroed rather than
+        deleted, so the peers get the change. Returns how many rows changed."""
+        rows = self.conn.execute(
+            "SELECT uid, model, hour, account FROM usage WHERE est=1 AND device='' AND uid LIKE 'cc-stats:%:%' "
+            "AND input+output+cache_read+cache_write+reasoning+requests > 0").fetchall()
+        for key in rows:
+            self.conn.execute(
+                "UPDATE usage SET input=0, output=0, cache_read=0, cache_write=0, reasoning=0, requests=0, cost=0, "
+                "rev=? WHERE uid=? AND model=? AND hour=? AND account=?", (self.next_rev(),) + tuple(key))
+        return len(rows)
+
+    def clear_stats_hw(self) -> None:
+        self.conn.execute("DELETE FROM stats_hw")
 
     def clear_usage(self, uid: str) -> None:
         self.conn.execute("DELETE FROM usage WHERE uid=?", (uid,))

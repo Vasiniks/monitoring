@@ -659,17 +659,20 @@ def test_two_accounts_in_two_dirs_total_is_max_of_stats_and_transcripts(tmp_path
     (two / "projects").mkdir(parents=True)
     (cfg / ".claude.json").write_text(json.dumps({"oauthAccount": {"accountUuid": "acct-a"}}))
     (two / ".claude.json").write_text(json.dumps({"oauthAccount": {"accountUuid": "acct-b"}}))
+    # both dirs still have transcripts of their own (no shared path), so neither is taken for a copy
+    write(cfg / "projects" / "p" / "s0.jsonl", [line("s0", "m0", "r0", NOW - 3600)])
+    write(two / "projects" / "q" / "s9.jsonl", [line("s9", "m9", "r9", NOW - 3600)])
     stats_file(cfg, {d: {MODEL: 1_000}})
     stats_file(two, {d: {MODEL: 500}})
     col = ClaudeCollector(dirs=[cfg, two])
     col.scan(store, lambda m: None)
-    assert all_tokens(store) == 1_500
+    assert all_tokens(store, "est=1") == 1_500
     write(cfg / "projects" / "p" / "s1.jsonl", [line("s1", "m1", "r1", at_local_noon(d), inp=0, out=0, cr=700)])
     col.scan(store, lambda m: None)
-    assert all_tokens(store) == 1_500
+    assert all_tokens(store) == 1_500 + 2 * 1110
     write(cfg / "projects" / "p" / "s1.jsonl", [line("s1", "m2", "r2", at_local_noon(d) + 9, inp=0, out=0, cr=2_000)], "a")
     col.scan(store, lambda m: None)
-    assert all_tokens(store) == 2_700 and all_tokens(store, "est=1") == 0
+    assert all_tokens(store) == 2_700 + 2 * 1110 and all_tokens(store, "est=1") == 0
 
 
 def test_a_deleted_dir_overlapping_another_dirs_days_and_a_deleted_stats_file_keep_the_figure(tmp_path, cfg, store):
@@ -694,13 +697,142 @@ def test_a_deleted_dir_overlapping_another_dirs_days_and_a_deleted_stats_file_ke
     assert all_tokens(store, "est=1") == 7_000
 
 
-def test_estimates_of_the_per_account_layout_are_folded_into_one_per_day(cfg, store):
-    d = day_ago(25)
-    store.conn.execute(
-        "INSERT INTO usage(uid,model,hour,harness,account,cache_read,rev,est) VALUES(?,?,?,?,?,?,?,1)",
-        (f"cc-stats:acct-a:{d.isoformat()}", MODEL, local_noon_hour(d), "claude", "claude:acct-a", 4_000, 1))
-    store.commit()
-    stats_file(cfg, {day_ago(3): {MODEL: 1}})
+# ---- fix round 4: copies of a dir, the unreleased per-account layout, --reset ----
+
+@pytest.mark.parametrize("keep_mtimes", [True, False])
+def test_p1_a_backup_without_the_home_account_file_counts_once(tmp_path, cfg, store, monkeypatch, keep_mtimes):
+    import shutil
+    monkeypatch.setattr(paths, "HOME", tmp_path)
+    (tmp_path / ".claude.json").write_text(json.dumps({"oauthAccount": {"accountUuid": "acct-a"}}))
+    d = day_ago(30)
+    write(cfg / "projects" / "p" / "s1.jsonl", [line("s1", "m1", "r1", NOW - 3600)])
+    stats_file(cfg, {d: {MODEL: 5_000}})
     scan(store, cfg)
-    assert all_tokens(store, "est=1") == 4_001               # the 4000 kept, plus the new day's 1
-    assert [r["uid"] for r in est_rows(store).values() if r["cache_read"] > 1] == [f"cc-stats:{d.isoformat()}"]
+    backup = tmp_path / ".claude-backup"                 # cp -R ~/.claude: ~/.claude.json does not come along
+    shutil.copytree(cfg, backup, copy_function=shutil.copy2 if keep_mtimes else shutil.copyfile)
+    stats_file(backup, {d: {MODEL: 4_900}})
+    for _ in range(2):
+        ClaudeCollector(dirs=[cfg, backup]).scan(store, lambda m: None)
+        assert all_tokens(store, "est=1") == 5_000 and all_tokens(store, "est=0") == 1110
+    assert [r["account"] for r in est_rows(store).values()] == ["claude:acct-a"]
+    assert store.stats_hw() == {(d.isoformat(), MODEL): 5_000}
+
+
+def test_p2_a_backup_taken_before_a_login_switch_counts_once(tmp_path, store):
+    import shutil
+    d = day_ago(30)
+    c2 = tmp_path / "c2"
+    (c2 / "projects").mkdir(parents=True)
+    (c2 / ".claude.json").write_text(json.dumps({"oauthAccount": {"accountUuid": "acct-a"}}))
+    stats_file(c2, {d: {MODEL: 1_000}})
+    backup = tmp_path / "c2-backup"
+    shutil.copytree(c2, backup)
+    stats_file(backup, {d: {MODEL: 900}})
+    (c2 / ".claude.json").write_text(json.dumps({"oauthAccount": {"accountUuid": "acct-b"}}))
+    for order in ([c2, backup], [backup, c2]):
+        ClaudeCollector(dirs=order).scan(store, lambda m: None)
+        assert all_tokens(store, "est=1") == 1_000
+        assert [r["account"] for r in est_rows(store).values()] == ["claude:acct-b"]
+
+
+def test_two_accounts_with_transcripts_and_no_shared_paths_add_up_overlapping_or_not(tmp_path, cfg, store):
+    d1, d2 = day_ago(20), day_ago(21)
+    two = tmp_path / ".claude-two"
+    (cfg / ".claude.json").write_text(json.dumps({"oauthAccount": {"accountUuid": "acct-a"}}))
+    (two / "projects").mkdir(parents=True)
+    (two / ".claude.json").write_text(json.dumps({"oauthAccount": {"accountUuid": "acct-b"}}))
+    write(cfg / "projects" / "p" / "s1.jsonl", [line("s1", "m1", "r1", NOW - 3600)])
+    write(two / "projects" / "q" / "s2.jsonl", [line("s2", "m2", "r2", NOW - 3600)])
+    # overlapping: the same day and model in both; two's figure is below cfg's (it would be "dominated")
+    stats_file(cfg, {d1: {MODEL: 1_000}, d2: {MODEL: 300}})
+    stats_file(two, {d1: {MODEL: 500}})
+    col = ClaudeCollector(dirs=[cfg, two])
+    col.scan(store, lambda m: None)
+    assert all_tokens(store, "est=1") == 1_800
+    # not overlapping
+    stats_file(two, {d1: {MODEL: 500}, day_ago(22): {MODEL: 40}})
+    os.utime(two / "stats-cache.json", (NOW + 5, NOW + 5))
+    col.scan(store, lambda m: None)
+    assert all_tokens(store, "est=1") == 1_840
+    assert all_tokens(store, "est=0") == 2 * 1110
+
+
+def test_two_accounts_without_transcripts_and_with_days_of_their_own_add_up(tmp_path, cfg, store):
+    d1, d2 = day_ago(20), day_ago(21)
+    two = tmp_path / ".claude-two"
+    (cfg / ".claude.json").write_text(json.dumps({"oauthAccount": {"accountUuid": "acct-a"}}))
+    (two / "projects").mkdir(parents=True)
+    (two / ".claude.json").write_text(json.dumps({"oauthAccount": {"accountUuid": "acct-b"}}))
+    stats_file(cfg, {d1: {MODEL: 1_000}})
+    stats_file(two, {d2: {MODEL: 500}})
+    ClaudeCollector(dirs=[cfg, two]).scan(store, lambda m: None)
+    assert all_tokens(store, "est=1") == 1_500
+
+
+def test_copy_groups_rule():
+    k1, k2 = (day_ago(3), MODEL), (day_ago(4), MODEL)
+    g = ClaudeCollector._copy_groups
+    # a dir without transcripts covered by another is left out; equal copies: one stays
+    assert g([("claude:a", {k1: 900}, set()), ("claude:b", {k1: 1_000}, set())]) == [[1]]
+    assert g([("claude:a", {k1: 5}, set()), ("claude:b", {k1: 5}, set())]) == [[1]]
+    # covered, but it has transcripts: kept, and on its own account it adds up
+    assert g([("claude:a", {k1: 900}, {("p", "s.jsonl")}), ("claude:b", {k1: 1_000}, set())]) == [[0], [1]]
+    # one figure above the other dir's, or a day the other has not: kept
+    assert g([("claude:a", {k1: 900, k2: 1}, set()), ("claude:b", {k1: 1_000}, set())]) == [[0], [1]]
+    # a shared transcript path joins two accounts; a left-out dir joins nothing
+    assert g([("claude:a", {k1: 1}, {("p", "s.jsonl")}), ("claude:unknown", {k1: 2}, {("p", "s.jsonl")})]) == [[0, 1]]
+    assert g([("claude:a", {k1: 1}, {("x", "1.jsonl")}), ("claude:b", {k1: 9}, {("y", "2.jsonl")}),
+              ("claude:a", {k1: 1}, set())]) == [[0], [1]]
+
+
+def test_p6_estimates_of_the_unreleased_per_account_layout_are_dropped_not_carried(cfg, store):
+    d, old = day_ago(30), day_ago(60)
+    for uid_acct, day, n in (("acct-a", d, 5_000), ("acct-b", d, 5_000), ("acct-a", old, 4_000)):
+        store.conn.execute(
+            "INSERT INTO usage(uid,model,hour,harness,account,cache_read,rev,est) VALUES(?,?,?,?,?,?,?,1)",
+            (f"cc-stats:{uid_acct}:{day.isoformat()}", MODEL, local_noon_hour(day), "claude", f"claude:{uid_acct}", n, 0))
+    store.commit()
+    stats_file(cfg, {d: {MODEL: 5_000}})
+    scan(store, cfg)
+    assert all_tokens(store, "est=1") == 5_000                   # the 10000 of the old rows are not trusted
+    assert [r["uid"] for r in est_rows(store).values()] == [f"cc-stats:{d.isoformat()}"]
+    assert store.conn.execute(
+        "SELECT count(*) FROM usage WHERE uid LIKE 'cc-stats:%:%' AND cache_read=0 AND rev>0").fetchone()[0] == 3
+    assert store.stats_hw() == {(d.isoformat(), MODEL): 5_000}
+    scan(store, cfg)
+    assert all_tokens(store, "est=1") == 5_000
+
+
+def test_p6_marks_seeded_from_those_rows_by_an_earlier_build_are_taken_again(cfg, store):
+    d = day_ago(30)
+    store.raise_stats_hw({(d.isoformat(), MODEL): 10_000})       # what the previous build seeded
+    store.commit()
+    stats_file(cfg, {d: {MODEL: 5_000}})
+    scan(store, cfg)
+    assert all_tokens(store, "est=1") == 5_000 and store.stats_hw() == {(d.isoformat(), MODEL): 5_000}
+    store.raise_stats_hw({(d.isoformat(), MODEL): 7_000})        # done once: a later mark is kept
+    os.utime(cfg / "stats-cache.json", (NOW + 5, NOW + 5))
+    scan(store, cfg)
+    assert all_tokens(store, "est=1") == 7_000
+
+
+def test_p5_scan_reset_clears_a_capped_spike_and_takes_the_marks_from_the_files_present(tmp_path, cfg, store):
+    d = day_ago(30)
+    stats_file(cfg, {d: {MODEL: 2**53}})
+    scan(store, cfg)
+    assert all_tokens(store, "est=1") == 10**12
+    stats_file(cfg, {d: {MODEL: 5_000}})
+    os.utime(cfg / "stats-cache.json", (NOW + 9, NOW + 9))
+    scan(store, cfg)
+    assert all_tokens(store, "est=1") == 10**12                  # the mark never goes down on its own
+    gone = tmp_path / ".claude-gone"
+    (gone / "projects").mkdir(parents=True)
+    stats_file(gone, {day_ago(40): {MODEL: 300}})
+    ClaudeCollector(dirs=[cfg, gone]).scan(store, lambda m: None)
+    import shutil
+    shutil.rmtree(gone)
+    store.reset()
+    assert store.stats_hw() == {}
+    scan(store, cfg)
+    assert all_tokens(store, "est=1") == 5_000                   # the day known only from the gone file is lost
+    assert store.stats_hw() == {(d.isoformat(), MODEL): 5_000}

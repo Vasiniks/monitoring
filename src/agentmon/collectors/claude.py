@@ -131,8 +131,10 @@ class ClaudeCollector(Collector):
         # stale backup, a copy), the largest file is read, the newest on a tie, so two sizes never alternate
         # in one file state.
         best: dict[tuple[str, ...], tuple[tuple[int, float], Path, Path]] = {}
+        rels: dict[Path, set[tuple[str, ...]]] = {}      # each dir's transcripts, to tell copies of a dir apart
         for cfg_dir in self.dirs:
             active[cfg_dir] = self._scan_accounts(store, cfg_dir)
+            mine = rels[cfg_dir] = set()
             proj = cfg_dir / "projects"
             if not proj.is_dir():
                 continue
@@ -140,6 +142,7 @@ class ClaudeCollector(Collector):
                 rel = f.relative_to(proj).parts
                 if not paths.claude_rel_sid(rel):
                     continue
+                mine.add(rel)
                 try:
                     st = os.stat(f)
                 except OSError:
@@ -199,7 +202,7 @@ class ClaudeCollector(Collector):
         store.recompute_sessions(touched)
         store.commit()
         try:
-            self._import_stats(store, active)
+            self._import_stats(store, active, rels)
         except (OSError, ValueError, TypeError, OverflowError, RecursionError):
             pass                    # the stats file is only a help: whatever is wrong with it, skip it
         store.commit()
@@ -250,21 +253,27 @@ class ClaudeCollector(Collector):
             (H, f"{H}:unknown", like)).fetchone()
         return r[0] if r else f"{H}:unknown"
 
-    def _import_stats(self, store: Store, active: dict[Path, str | None]) -> None:
+    def _import_stats(self, store: Store, active: dict[Path, str | None],
+                      rels: dict[Path, set[tuple[str, ...]]]) -> None:
         """Store the tokens Claude Code counted for a day that mntr has not seen in transcripts, as estimated.
 
         One estimate per local day D and model M on this device: ``max(0, S_hw(D, M) - T(D, M))``.
         ``T`` is every Claude transcript token mntr counted itself for D and M, under any account.
-        ``S_hw`` is a local high-water mark of what the stats files said: for the stats files present, the
-        dirs are grouped by their account, a group takes the max of its dirs per (D, M) (a copy of a dir
-        adds nothing) and the groups are added; the mark only ever goes up, so a deleted dir, a deleted or
-        truncated file or a file rebuilt with fewer days keeps its figure. A file that cannot be read
-        changes nothing. The shown total of a day is max(S_hw, T), so it is never more than either. The
-        estimate shrinks as transcripts are read. The stats file has no token split: it all goes in
-        ``cache_read``, in one row ``cc-stats:<day>`` at local noon, on the account of the group that had
-        the most that day (else the one it was on).
+        ``S_hw`` is a local high-water mark of what the stats files said, raised each scan to ``S_now``: the
+        sum over groups of copies (``_copy_groups``) of the largest figure in the group. The mark only ever
+        goes up, so a deleted dir, a deleted or truncated file or a file rebuilt with fewer days keeps its
+        figure; ``scan --reset`` clears it. A file that cannot be read changes nothing. The shown total of a
+        day is max(S_hw, T). The estimate shrinks as transcripts are read. The stats file has no token
+        split: it all goes in ``cache_read``, in one row ``cc-stats:<day>`` at local noon, on the account
+        of the dir that had the most that day (else the one it was on).
         """
-        groups: dict[str, list[dict]] = {}
+        changed = store.drop_legacy_estimates()             # an unreleased per-account layout: not carried over
+        if store.get_meta("claude:hw-gen") != "2":
+            # Marks taken before this rule could hold those rows' figures: take them again from the files present.
+            store.clear_stats_hw()
+            store.set_meta("claude:hw-gen", "2")
+            changed += 1
+        dirs: list[tuple[str, dict[tuple[date, str], int], set[tuple[str, ...]]]] = []
         sigs = []
         for cfg_dir in self.dirs:
             try:
@@ -275,27 +284,26 @@ class ClaudeCollector(Collector):
             sigs.append(f"{acct}:{st.st_size}:{st.st_mtime}")
             stats = self.read_stats(cfg_dir)
             if stats is not None:
-                groups.setdefault(acct, []).append(stats)
-        sig = "|".join(sigs)
-        if store.get_meta("claude:stats:v3") == sig:
+                dirs.append((acct, stats, rels.get(cfg_dir, set())))
+        groups = self._copy_groups(dirs)
+        sig = "|".join(sigs) + "#" + ";".join(",".join(map(str, g)) for g in groups)
+        if not changed and store.get_meta("claude:stats:v4") == sig:
             return
-        group_max: dict[str, dict[tuple[date, str], int]] = {}
-        for acct, many in groups.items():
-            g = group_max[acct] = {}
-            for stats in many:
-                for k, n in stats.items():
-                    g[k] = max(g.get(k, 0), n)
         now: dict[tuple[date, str], int] = {}
-        best: dict[tuple[date, str], tuple[int, str]] = {}
-        for acct, g in group_max.items():
-            for k, n in g.items():
-                now[k] = min(now.get(k, 0) + n, STATS_MAX_TOKENS)
-                if k not in best or (n, acct) > best[k]:
-                    best[k] = (n, acct)
+        best: dict[tuple[date, str], tuple[int, bool, str]] = {}
+        for g in groups:
+            top: dict[tuple[date, str], tuple[int, bool, str]] = {}
+            for i in g:
+                acct, stats, _ = dirs[i]
+                for k, n in stats.items():
+                    cand = (n, acct != f"{H}:unknown", acct)
+                    if k not in top or cand > top[k]:
+                        top[k] = cand
+            for k, cand in top.items():
+                now[k] = min(now.get(k, 0) + cand[0], STATS_MAX_TOKENS)
+                if k not in best or cand > best[k]:
+                    best[k] = cand
         ours = self._transcript_tokens(store)
-        legacy = store.take_legacy_estimates()          # an earlier layout: per account; seed the marks, then zero
-        store.raise_stats_hw({(d, m): n + ours.get((date.fromisoformat(d), m), 0) for (d, m), n in legacy.items()
-                              if _iso_day(d) is not None})
         store.raise_stats_hw({(d.isoformat(), m): n for (d, m), n in now.items()})
         on = store.estimated_accounts()
         fallback = f"{H}:unknown"
@@ -305,11 +313,56 @@ class ClaudeCollector(Collector):
             if day is None:
                 continue
             uid = f"{STATS_PREFIX}{day_s}"
-            acct = best[(day, model)][1] if (day, model) in best else on.get((uid, model), fallback)
+            acct = best[(day, model)][2] if (day, model) in best else on.get((uid, model), fallback)
             hour = hour_of(datetime.combine(day, dtime(12)).timestamp())
             desired[(uid, model, hour, acct)] = max(0, min(hw, STATS_MAX_TOKENS) - ours.get((day, model), 0))
         store.replace_estimated(STATS_PREFIX, H, desired)
-        store.set_meta("claude:stats:v3", sig)
+        store.set_meta("claude:stats:v4", sig)
+
+    @staticmethod
+    def _copy_groups(dirs: list[tuple[str, dict[tuple[date, str], int], set[tuple[str, ...]]]]) -> list[list[int]]:
+        """Group the readable stats files ``(account, stats, transcripts)`` so that copies of one dir are
+        counted once (a group gives the max per (D, M), groups are added).
+
+        1. A dir with no transcripts at all is left out when another dir that is not left out lists every
+           (D, M) it has above 0, each with at least as many tokens (a backup taken before a login switch,
+           a copy without its account file). Its figures are then all inside a dir still counted, so leaving
+           it out never puts a (D, M) below the largest single dir's figure; it only removes a term from the
+           sum. Dirs are tried in order, so of two equal copies one stays. A dir with transcripts is never
+           left out: two accounts that both still have transcripts always add up.
+        2. The rest are joined (union-find) when they share an account, or any transcript path under
+           ``projects`` (one session file in two dirs means one dir was copied from the other: accounts
+           never share session ids).
+        """
+        dropped: set[int] = set()
+        for i, (_, sx, rx) in enumerate(dirs):
+            pos = [(k, n) for k, n in sx.items() if n > 0]
+            if rx or not pos:
+                continue
+            for j, (_, sy, _) in enumerate(dirs):
+                if j != i and j not in dropped and all(sy.get(k, 0) >= n for k, n in pos):
+                    dropped.add(i)
+                    break
+        parent = {i: i for i in range(len(dirs)) if i not in dropped}
+
+        def find(i: int) -> int:
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+
+        first: dict[object, int] = {}
+        for i in parent:
+            acct, _, rs = dirs[i]
+            for key in [("a", acct)] + [("r", r) for r in rs]:
+                if key in first:
+                    parent[find(i)] = find(first[key])
+                else:
+                    first[key] = i
+        out: dict[int, list[int]] = {}
+        for i in parent:
+            out.setdefault(find(i), []).append(i)
+        return sorted(out.values())
 
     @staticmethod
     def _transcript_tokens(store: Store) -> dict[tuple[date, str], int]:
