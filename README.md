@@ -143,7 +143,8 @@ Paths are the same on Windows under `%USERPROFILE%`.
   whose transcripts are already gone are imported from Claude Code's `stats-cache.json` as
   estimates (what its stats count minus what mntr read itself). They are kept in the totals and
   marked: the dashboard says how much of the all-time total is estimated, and a device's total
-  starts with `≈` when part of it is. Other screens do not mark them yet.
+  starts with `≈` when part of it is. Other screens do not mark them yet. The stats file records no
+  account, so imported days are put on the account the config dir is signed in to now.
 * The index keeps its history across upgrades (the old file is copied to `index.sqlite.v4.bak`
   before the upgrade to version 5). An older build opening a newer index rebuilds it from the
   transcripts still on disk, so after a downgrade use that copy to get the history back.

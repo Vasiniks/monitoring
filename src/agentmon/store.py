@@ -396,15 +396,15 @@ class Store:
             ),
         )
 
-    def replace_estimated(self, uid_prefix: str, harness: str, desired: dict[tuple[str, str, int, str], int],
-                          zero_rest: bool = False) -> int:
+    def replace_estimated(self, uid_prefix: str, harness: str, desired: dict[tuple[str, str, int, str], int]) -> int:
         """Set this device's estimated rows under ``uid_prefix`` to ``desired``; return how many changed.
 
         ``desired`` maps ``(uid, model, hour, account)`` to a token count, all of it kept in ``cache_read``
         (the stats file has no split). Only what ``desired`` names is touched: a day the source stopped
-        listing keeps its estimate (``zero_rest`` sets every other row under the prefix to 0). A value that
+        listing keeps its estimate. A value that
         is already right is left alone (no new rev); a row that goes to 0 stays, so the change reaches
-        the peers. A row of the same day and model under another account is zeroed.
+        the peers. A row of the same uid and model at another hour (the time zone changed) or under another
+        account is zeroed.
         """
         n = len(uid_prefix)
         have = {
@@ -413,7 +413,7 @@ class Store:
                 "SELECT uid,model,hour,account,cache_read,input+output+cache_write+reasoning+requests "
                 "FROM usage WHERE est=1 AND device='' AND substr(uid,1,?)=?", (n, uid_prefix))
         }
-        named = {k[:3] for k in desired}
+        named = {(k[0], k[1]) for k in desired}
         changed = 0
         for key, tokens in desired.items():
             cur = have.get(key)
@@ -427,12 +427,26 @@ class Store:
                 (uid, model, hour, harness, account, int(tokens), self.next_rev()))
             changed += 1
         for key, cur in have.items():
-            if key not in desired and cur != (0, 0) and (zero_rest or key[:3] in named):
+            if key not in desired and cur != (0, 0) and key[:2] in named:
                 self.conn.execute(
                     "UPDATE usage SET input=0, output=0, cache_read=0, cache_write=0, reasoning=0, requests=0, "
                     "cost=0, rev=? WHERE uid=? AND model=? AND hour=? AND account=?", (self.next_rev(),) + key)
                 changed += 1
         return changed
+
+    def zero_estimated_of_other_accounts(self, listed: set[tuple[str, str]], accounts: set[str]) -> int:
+        """Set to 0 the estimates of a ``(YYYY-MM-DD, model)`` in ``listed`` that sit under an account none of
+        ``accounts`` is: the config dir was signed in to another account when they were made."""
+        n = 0
+        for uid, model, hour, account in self.conn.execute(
+                "SELECT uid,model,hour,account FROM usage WHERE est=1 AND device='' AND cache_read>0").fetchall():
+            if account not in accounts and (uid.rsplit(":", 1)[-1], model) in listed:
+                self.conn.execute(
+                    "UPDATE usage SET input=0, output=0, cache_read=0, cache_write=0, reasoning=0, requests=0, "
+                    "cost=0, rev=? WHERE uid=? AND model=? AND hour=? AND account=?",
+                    (self.next_rev(), uid, model, hour, account))
+                n += 1
+        return n
 
     def clear_usage(self, uid: str) -> None:
         self.conn.execute("DELETE FROM usage WHERE uid=?", (uid,))

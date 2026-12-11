@@ -488,17 +488,131 @@ def test_estimated_days_are_not_sessions_and_zeroed_ones_do_not_move_first(cfg, 
     assert q.alltime(f)["first"] is None and q.kpis(f)["sessions"] == 0
 
 
-def test_the_v4_index_is_copied_before_the_upgrade_and_the_dir_key_is_salted(tmp_path, cfg):
+def test_the_v4_index_is_copied_before_the_upgrade(tmp_path):
     p = tmp_path / "old.sqlite"
     s = Store(p)
     s.add_usage("claude:x", "claude", "claude:a", MODEL, 1_700_000_000, input=1)
     s.commit()
     s.conn.close()
     _downgrade_to_4(p)
-    n = Store(p)
+    Store(p)
     bak = tmp_path / "old.sqlite.v4.bak"
     assert bak.is_file()
     assert sqlite3.connect(bak).execute("PRAGMA user_version").fetchone()[0] == 4
-    other = Store(tmp_path / "other.sqlite")
-    assert ClaudeCollector.dir_key(n, cfg) != ClaudeCollector.dir_key(other, cfg)
-    assert ClaudeCollector.dir_key(n, cfg) == ClaudeCollector.dir_key(n, cfg)
+
+
+# ---- fix round 2 ----
+
+def all_tokens(store, where="1"):
+    return store.conn.execute(
+        f"SELECT coalesce(sum(input+output+cache_read+cache_write),0) FROM usage WHERE {where}").fetchone()[0]
+
+
+def test_a_time_zone_change_does_not_double_the_estimates(cfg, store, monkeypatch):
+    d = day_ago(30)
+    stats_file(cfg, {d: {MODEL: 5_000}})
+    old = os.environ.get("TZ")
+    try:
+        for tz in ("Pacific/Auckland", "America/Los_Angeles"):
+            monkeypatch.setenv("TZ", tz)
+            time.tzset()
+            (cfg / "stats-cache.json").touch()
+            os.utime(cfg / "stats-cache.json", (NOW + len(tz), NOW + len(tz)))
+            scan(store, cfg)
+            assert all_tokens(store, "est=1") == 5_000
+    finally:
+        if old is None:
+            monkeypatch.delenv("TZ")
+        else:
+            monkeypatch.setenv("TZ", old)
+        time.tzset()
+
+
+def test_a_renamed_dir_keeps_the_days_whose_transcripts_are_gone_once(tmp_path, cfg, store):
+    d = day_ago(20)
+    f = cfg / "projects" / "p" / "s1.jsonl"
+    write(f, [line("s1", "m1", "r1", at_local_noon(d))])
+    stats_file(cfg, {d: {MODEL: 7_110}}, last=day_ago(1))
+    scan(store, cfg)
+    assert all_tokens(store) == 7_110
+    f.unlink()                                     # Claude Code deleted the transcript; the rows stay
+    new = tmp_path / ".claude-moved"
+    cfg.rename(new)
+    scan(store, new)
+    scan(store, new)
+    assert all_tokens(store) == 7_110
+
+
+def test_a_new_session_does_not_inherit_the_state_of_a_file_that_had_its_inode(cfg, store):
+    t = NOW - 3600
+    a = cfg / "projects" / "p" / "old.jsonl"
+    write(a, [line("old", "m1", "r1", t)])
+    scan(store, cfg)
+    b = cfg / "projects" / "p" / "new.jsonl"
+    write(b, [line("new", "m2", "r2", t), line("new", "m3", "r3", t)])
+    st = os.stat(b)
+    row = store.conn.execute("SELECT * FROM files").fetchone()          # the old file's state, as if on this inode
+    store.conn.execute("UPDATE files SET path=?, offset=? WHERE path=?", (f"id:{st.st_dev}:{st.st_ino}", 10 ** 6, row["path"]))
+    a.unlink()
+    scan(store, cfg)
+    assert all_tokens(store, "uid='claude:new'") == 2 * 1110
+
+
+def test_a_rewrite_by_temp_file_and_rename_is_not_read_again(cfg, store):
+    f = cfg / "projects" / "p" / "s1.jsonl"
+    t = NOW - 3600
+    first = [line("s1", "m1", "r1", t), line("s1", "m2", "r2", t + 1)]
+    write(f, first)
+    scan(store, cfg)
+    tmp = f.with_name("s1.tmp")
+    write(tmp, first + [line("s1", "m3", "r3", t + 2)])
+    os.replace(tmp, f)
+    scan(store, cfg)
+    assert all_tokens(store) == 3 * 1110
+
+
+def test_a_config_dir_that_is_gone_keeps_its_imported_days(tmp_path, cfg, store):
+    import shutil
+    two = tmp_path / ".claude-two"
+    (two / "projects").mkdir(parents=True)
+    (two / ".claude.json").write_text(json.dumps({"oauthAccount": {"accountUuid": "acct-two"}}))
+    stats_file(cfg, {day_ago(30): {MODEL: 3_000}})
+    stats_file(two, {day_ago(31): {MODEL: 4_000}})
+    ClaudeCollector(dirs=[cfg, two]).scan(store, lambda m: None)
+    assert all_tokens(store, "est=1") == 7_000
+    shutil.rmtree(two)
+    ClaudeCollector(dirs=[cfg]).scan(store, lambda m: None)
+    assert all_tokens(store, "est=1") == 7_000
+
+
+def test_a_copied_config_dir_counts_once(tmp_path, cfg, store):
+    import shutil
+    d = day_ago(30)
+    write(cfg / "projects" / "p" / "s1.jsonl", [line("s1", "m1", "r1", NOW - 3600)])
+    stats_file(cfg, {d: {MODEL: 5_000}})
+    two = tmp_path / ".claude-copy"
+    shutil.copytree(cfg, two)
+    ClaudeCollector(dirs=[cfg, two]).scan(store, lambda m: None)
+    ClaudeCollector(dirs=[cfg, two]).scan(store, lambda m: None)
+    assert all_tokens(store, "est=0") == 1110 and all_tokens(store, "est=1") == 5_000
+
+
+def test_estimates_are_per_account_and_a_login_switch_does_not_double_a_day(cfg, store):
+    d = day_ago(8)
+    # transcripts of the day were written under an account that is no longer the dir's
+    write(cfg / "projects" / "p" / "s1.jsonl", [
+        {"type": "session-owner", "accountUuid": "acct-old", "sessionId": "s1"},
+        line("s1", "m1", "r1", at_local_noon(d), inp=0, out=0, cr=400)])
+    (cfg / ".claude.json").write_text(json.dumps({"oauthAccount": {"accountUuid": "acct-now"}}))
+    stats_file(cfg, {d: {MODEL: 1_000}}, last=day_ago(1))
+    scan(store, cfg)
+    rows = est_rows(store)
+    assert [(r["uid"].split(":")[1], r["account"], r["cache_read"]) for r in rows.values()] == [
+        ("acct-now", "claude:acct-now", 600)]
+    assert all_tokens(store) == 1_000
+    # signed in to someone else now: the estimate moves, it is not added
+    (cfg / ".claude.json").write_text(json.dumps({"oauthAccount": {"accountUuid": "acct-next"}}))
+    (cfg / "stats-cache.json").touch()
+    os.utime(cfg / "stats-cache.json", (NOW + 5, NOW + 5))
+    scan(store, cfg)
+    assert all_tokens(store) == 1_000 and [r["account"] for r in est_rows(store).values()] == ["claude:acct-next"]

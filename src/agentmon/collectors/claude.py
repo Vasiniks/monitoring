@@ -17,7 +17,6 @@ import hashlib
 import json
 import os
 import time
-import uuid
 from datetime import date, datetime, time as dtime
 from pathlib import Path
 
@@ -48,6 +47,18 @@ def _iso_day(v) -> date | None:
         return date.fromisoformat(v)
     except ValueError:
         return None
+
+
+def _state_is_of(row, rel: tuple[str, ...]) -> bool:
+    try:
+        was = (json.loads(row["state"]) if row["state"] else {}).get("path")
+    except ValueError:
+        return False
+    return isinstance(was, str) and Path(was).parts[-len(rel):] == rel
+
+
+def _like_prefix(prefix: str) -> str:
+    return prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
 
 def _text_of(content) -> str | None:
@@ -129,22 +140,30 @@ class ClaudeCollector(Collector):
                 except OSError:
                     continue
                 sig = (st.st_size, st.st_mtime)
-                key = self._file_key(f, st)
-                prev = store.file_state(key)
-                legacy = prev is None
-                if legacy:                       # state of a version that keyed files by their path
-                    prev = store.file_state(str(f))
+                rel = f.relative_to(proj).parts
+                # A transcript is named by its place under ``projects``: the same file through another
+                # config dir, a symlink, a renamed dir, or a rewrite done by temp file + rename is one file.
+                key = "rel:" + "/".join(rel)
+                prev, old = store.file_state(key), None
+                if prev is None:                 # state kept under an older name: its path, or its inode
+                    for old in (str(f), f"id:{st.st_dev}:{st.st_ino}"):
+                        prev = store.file_state(old)
+                        # An inode can be given to a new file: that state counts only if it was this name's.
+                        if prev and (old == str(f) or _state_is_of(prev, rel)):
+                            break
+                    else:
+                        prev = old = None
                 if prev and prev["size"] == sig[0] and prev["mtime"] == sig[1]:
                     pst = json.loads(prev["state"]) if prev["state"] else {}
-                    if legacy or pst.get("path") != str(f):      # the same file under a new name or place
+                    was = pst.get("path")
+                    if old or (was != str(f) and not (was and os.path.exists(was))):   # it has moved
                         pst["path"] = str(f)
                         store.set_file_state(key, sig[0], sig[1], prev["offset"], pst)
-                        if legacy:
-                            store.conn.execute("DELETE FROM files WHERE path=?", (str(f),))
-                        rel = f.relative_to(proj).parts
+                        if old:
+                            store.conn.execute("DELETE FROM files WHERE path=?", (old,))
                         if len(rel) == 2:
                             store.upsert_session(f"{H}:{paths.claude_rel_sid(rel)}", path=str(f))
-                        store.conn.execute("DELETE FROM meta WHERE key LIKE 'claude:stats:%'")
+                        store.conn.execute("DELETE FROM meta WHERE key LIKE 'claude:stats%'")
                     continue
                 # A file that got shorter was rewritten: read on from its end, never from 0 again, or
                 # every token it already gave would be counted twice.
@@ -154,50 +173,24 @@ class ClaudeCollector(Collector):
                 uid, new_offset, state = self._scan_file(store, f, offset, state, cfg_dir)
                 state["path"] = str(f)
                 store.set_file_state(key, sig[0], sig[1], new_offset, state)
-                if legacy:
-                    store.conn.execute("DELETE FROM files WHERE path=?", (str(f),))
+                if old:
+                    store.conn.execute("DELETE FROM files WHERE path=?", (old,))
                 # Same transaction as the rows: if the scan dies before the stats import, the next one redoes it.
-                store.conn.execute("DELETE FROM meta WHERE key LIKE 'claude:stats:%'")
+                store.conn.execute("DELETE FROM meta WHERE key LIKE 'claude:stats%'")
                 if uid:
                     touched.add(uid)
                 if i % 20 == 0:
                     store.commit()
         store.recompute_sessions(touched)
         store.commit()
-        for cfg_dir in self.dirs:
-            try:
-                self._import_stats(store, cfg_dir, active.get(cfg_dir))
-            except (OSError, ValueError, TypeError, OverflowError, RecursionError):
-                continue            # the stats file is only a help: whatever is wrong with it, skip it
+        try:
+            self._import_stats(store, active)
+        except (OSError, ValueError, TypeError, OverflowError, RecursionError):
+            pass                    # the stats file is only a help: whatever is wrong with it, skip it
         store.commit()
         return touched
 
     # ---- days Claude Code has no transcripts for: its stats file -------------
-    @staticmethod
-    def _file_key(f: Path, st: os.stat_result) -> str:
-        """What names a transcript in the file table: its device and inode, so a rename or a symlink to the
-        same file is the same file. Where there is no inode, its resolved path."""
-        if st.st_ino:
-            return f"id:{st.st_dev}:{st.st_ino}"
-        try:
-            return "path:" + str(f.resolve())
-        except OSError:
-            return "path:" + str(f)
-
-    @staticmethod
-    def dir_key(store: Store, cfg_dir: Path) -> str:
-        """A short name for a config dir that does not show its path (it ends up in synced uids).
-        Salted with a random value of this index, so a peer cannot guess the path from it."""
-        salt = store.get_meta("claude:salt")
-        if salt is None:
-            salt = uuid.uuid4().hex
-            store.set_meta("claude:salt", salt)
-        try:
-            base = str(cfg_dir.resolve())
-        except OSError:
-            base = str(cfg_dir)
-        return hashlib.sha256(f"{salt}:{base}".encode("utf-8", "replace")).hexdigest()[:10]
-
     @staticmethod
     def read_stats(cfg_dir: Path) -> dict[tuple[date, str], int] | None:
         """``{(local day, model): tokens}`` from ``stats-cache.json``, or None if it cannot be read.
@@ -231,68 +224,89 @@ class ClaudeCollector(Collector):
                     out[(day, model)] = min(n, STATS_MAX_TOKENS)
         return out
 
-    def _import_stats(self, store: Store, cfg_dir: Path, account: str | None) -> None:
+    def _dir_account(self, store: Store, cfg_dir: Path, active: str | None) -> str:
+        """The account a config dir is signed in to, else the one its newest known session used, else unknown."""
+        if active:
+            return f"{H}:{active}"
+        like = _like_prefix(str(cfg_dir / "projects") + os.sep)
+        r = store.conn.execute(
+            "SELECT account FROM sessions WHERE device='' AND harness=? AND account IS NOT NULL "
+            "AND account != ? AND path LIKE ? ESCAPE '\\' GROUP BY account ORDER BY max(updated) DESC LIMIT 1",
+            (H, f"{H}:unknown", like)).fetchone()
+        return r[0] if r else f"{H}:unknown"
+
+    def _import_stats(self, store: Store, active: dict[Path, str | None]) -> None:
         """Store the tokens Claude Code counted for a day that mntr has not seen in transcripts, as estimated.
 
-        For each local day D and model M that the stats file lists: estimate = max(0, stats - the tokens
-        mntr counted itself for D and M under this config dir). It is recomputed on every scan, so it
-        shrinks as more transcripts are read and the sum stays at the stats figure. A file that cannot be
-        read, or that no longer lists a day, changes nothing: an imported day is kept. The whole amount
-        goes in ``cache_read`` (the file has no split; that is most of what Claude Code counts), at local
-        noon of D, under the dir's account or ``claude:unknown``, with ``est=1``.
+        The stats file names no account, so a config dir's days go to the account it is signed in to now.
+        Per account A, local day D and model M that a stats file lists:
+        estimate = max(0, sum of stats(D, M) over the dirs of A - the tokens mntr counted itself for D and M).
+        Tokens mntr counted under an account that no config dir is signed in to (an earlier login, an
+        owner not recorded) are taken off too, as they came from the same dirs. It is recomputed on every
+        scan, so it shrinks as more transcripts are read and the sum stays at the stats figure. A file that
+        cannot be read, or that no longer lists a day, changes nothing: an imported day is kept. The whole
+        amount goes in ``cache_read`` (the file has no split; that is most of what Claude Code counts), at
+        local noon of D, in a row ``cc-stats:<account>:<day>`` with ``est=1``.
         """
-        f = cfg_dir / STATS_FILE
-        try:
-            st = f.stat()
-            sig = f"{st.st_size}:{st.st_mtime}"
-        except OSError:
+        dirs: list[tuple[Path, str]] = []
+        sigs = []
+        for cfg_dir in self.dirs:
+            try:
+                st = (cfg_dir / STATS_FILE).stat()
+            except OSError:
+                continue
+            acct = self._dir_account(store, cfg_dir, active.get(cfg_dir))
+            dirs.append((cfg_dir, acct))
+            sigs.append(f"{acct}:{st.st_size}:{st.st_mtime}")
+        if not dirs or store.get_meta("claude:stats") == "|".join(sigs):
             return
-        key = self.dir_key(store, cfg_dir)
-        meta_key = f"claude:stats:{key}"
-        if store.get_meta(meta_key) == sig:
-            return
-        stats = self.read_stats(cfg_dir)
-        prefix = f"{STATS_PREFIX}{key}:"
-        if stats is not None:
-            self._forget_moved_dirs(store, cfg_dir, key)
-            acct = f"{H}:{account or 'unknown'}"
-            ours = self._transcript_tokens(store, cfg_dir)
-            desired: dict[tuple[str, str, int, str], int] = {}
+        combined: dict[tuple[str, date, str], int] = {}
+        read: list[tuple[str, dict]] = []
+        for cfg_dir, acct in dirs:
+            stats = self.read_stats(cfg_dir)
+            if stats is None or (acct, stats) in read:      # unreadable, or a copy of a dir already counted
+                continue
+            read.append((acct, stats))
             for (day, model), n in stats.items():
+                k = (acct, day, model)
+                combined[k] = min(combined.get(k, 0) + n, STATS_MAX_TOKENS)
+        if read:
+            accounts = {a for _, a in dirs}
+            own, pool = self._transcript_tokens(store, accounts)
+            by_day: dict[tuple[date, str], list[str]] = {}
+            for acct, day, model in combined:
+                by_day.setdefault((day, model), []).append(acct)
+            desired: dict[tuple[str, str, int, str], int] = {}
+            for (day, model), accts in by_day.items():
+                left = {a: max(0, combined[(a, day, model)] - own.get((a, day, model), 0)) for a in accts}
+                rest = pool.get((day, model), 0)
+                for a in sorted(accts):                      # what no dir's account owns is taken off, in turn
+                    take = min(rest, left[a])
+                    left[a] -= take
+                    rest -= take
                 hour = hour_of(datetime.combine(day, dtime(12)).timestamp())
-                desired[(f"{prefix}{day.isoformat()}", model, hour, acct)] = max(0, n - ours.get((day, model), 0))
-            store.replace_estimated(prefix, H, desired)
-        store.set_meta(meta_key, sig)
+                for a, n in left.items():
+                    uid = f"{STATS_PREFIX}{a.split(':', 1)[-1].replace(':', '_')}:{day.isoformat()}"
+                    desired[(uid, model, hour, a)] = n
+            store.replace_estimated(STATS_PREFIX, H, desired)
+            store.zero_estimated_of_other_accounts({(d.isoformat(), m) for _, d, m in combined}, accounts)
+        store.set_meta("claude:stats", "|".join(sigs))
 
     @staticmethod
-    def _forget_moved_dirs(store: Store, cfg_dir: Path, key: str) -> None:
-        """A config dir seen for the first time under this name replaces one that is gone from disk (it was
-        renamed): the old name's estimates are set to 0, or they would be counted beside the new ones."""
-        here = f"claude:dir:{key}"
-        if store.get_meta(here) is not None:
-            return
-        for k, old in store.conn.execute("SELECT key, value FROM meta WHERE key LIKE 'claude:dir:%'").fetchall():
-            if not os.path.isdir(old):
-                store.replace_estimated(f"{STATS_PREFIX}{k[len('claude:dir:'):]}:", H, {}, zero_rest=True)
-                store.conn.execute("DELETE FROM meta WHERE key=?", (k,))
-        try:
-            store.set_meta(here, str(cfg_dir.resolve()))
-        except OSError:
-            store.set_meta(here, str(cfg_dir))
-
-    def _transcript_tokens(self, store: Store, cfg_dir: Path) -> dict[tuple[date, str], int]:
-        """Tokens mntr read from this config dir's transcripts (this device), per local day and model."""
-        prefix = str(cfg_dir / "projects") + os.sep
-        like = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-        orphan = " OR s.path IS NULL" if len(self.dirs) == 1 else ""
-        out: dict[tuple[date, str], int] = {}
-        for hour, model, n in store.conn.execute(
-            "SELECT u.hour, u.model, sum(u.input+u.output+u.cache_read+u.cache_write) FROM usage u "
-            "JOIN sessions s ON s.uid=u.uid WHERE u.harness=? AND u.device='' AND u.est=0 AND s.device='' "
-            f"AND (s.path LIKE ? ESCAPE '\\'{orphan}) GROUP BY 1,2", (H, like)):
-            k = (datetime.fromtimestamp(hour).date(), model)
-            out[k] = out.get(k, 0) + int(n or 0)
-        return out
+    def _transcript_tokens(store: Store, accounts: set[str]):
+        """Tokens mntr read from transcripts on this device: ``({(account, day, model): n}`` for the accounts
+        in ``accounts``, ``{(day, model): n}`` for every other account)``."""
+        own: dict[tuple[str, date, str], int] = {}
+        pool: dict[tuple[date, str], int] = {}
+        for hour, model, acct, n in store.conn.execute(
+            "SELECT u.hour, u.model, u.account, sum(u.input+u.output+u.cache_read+u.cache_write) FROM usage u "
+            "WHERE u.harness=? AND u.device='' AND u.est=0 GROUP BY 1,2,3", (H,)):
+            day = datetime.fromtimestamp(hour).date()
+            if acct in accounts:
+                own[(acct, day, model)] = own.get((acct, day, model), 0) + int(n or 0)
+            else:
+                pool[(day, model)] = pool.get((day, model), 0) + int(n or 0)
+        return own, pool
 
     def _scan_file(self, store: Store, f: Path, offset: int, state: dict, cfg_dir: Path):
         rel = f.relative_to(cfg_dir / "projects").parts
