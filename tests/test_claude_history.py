@@ -150,6 +150,7 @@ def test_schema_4_claude_tokens_are_recounted_per_line_but_cost_and_requests_sta
     scan(s, cfg)
     cost, reqs = totals(s)[1], totals(s)[2]
     s.conn.execute("UPDATE usage SET input=10,output=100,cache_read=1000")     # what version 4 would have counted
+    s.conn.execute("UPDATE files SET path=?", (str(f),))                         # and it keyed files by path
     s.commit()
     s.conn.close()
     _downgrade_to_4(p)
@@ -269,12 +270,12 @@ def test_malformed_stats_files_and_entries_are_skipped(cfg, store):
                                                           "huge": 2 ** 70, "null": None, "ok2": 8}},
         ]}))
     scan(store, cfg)
-    assert {(k[1], v["cache_read"]) for k, v in est_rows(store).items()} == {(MODEL, 7), ("ok2", 8)}
+    assert {(k[1], v["cache_read"]) for k, v in est_rows(store).items()} == {(MODEL, 7), ("ok2", 8), ("huge", 10 ** 12)}
     for bad in ("not json", "[]", "null", json.dumps({"dailyModelTokens": [], "lastComputedDate": 3}),
                 json.dumps({"lastComputedDate": "2026-01-01", "dailyModelTokens": {"a": 1}}), "{" * 50000):
         (cfg / "stats-cache.json").write_text(bad)
         scan(store, cfg)                                   # no error
-    assert est_rows(store) == {}                           # and the earlier estimate is gone (set to 0), not kept
+    assert set(est_rows(store)) == {(ok.isoformat(), m) for m in (MODEL, "ok2", "huge")}   # the imported days stay
 
 
 def test_a_missing_stats_file_is_a_no_op(cfg, store):
@@ -350,3 +351,154 @@ def test_queries_expose_the_estimated_part(cfg, store):
     assert q.estimated_days(f, 60, NOW) == {d: 5_000}
     assert q.devices(f)[0]["estimated"] == 5_000
     assert [a["estimated"] for a in q.accounts(f, NOW)] == [5_000]
+
+
+# ---- fix round 1 ----
+
+def test_a_projects_folder_shared_by_two_config_dirs_counts_once(tmp_path, cfg, store):
+    write(cfg / "projects" / "p" / "s1.jsonl", [line("s1", "m1", "r1", NOW - 3600)])
+    other = tmp_path / ".claude-b"
+    other.mkdir()
+    (other / "projects").symlink_to(cfg / "projects")
+    ClaudeCollector(dirs=[cfg, other]).scan(store, lambda m: None)
+    ClaudeCollector(dirs=[other, cfg]).scan(store, lambda m: None)
+    assert totals(store)[0] == 1110
+
+
+def test_a_renamed_config_dir_does_not_count_again_tokens_or_estimates(tmp_path, cfg, store):
+    d = day_ago(40)
+    write(cfg / "projects" / "p" / "s1.jsonl", [line("s1", "m1", "r1", NOW - 3600)])
+    stats_file(cfg, {d: {MODEL: 5_000}})
+    scan(store, cfg)
+    total = store.conn.execute("SELECT sum(input+output+cache_read+cache_write) FROM usage").fetchone()[0]
+    assert total == 1110 + 5000
+    new = tmp_path / ".claude-renamed"
+    cfg.rename(new)
+    scan(store, new)
+    scan(store, new)
+    assert store.conn.execute("SELECT sum(input+output+cache_read+cache_write) FROM usage").fetchone()[0] == total
+    assert store.get_session("claude:s1")["path"].startswith(str(new))
+    # and what is appended afterwards is read from where it stopped
+    write(new / "projects" / "p" / "s1.jsonl", [line("s1", "m2", "r2", NOW - 60)], "a")
+    scan(store, new)
+    assert totals(store, "est=0")[0] == 2220
+
+
+def test_a_stats_file_that_goes_missing_or_breaks_keeps_the_imported_days(cfg, store):
+    d = day_ago(30)
+    stats_file(cfg, {d: {MODEL: 500}})
+    scan(store, cfg)
+    want = {(d.isoformat(), MODEL)}
+    f = cfg / "stats-cache.json"
+    good = f.read_text()
+    f.unlink()
+    scan(store, cfg)
+    assert set(est_rows(store)) == want
+    f.write_text(good[: len(good) // 2])                              # a truncated write
+    scan(store, cfg)
+    assert set(est_rows(store)) == want
+    f.write_text(json.dumps({"dailyModelTokens": [{"date": day_ago(29).isoformat(), "tokensByModel": {MODEL: 9}}]}))
+    scan(store, cfg)                                                  # no lastComputedDate: still read, nothing zeroed
+    assert set(est_rows(store)) == want | {(day_ago(29).isoformat(), MODEL)}
+    f.write_text(json.dumps({"lastComputedDate": day_ago(1).isoformat(), "dailyModelTokens": [
+        {"date": day_ago(2).isoformat(), "tokensByModel": {MODEL: 4}}]}))   # rebuilt with recent days only
+    scan(store, cfg)
+    assert est_rows(store)[(d.isoformat(), MODEL)]["cache_read"] == 500
+    assert not store.conn.execute("SELECT 1 FROM usage WHERE est=1 AND cache_read=0 AND hour=?",
+                                  (local_noon_hour(d),)).fetchone()
+
+
+def test_a_listed_day_still_shrinks_as_transcripts_cover_it_and_the_account_can_change(cfg, store):
+    d = day_ago(6)
+    stats_file(cfg, {d: {MODEL: 1_000}}, last=day_ago(1))
+    scan(store, cfg)
+    (cfg / ".claude.json").write_text(json.dumps({"oauthAccount": {"accountUuid": "acct-Q"}}))
+    write(cfg / "projects" / "p" / "s1.jsonl", [line("s1", "m1", "r1", at_local_noon(d), inp=0, out=0, cr=300)])
+    scan(store, cfg)
+    assert [(r["account"], r["cache_read"]) for r in est_rows(store).values()] == [("claude:acct-Q", 700)]
+    assert store.conn.execute("SELECT sum(cache_read) FROM usage WHERE est=1").fetchone()[0] == 700
+
+
+def test_a_scan_that_dies_before_the_stats_import_is_repaired_by_the_next(cfg, store, monkeypatch):
+    d = day_ago(5)
+    f = cfg / "projects" / "p" / "s1.jsonl"
+    write(f, [line("s1", "m1", "r1", at_local_noon(d), inp=0, out=0, cr=400)])
+    stats_file(cfg, {d: {MODEL: 1_000}}, last=day_ago(1))
+    scan(store, cfg)
+    write(f, [line("s1", "m2", "r2", at_local_noon(d) + 9, inp=0, out=0, cr=600)], "a")
+
+    def boom(*a, **k):
+        raise RuntimeError("killed")
+
+    with monkeypatch.context() as m:
+        m.setattr(ClaudeCollector, "_import_stats", boom)
+        with pytest.raises(RuntimeError):
+            scan(store, cfg)
+    scan(Store(store.path), cfg)                                      # nothing changed on disk since
+    assert Store(store.path).conn.execute("SELECT sum(input+output+cache_read+cache_write) FROM usage").fetchone()[0] == 1_000
+
+
+def test_untrusted_stats_entries_are_skipped_one_by_one_and_capped(cfg, store):
+    good = day_ago(10)
+    entries = [
+        {"date": "0001-01-01", "tokensByModel": {MODEL: 5}},
+        {"date": "9999-12-31", "tokensByModel": {MODEL: 10 ** 15}},
+        {"date": "2019-12-31", "tokensByModel": {MODEL: 5}},
+        {"date": (date.today() + timedelta(days=1)).isoformat(), "tokensByModel": {MODEL: 5}},
+        {"date": good.isoformat(), "tokensByModel": {MODEL: 2 ** 53 - 1, "second": 7}},
+    ] + [{"date": (date(2021, 1, 1) + timedelta(days=i)).isoformat(), "tokensByModel": {MODEL: 2 ** 53 - 1}}
+         for i in range(1100)]
+    (cfg / "stats-cache.json").write_text(json.dumps({"lastComputedDate": "9999-12-31", "dailyModelTokens": entries}))
+    scan(store, cfg)
+    rows = est_rows(store)
+    assert ("9999-12-31", MODEL) not in rows and ("0001-01-01", MODEL) not in rows and ("2019-12-31", MODEL) not in rows
+    assert rows[(good.isoformat(), MODEL)]["cache_read"] == 10 ** 12 and rows[(good.isoformat(), "second")]["cache_read"] == 7
+    q = Query(store.conn)
+    assert q.alltime(Filters(range="all"))["tokens"] == 1101 * 10 ** 12 + 7
+    assert q.kpis(Filters(range="all"))["estimated"] == 1101 * 10 ** 12 + 7
+
+
+def test_a_peers_estimated_row_is_capped_too(tmp_path):
+    peer = Store(tmp_path / "peer.sqlite", device_id="peer-1")
+    row = {"uid": "cc-stats:x:2024-01-01", "model": MODEL, "hour": 3600, "harness": "claude", "account": "claude:a",
+           "input": 0, "output": 0, "cache_read": 2 ** 62, "cache_write": 0, "reasoning": 0, "requests": 0, "cost": 0.0,
+           "est": 1}
+    peer.apply_peer("other-1", {"usage": [row, {**row, "hour": 7200}, {**row, "hour": 10800}]})
+    assert Query(peer.conn).alltime(Filters(range="all"))["tokens"] == 3 * 10 ** 12
+
+
+def test_estimated_days_are_not_sessions_and_zeroed_ones_do_not_move_first(cfg, store):
+    d = day_ago(30)
+    write(cfg / "projects" / "p" / "s1.jsonl", [line("s1", "m1", "r1", NOW - 3600)])
+    stats_file(cfg, {d: {MODEL: 5_000}})
+    scan(store, cfg)
+    q, f = Query(store.conn), Filters(range="all")
+    assert q.kpis(f)["sessions"] == 1
+    assert [a["sessions"] for a in q.accounts(f, NOW)] == [1]
+    assert q.alltime(f)["first"] == local_noon_hour(d)
+    assert all(r["sessions"] == 1 for r in q.top(f, "account"))
+    # the estimate goes to 0 (transcripts now cover the day): the day no longer starts the history
+    write(cfg / "projects" / "p" / "s1.jsonl", [line("s1", "m2", "r2", at_local_noon(d), inp=0, out=0, cr=9_000)], "a")
+    scan(store, cfg)
+    assert q.alltime(f)["first"] == local_noon_hour(d)          # real transcript tokens are there now
+    assert q.kpis(f)["sessions"] == 1
+    # a zeroed estimate row alone is not a first day
+    store.conn.execute("DELETE FROM usage WHERE est=0")
+    store.conn.execute("UPDATE usage SET cache_read=0")
+    assert q.alltime(f)["first"] is None and q.kpis(f)["sessions"] == 0
+
+
+def test_the_v4_index_is_copied_before_the_upgrade_and_the_dir_key_is_salted(tmp_path, cfg):
+    p = tmp_path / "old.sqlite"
+    s = Store(p)
+    s.add_usage("claude:x", "claude", "claude:a", MODEL, 1_700_000_000, input=1)
+    s.commit()
+    s.conn.close()
+    _downgrade_to_4(p)
+    n = Store(p)
+    bak = tmp_path / "old.sqlite.v4.bak"
+    assert bak.is_file()
+    assert sqlite3.connect(bak).execute("PRAGMA user_version").fetchone()[0] == 4
+    other = Store(tmp_path / "other.sqlite")
+    assert ClaudeCollector.dir_key(n, cfg) != ClaudeCollector.dir_key(other, cfg)
+    assert ClaudeCollector.dir_key(n, cfg) == ClaudeCollector.dir_key(n, cfg)

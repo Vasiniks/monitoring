@@ -109,6 +109,7 @@ CREATE TABLE IF NOT EXISTS seen(key TEXT PRIMARY KEY) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
 """
 
+EST_MAX = 10**12
 TOKEN_FIELDS = ("input", "output", "cache_read", "cache_write", "reasoning")
 SESSION_COLUMNS = (
     "harness", "sid", "account", "provider", "model", "project", "title", "first_prompt",
@@ -201,6 +202,16 @@ class Store:
         ``seen`` keys stay, so those are not counted twice). A session whose transcripts are partly or
         wholly gone keeps what it has: usage rows are never deleted for lack of a source file.
         """
+        # An older build opening a version 5 index rebuilds it: keep the one copy of the index as it was.
+        bak = self.path.with_name(self.path.name + ".v4.bak")
+        try:
+            dst = sqlite3.connect(bak)
+            try:
+                self.conn.backup(dst)
+            finally:
+                dst.close()
+        except (sqlite3.Error, OSError):
+            pass
         cols = {r[1] for r in self.conn.execute("PRAGMA table_info(usage)")}
         if "est" not in cols:
             self.conn.execute("ALTER TABLE usage ADD COLUMN est INTEGER NOT NULL DEFAULT 0")
@@ -385,12 +396,15 @@ class Store:
             ),
         )
 
-    def replace_estimated(self, uid_prefix: str, harness: str, desired: dict[tuple[str, str, int, str], int]) -> int:
-        """Make this device's estimated rows under ``uid_prefix`` equal ``desired``; return how many changed.
+    def replace_estimated(self, uid_prefix: str, harness: str, desired: dict[tuple[str, str, int, str], int],
+                          zero_rest: bool = False) -> int:
+        """Set this device's estimated rows under ``uid_prefix`` to ``desired``; return how many changed.
 
         ``desired`` maps ``(uid, model, hour, account)`` to a token count, all of it kept in ``cache_read``
-        (the stats file has no split). A row that is no longer wanted is set to 0, never deleted, so
-        the change reaches the peers. Rows whose value is already right are left alone (no new rev).
+        (the stats file has no split). Only what ``desired`` names is touched: a day the source stopped
+        listing keeps its estimate (``zero_rest`` sets every other row under the prefix to 0). A value that
+        is already right is left alone (no new rev); a row that goes to 0 stays, so the change reaches
+        the peers. A row of the same day and model under another account is zeroed.
         """
         n = len(uid_prefix)
         have = {
@@ -399,10 +413,11 @@ class Store:
                 "SELECT uid,model,hour,account,cache_read,input+output+cache_write+reasoning+requests "
                 "FROM usage WHERE est=1 AND device='' AND substr(uid,1,?)=?", (n, uid_prefix))
         }
+        named = {k[:3] for k in desired}
         changed = 0
         for key, tokens in desired.items():
             cur = have.get(key)
-            if cur is not None and cur == (tokens, 0):
+            if cur == (tokens, 0) or (cur is None and tokens == 0):
                 continue
             uid, model, hour, account = key
             self.conn.execute(
@@ -412,7 +427,7 @@ class Store:
                 (uid, model, hour, harness, account, int(tokens), self.next_rev()))
             changed += 1
         for key, cur in have.items():
-            if key not in desired and cur != (0, 0):
+            if key not in desired and cur != (0, 0) and (zero_rest or key[:3] in named):
                 self.conn.execute(
                     "UPDATE usage SET input=0, output=0, cache_read=0, cache_write=0, reasoning=0, requests=0, "
                     "cost=0, rev=? WHERE uid=? AND model=? AND hour=? AND account=?", (self.next_rev(),) + key)
@@ -719,6 +734,9 @@ def _check_usage(r: dict) -> dict:
     out["cost"] = _need(r, "cost", _is_num, True) or 0.0
     est = _need(r, "est", _is_int, True) or 0     # a peer from before version 5 sends none: not estimated
     out["est"] = 1 if est else 0
+    if out["est"]:                                # an estimate is never past a day's worth: no sum can overflow
+        for c in _U_INT:
+            out[c] = min(max(out[c], 0), EST_MAX)
     return out
 
 

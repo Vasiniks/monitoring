@@ -16,6 +16,8 @@ RANGES = ["24h", "7d", "30d", "90d", "all"]
 RANGE_SECONDS = {"24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400, "90d": 90 * 86400}
 METRICS = ["tokens", "cost", "output", "sessions"]
 TOKENS_SQL = "(u.input+u.output+u.cache_read+u.cache_write)"
+SESS_SQL = "count(DISTINCT CASE WHEN u.est=0 THEN u.uid END)"      # estimated days are not sessions
+LIVE_HOUR = f"CASE WHEN u.est=0 OR {TOKENS_SQL}>0 THEN u.hour END"   # an estimate set to 0 is not a day of use
 EST_SQL = f"sum(CASE WHEN u.est=1 THEN {TOKENS_SQL} ELSE 0 END)"    # the tokens that are estimated (from stats files)
 
 
@@ -202,7 +204,7 @@ class Query:
     def kpis(self, f: Filters) -> dict:
         w, p = self._usage_where(f)
         r = self.conn.execute(
-            f"SELECT count(DISTINCT u.uid) n, sum({TOKENS_SQL}) t, sum(u.cost) c, sum(u.output) o, "
+            f"SELECT {SESS_SQL} n, sum({TOKENS_SQL}) t, sum(u.cost) c, sum(u.output) o, "
             f"sum(u.requests) q, {EST_SQL} e FROM usage u WHERE {w}",
             p,
         ).fetchone()
@@ -231,8 +233,8 @@ class Query:
             frm = "usage u"
         order = {"tokens": "t", "cost": "c", "output": "o", "sessions": "n"}.get(metric, "t")
         rows = self.conn.execute(
-            f"SELECT {key} k, count(DISTINCT u.uid) n, sum({TOKENS_SQL}) t, sum(u.cost) c, sum(u.output) o, "
-            f"max(u.hour) last, group_concat(DISTINCT u.harness) hs "
+            f"SELECT {key} k, {SESS_SQL} n, sum({TOKENS_SQL}) t, sum(u.cost) c, sum(u.output) o, "
+            f"max({LIVE_HOUR}) last, group_concat(DISTINCT u.harness) hs "
             f"FROM {frm} WHERE {w} GROUP BY {key} ORDER BY {order} DESC LIMIT ?",
             p + [limit],
         ).fetchall()
@@ -329,7 +331,7 @@ class Query:
         stats = {
             r["account"]: dict(r)
             for r in self.conn.execute(
-                f"SELECT u.account, count(DISTINCT u.uid) n, sum({TOKENS_SQL}) t, sum(u.cost) c, "
+                f"SELECT u.account, {SESS_SQL} n, sum({TOKENS_SQL}) t, sum(u.cost) c, "
                 f"sum(u.output) o, {EST_SQL} e FROM usage u WHERE {w} GROUP BY u.account",
                 p,
             )
@@ -424,7 +426,7 @@ class Query:
         """All-time token totals; ignores the range, respects the other filters."""
         w, p = self._usage_where(replace(f, since=None, until=None))
         rows = self.conn.execute(
-            f"SELECT u.harness h, sum({TOKENS_SQL}) t, min(u.hour) first, {EST_SQL} e FROM usage u WHERE {w} "
+            f"SELECT u.harness h, sum({TOKENS_SQL}) t, min({LIVE_HOUR}) first, {EST_SQL} e FROM usage u WHERE {w} "
             "GROUP BY u.harness", p
         ).fetchall()
         by = {r["h"]: r["t"] or 0 for r in rows}
@@ -439,7 +441,7 @@ class Query:
         p = p + [lo, hi]
         metric = f.metric
         if metric == "sessions":
-            sql = f"SELECT DISTINCT u.hour h, u.uid k FROM usage u WHERE {w}"
+            sql = f"SELECT DISTINCT u.hour h, u.uid k FROM usage u WHERE {w} AND u.est=0"
         else:
             col = {"cost": "sum(u.cost)", "output": "sum(u.output)"}.get(metric, f"sum({TOKENS_SQL})")
             sql = f"SELECT u.hour h, {col} v FROM usage u WHERE {w} GROUP BY u.hour"
@@ -512,13 +514,13 @@ class Query:
                 index[datetime.fromtimestamp(b).date()] = i
             slot = lambda h: index.get(datetime.fromtimestamp(h).date(), -1)  # noqa: E731
         rows = self.conn.execute(
-            f"SELECT u.model m, u.harness hs, u.hour h, u.uid uid, {TOKENS_SQL} t, u.cost c, u.output o "
+            f"SELECT u.model m, u.harness hs, u.hour h, u.uid uid, {TOKENS_SQL} t, u.cost c, u.output o, u.est est "
             f"FROM usage u WHERE {w}", p
         ).fetchall()
         acc: dict[str, dict] = {}
         for r in rows:
             i = slot(r["h"])
-            if not 0 <= i < len(bins):
+            if not 0 <= i < len(bins) or (metric == "sessions" and r["est"]):
                 continue
             a = acc.setdefault(r["m"], {"series": [0.0] * len(bins), "tokens": 0, "sets": [set() for _ in bins]
                                         if metric == "sessions" else None, "hs": {}, "cost": 0.0})

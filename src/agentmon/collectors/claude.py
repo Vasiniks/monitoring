@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import time
+import uuid
 from datetime import date, datetime, time as dtime
 from pathlib import Path
 
@@ -28,6 +29,10 @@ H = "claude"
 STATS_FILE = "stats-cache.json"
 STATS_MAX_BYTES = 32 * 1024 * 1024
 STATS_PREFIX = "cc-stats:"
+STATS_FIRST_DAY = date(2020, 1, 1)
+STATS_MAX_TOKENS = 10**12       # one day of one model; more than that is not a real figure
+STATS_MAX_DAYS = 5000
+STATS_MAX_MODELS = 64
 
 _SKIP_PROMPT_PREFIXES = (
     "<command-", "<local-command", "Caveat:", "<system-reminder>", "[Request interrupted",
@@ -69,6 +74,18 @@ class ClaudeCollector(Collector):
         for d in extra_dirs or []:
             if d.is_dir() and d not in self.dirs:
                 self.dirs.append(d)
+        # Two config dirs can share one ``projects`` folder (a symlink): it is scanned once.
+        seen: set[str] = set()
+        uniq: list[Path] = []
+        for d in self.dirs:
+            try:
+                k = str((d / "projects").resolve())
+            except OSError:
+                k = str(d / "projects")
+            if k not in seen:
+                seen.add(k)
+                uniq.append(d)
+        self.dirs = uniq
 
     def available(self) -> bool:
         return any((d / "projects").is_dir() for d in self.dirs)
@@ -107,11 +124,27 @@ class ClaudeCollector(Collector):
             files = sorted(f for f in proj.rglob("*.jsonl") if paths.claude_rel_sid(f.relative_to(proj).parts))
             total = len(files)
             for i, f in enumerate(files):
-                sig = file_sig(f)
-                if sig is None:
+                try:
+                    st = os.stat(f)
+                except OSError:
                     continue
-                prev = store.file_state(str(f))
+                sig = (st.st_size, st.st_mtime)
+                key = self._file_key(f, st)
+                prev = store.file_state(key)
+                legacy = prev is None
+                if legacy:                       # state of a version that keyed files by their path
+                    prev = store.file_state(str(f))
                 if prev and prev["size"] == sig[0] and prev["mtime"] == sig[1]:
+                    pst = json.loads(prev["state"]) if prev["state"] else {}
+                    if legacy or pst.get("path") != str(f):      # the same file under a new name or place
+                        pst["path"] = str(f)
+                        store.set_file_state(key, sig[0], sig[1], prev["offset"], pst)
+                        if legacy:
+                            store.conn.execute("DELETE FROM files WHERE path=?", (str(f),))
+                        rel = f.relative_to(proj).parts
+                        if len(rel) == 2:
+                            store.upsert_session(f"{H}:{paths.claude_rel_sid(rel)}", path=str(f))
+                        store.conn.execute("DELETE FROM meta WHERE key LIKE 'claude:stats:%'")
                     continue
                 # A file that got shorter was rewritten: read on from its end, never from 0 again, or
                 # every token it already gave would be counted twice.
@@ -119,7 +152,12 @@ class ClaudeCollector(Collector):
                 state = json.loads(prev["state"]) if prev and prev["state"] and offset else {}
                 progress(f"Claude Code  {i + 1}/{total}  {f.parent.name[-28:]}")
                 uid, new_offset, state = self._scan_file(store, f, offset, state, cfg_dir)
-                store.set_file_state(str(f), sig[0], sig[1], new_offset, state)
+                state["path"] = str(f)
+                store.set_file_state(key, sig[0], sig[1], new_offset, state)
+                if legacy:
+                    store.conn.execute("DELETE FROM files WHERE path=?", (str(f),))
+                # Same transaction as the rows: if the scan dies before the stats import, the next one redoes it.
+                store.conn.execute("DELETE FROM meta WHERE key LIKE 'claude:stats:%'")
                 if uid:
                     touched.add(uid)
                 if i % 20 == 0:
@@ -128,28 +166,46 @@ class ClaudeCollector(Collector):
         store.commit()
         for cfg_dir in self.dirs:
             try:
-                self._import_stats(store, cfg_dir, active.get(cfg_dir), bool(touched))
-            except (OSError, ValueError, TypeError, OverflowError):
+                self._import_stats(store, cfg_dir, active.get(cfg_dir))
+            except (OSError, ValueError, TypeError, OverflowError, RecursionError):
                 continue            # the stats file is only a help: whatever is wrong with it, skip it
         store.commit()
         return touched
 
     # ---- days Claude Code has no transcripts for: its stats file -------------
     @staticmethod
-    def dir_key(cfg_dir: Path) -> str:
-        """A short stable name for a config dir that does not show its path (it ends up in synced uids)."""
+    def _file_key(f: Path, st: os.stat_result) -> str:
+        """What names a transcript in the file table: its device and inode, so a rename or a symlink to the
+        same file is the same file. Where there is no inode, its resolved path."""
+        if st.st_ino:
+            return f"id:{st.st_dev}:{st.st_ino}"
+        try:
+            return "path:" + str(f.resolve())
+        except OSError:
+            return "path:" + str(f)
+
+    @staticmethod
+    def dir_key(store: Store, cfg_dir: Path) -> str:
+        """A short name for a config dir that does not show its path (it ends up in synced uids).
+        Salted with a random value of this index, so a peer cannot guess the path from it."""
+        salt = store.get_meta("claude:salt")
+        if salt is None:
+            salt = uuid.uuid4().hex
+            store.set_meta("claude:salt", salt)
         try:
             base = str(cfg_dir.resolve())
         except OSError:
             base = str(cfg_dir)
-        return hashlib.sha1(base.encode("utf-8", "replace")).hexdigest()[:8]
+        return hashlib.sha256(f"{salt}:{base}".encode("utf-8", "replace")).hexdigest()[:10]
 
     @staticmethod
-    def read_stats(cfg_dir: Path) -> tuple[date, dict[tuple[date, str], int]] | None:
-        """``(lastComputedDate, {(local day, model): tokens})`` from ``stats-cache.json``, or None.
+    def read_stats(cfg_dir: Path) -> dict[tuple[date, str], int] | None:
+        """``{(local day, model): tokens}`` from ``stats-cache.json``, or None if it cannot be read.
 
         Only ``dailyModelTokens`` and ``lastComputedDate`` are read, and the file is untrusted: an entry
-        that is not what it should be is skipped, and nothing from the file is ever logged.
+        that is not what it should be is skipped on its own, days outside 2020-01-01..today are skipped
+        (a missing or bad ``lastComputedDate`` means today), a value is held to STATS_MAX_TOKENS, and
+        nothing from the file is ever logged.
         """
         f = cfg_dir / STATS_FILE
         try:
@@ -158,56 +214,71 @@ class ClaudeCollector(Collector):
             data = json.loads(f.read_text("utf-8"))
         except (OSError, ValueError, RecursionError):
             return None
-        if not isinstance(data, dict):
+        if not isinstance(data, dict) or not isinstance(data.get("dailyModelTokens"), list):
             return None
+        today = date.today()
         last = _iso_day(data.get("lastComputedDate"))
-        days = data.get("dailyModelTokens")
-        if last is None or not isinstance(days, list):
-            return None
+        last = min(last, today) if last is not None and last >= STATS_FIRST_DAY else today
         out: dict[tuple[date, str], int] = {}
-        for entry in days:
+        for entry in data["dailyModelTokens"][:STATS_MAX_DAYS]:
             if not isinstance(entry, dict):
                 continue
             day, by = _iso_day(entry.get("date")), entry.get("tokensByModel")
-            if day is None or day > last or not isinstance(by, dict):
+            if day is None or not STATS_FIRST_DAY <= day <= last or not isinstance(by, dict):
                 continue
-            for model, n in by.items():
-                if isinstance(model, str) and 0 < len(model) <= 200 and type(n) is int and 0 <= n < 2**53:
-                    out[(day, model)] = n
-        return last, out
+            for model, n in list(by.items())[:STATS_MAX_MODELS]:
+                if isinstance(model, str) and 0 < len(model) <= 200 and type(n) is int and n >= 0:
+                    out[(day, model)] = min(n, STATS_MAX_TOKENS)
+        return out
 
-    def _import_stats(self, store: Store, cfg_dir: Path, account: str | None, changed: bool) -> None:
+    def _import_stats(self, store: Store, cfg_dir: Path, account: str | None) -> None:
         """Store the tokens Claude Code counted for a day that mntr has not seen in transcripts, as estimated.
 
-        For each local day D and model M up to ``lastComputedDate``: estimate = max(0, stats - the tokens
+        For each local day D and model M that the stats file lists: estimate = max(0, stats - the tokens
         mntr counted itself for D and M under this config dir). It is recomputed on every scan, so it
-        shrinks as more transcripts are read and the sum stays at the stats figure. The whole amount goes
-        in ``cache_read`` (the file has no split; that is most of what Claude Code counts), at local noon
-        of D, under the dir's account or ``claude:unknown``, with ``est=1``.
+        shrinks as more transcripts are read and the sum stays at the stats figure. A file that cannot be
+        read, or that no longer lists a day, changes nothing: an imported day is kept. The whole amount
+        goes in ``cache_read`` (the file has no split; that is most of what Claude Code counts), at local
+        noon of D, under the dir's account or ``claude:unknown``, with ``est=1``.
         """
         f = cfg_dir / STATS_FILE
-        key = self.dir_key(cfg_dir)
         try:
             st = f.stat()
             sig = f"{st.st_size}:{st.st_mtime}"
         except OSError:
-            sig = ""
-        meta_key = f"claude:stats:{key}"
-        if sig and not changed and store.get_meta(meta_key) == sig:
             return
-        stats = self.read_stats(cfg_dir) if sig else None
+        key = self.dir_key(store, cfg_dir)
+        meta_key = f"claude:stats:{key}"
+        if store.get_meta(meta_key) == sig:
+            return
+        stats = self.read_stats(cfg_dir)
         prefix = f"{STATS_PREFIX}{key}:"
-        acct = f"{H}:{account or 'unknown'}"
-        desired: dict[tuple[str, str, int, str], int] = {}
         if stats is not None:
+            self._forget_moved_dirs(store, cfg_dir, key)
+            acct = f"{H}:{account or 'unknown'}"
             ours = self._transcript_tokens(store, cfg_dir)
-            for (day, model), n in stats[1].items():
-                left = n - ours.get((day, model), 0)
-                if left > 0:
-                    hour = hour_of(datetime.combine(day, dtime(12)).timestamp())
-                    desired[(f"{prefix}{day.isoformat()}", model, hour, acct)] = left
-        store.replace_estimated(prefix, H, desired)
+            desired: dict[tuple[str, str, int, str], int] = {}
+            for (day, model), n in stats.items():
+                hour = hour_of(datetime.combine(day, dtime(12)).timestamp())
+                desired[(f"{prefix}{day.isoformat()}", model, hour, acct)] = max(0, n - ours.get((day, model), 0))
+            store.replace_estimated(prefix, H, desired)
         store.set_meta(meta_key, sig)
+
+    @staticmethod
+    def _forget_moved_dirs(store: Store, cfg_dir: Path, key: str) -> None:
+        """A config dir seen for the first time under this name replaces one that is gone from disk (it was
+        renamed): the old name's estimates are set to 0, or they would be counted beside the new ones."""
+        here = f"claude:dir:{key}"
+        if store.get_meta(here) is not None:
+            return
+        for k, old in store.conn.execute("SELECT key, value FROM meta WHERE key LIKE 'claude:dir:%'").fetchall():
+            if not os.path.isdir(old):
+                store.replace_estimated(f"{STATS_PREFIX}{k[len('claude:dir:'):]}:", H, {}, zero_rest=True)
+                store.conn.execute("DELETE FROM meta WHERE key=?", (k,))
+        try:
+            store.set_meta(here, str(cfg_dir.resolve()))
+        except OSError:
+            store.set_meta(here, str(cfg_dir))
 
     def _transcript_tokens(self, store: Store, cfg_dir: Path) -> dict[tuple[date, str], int]:
         """Tokens mntr read from this config dir's transcripts (this device), per local day and model."""

@@ -130,7 +130,7 @@ Paths are the same on Windows under `%USERPROFILE%`.
 
 ## How it works
 
-* A background thread indexes everything into a small SQLite cache
+* A background thread indexes everything into a small SQLite file
   (`~/Library/Caches/agentmon`, `~/.cache/agentmon`, `%LOCALAPPDATA%\agentmon`).
   The first scan of a large history takes under a minute. After that, only bytes
   appended since the last scan are read, so refreshes (every 10s) take milliseconds.
@@ -139,8 +139,14 @@ Paths are the same on Windows under `%USERPROFILE%`.
   tokens actually processed, mostly cache reads. Cost and request counts are counted once per
   reply (de-duplicated on `message.id + requestId` across all files). Each line is read once, so
   a rescan or a restart never counts it twice.
-* Claude Code deletes old transcripts. The index keeps its rows when a transcript goes, and days
-  whose transcripts are already gone are imported from its `stats-cache.json` and shown with `≈`.
+* Claude Code deletes old transcripts. The index keeps its rows when a transcript goes. Days
+  whose transcripts are already gone are imported from Claude Code's `stats-cache.json` as
+  estimates (what its stats count minus what mntr read itself). They are kept in the totals and
+  marked: the dashboard says how much of the all-time total is estimated, and a device's total
+  starts with `≈` when part of it is. Other screens do not mark them yet.
+* The index keeps its history across upgrades (the old file is copied to `index.sqlite.v4.bak`
+  before the upgrade to version 5). An older build opening a newer index rebuilds it from the
+  transcripts still on disk, so after a downgrade use that copy to get the history back.
 * **Cost:** OpenCode's own recorded cost is used as-is. Claude Code is shown at **API
   list prices** (subscriptions aren't billed per token, so treat it as "what this would
   have cost"). Codex uses approximate OpenAI list prices. Override any price in the config.
