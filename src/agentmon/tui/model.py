@@ -214,6 +214,22 @@ def _here_frac(q: Query, key: str, bucket: dict, now: float) -> float | None:
     return here / total if total else 0.0
 
 
+def _window_shares(q: Query, key: str, bucket: dict, now: float) -> dict[str, float] | None:
+    """Each device's share of the tokens in the quota's window, by device id (``""`` is this machine): the
+    same estimate as ``_here_frac``, for every device at once. A device that is not in it used none; a
+    window with no tokens at all gives ``{}``, and one of unknown length None."""
+    span = _window_seconds(str(bucket.get("name", "")))
+    if span is None:
+        return None
+    end = bucket.get("resets_at")
+    end = float(end) if isinstance(end, (int, float)) else now
+    rows = q.conn.execute(
+        f"SELECT u.device, sum({TOKENS_SQL}) FROM usage u WHERE u.account=? AND u.hour >= ? AND u.hour < ? "
+        "GROUP BY u.device", (key, hour_of(end - span), end)).fetchall()
+    total = sum(int(t or 0) for _, t in rows)
+    return {str(d or ""): int(t or 0) / total for d, t in rows if t} if total else {}
+
+
 def _harnesses(q: Query) -> list[str]:
     """The harnesses the index has usage for: the five of the palette in its order, then the rest by name."""
     found = [h for h in q.distinct("harness") if h]
@@ -320,7 +336,8 @@ def build_view_model(q: Query, st, live_map: dict, tracker: LiveTracker, demo: b
                 continue
             quotas.append({"account": names[a["key"]], "window": b.get("name", ""),
                            "used_pct": round((1 - b["remaining"]) * 100), "resets_at": b.get("resets_at"),
-                           "here_frac": _here_frac(q, a["key"], b, now)})
+                           "here_frac": _here_frac(q, a["key"], b, now),
+                           "by_device": _window_shares(q, a["key"], b, now)})
     devices = [_device_view(d, now) for d in
                q.devices(f, this_name="macbook" if demo else None, this_os="macOS" if demo else None)]
     fd = replace(f, devices=None)

@@ -68,7 +68,8 @@ and uv stays installed.
 | **6 projects** | projects sized by their tokens, with the last week's trend, their split by harness and the devices they were worked on. Enter filters to a project |
 
 A quota belongs to the account, so it counts every device signed in to it, linked or not. Its bar
-has two tones: the brighter part is what this device used (an estimate), the rest was used elsewhere.
+has two tones: the brighter part is what one device used (an estimate), the rest was used elsewhere.
+On a device's card that is the card's device; in the table it is this device, or the one `v` picked.
 
 The top bar filters everything at once: harness, metric (tokens / cost / output / sessions)
 and time range (24h / 7d / 30d / 90d / all). A search, a device or a picked row shows up as a
@@ -163,7 +164,7 @@ While it is open the dashboard pulls every 30 s too, unless this device's `mntr 
 1. On `mac-mini`: run `mntr link`, answer yes to start at login (or run `mntr serve` in a second terminal), and copy the key it prints.
 2. On `win-desk`: run `mntr link 9pX2kT…` with that key. It should say it found a device and how many rows it pulled.
 3. On either one: `mntr devices` lists both, each with its tokens.
-4. Open `mntr` and press `4`: both devices are listed, and `p` pulls again.
+4. Open `mntr` and press `3`: both devices are listed, and `p` pulls again.
 5. To undo it: `mntr unlink` on each device, then `mntr serve --uninstall`.
 
 ## Configuration

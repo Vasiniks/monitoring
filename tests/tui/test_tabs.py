@@ -757,7 +757,8 @@ def test_selected_account_is_marked_in_the_table_and_on_the_cards(vm_fixture):
 
 
 def test_quota_bars_light_this_machines_part(vm_fixture):
-    """A quota is the account's: the same bar on every card. Its lit part is what this machine used."""
+    """A quota is the account's. On this machine's card and in the table its lit part is what this machine
+    used; another device's card lights that device's (test_tabs_r7)."""
     names = quota_names(vm_fixture.accounts)
     alex = next(a for a in vm_fixture.accounts if a["label"].startswith("alex@"))
     for q in vm_fixture.quotas:
@@ -771,7 +772,7 @@ def test_quota_bars_light_this_machines_part(vm_fixture):
     assert _quota_tones(59) == (lit, dim) and _quota_tones(75)[0] == C["warn"] and _quota_tones(90)[0] == C["over"]
     b = screen(vm_fixture, UiState(tab=3))
     seen = 0
-    for x, d in zip(CARDS, vm_fixture.devices):                                      # on every card that lists it
+    for x, d in zip(CARDS[:1], vm_fixture.devices):                                  # on this machine's card
         at = [a["key"] for a in d["accounts"][:4]]
         if alex["key"] not in at:
             continue
@@ -792,16 +793,17 @@ def test_quota_bars_light_this_machines_part(vm_fixture):
     def week_tones(vm):
         return {screen(vm, UiState(tab=3)).get(158 + 5 + i, row).fg for i in range(11)}
 
-    for q in vm_fixture.quotas:                                                      # the share is not known: one tone
-        q["here_frac"] = None
-    assert week_tones(vm_fixture) == {lit, track} and "from elsewhere" not in text_of(screen(vm_fixture, UiState(tab=3)))
+    for q in vm_fixture.quotas:                                                      # the share is not known: one tone,
+        q["here_frac"] = None                                                        # and not the lit one
+    assert week_tones(vm_fixture) == {mix(lit, track, 0.35), track}
+    assert "from elsewhere" not in text_of(screen(vm_fixture, UiState(tab=3)))
     assert all(q["here"] is None for q in account_windows(vm_fixture, alex, names))
     vm = vm_with(UiState(tab=3))
     alex = next(a for a in vm.accounts if a["label"].startswith("alex@"))
     assert account_windows(vm, alex, names)[1]["here"] is not None
-    assert account_windows(vm, dict(alex, tokens=0, alltime=0), names)[1]["here"] is None      # no tokens to estimate from
-    vm.devices = vm.devices[:1]                                                      # one device: all of it was used here
-    assert all(q["here"] is None for q in account_windows(vm, alex, names))
+    assert account_windows(vm, dict(alex, tokens=0, alltime=0), names)[1]["here"] is not None  # the window's split, not the range's
+    vm.devices = vm.devices[:1]                                                      # one device: nothing to split with
+    assert all(q["here"] is None and q["alone"] for q in account_windows(vm, alex, names))
     assert account_windows(vm, dict(alex, quota=None), names) == []
     assert account_windows(vm, dict(alex, quota={"buckets": [{"name": "5h", "remaining": float("nan")}, "x"]}), names) == []
 
@@ -896,7 +898,7 @@ def test_help_is_the_mockups_box_with_every_key(vm_fixture):
     titles = [(y, inside[y].strip()) for y in range(28, 44) if b.get(52, y).fg == C["fg2"] and inside[y].strip()]
     assert titles == [(28, "devices first"), (33, "colour"), (37, "the water"), (41, "motion")]
     assert inside[29].strip() == "Every total is the sum of its devices, this machine first. A quota is"
-    assert inside[31].strip() == "can be far more than this machine used. Each bar lights this machine's part."
+    assert inside[31].strip() == "can be far more than one device used. Each bar lights its own device's part."
     assert inside[35].strip() == "harness. Devices are steps of grey. The accent marks what is selected."
     assert inside[39].strip() == "the live tokens per minute."
     assert inside[43].strip() == "device lights up. With motion still, every change is simply there."

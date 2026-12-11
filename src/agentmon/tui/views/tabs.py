@@ -30,8 +30,10 @@ this machine the brightest; with one device in scope it alone is lit and the oth
 
 What the view model does not have per model or per project is estimated from the one matrix it
 does have (device x account): a model's devices are its harness's, a project's are its
-harnesses' in proportion. A quota's two tones are an estimate too (``here_frac``): one tone
-where there is nothing to estimate from.
+harnesses' in proportion. A quota's two tones are an estimate too (``here_frac`` and
+``by_device``): the lit part is one device's, the card's own or the one the table names. A
+window with no tokens from that device is all "elsewhere"; where the split is not known the
+bar has one tone that is neither.
 
 Motion: every draw function takes a ``Motion`` and is complete without one. Rules draw
 themselves, rows cascade, bars and columns grow, figures count up, the row of a device a pull
@@ -90,6 +92,7 @@ MODEL_ROWS = 6          # the rows a session's details have for its models
 DEVICE_STEPS = (0.0, 0.42, 0.68)    # a device's tone: how far fg1 goes toward the ground. This machine is fg1
 STEPS = (None, ("fg0", 0.36), ("bg0", 0.36), ("bg0", 0.6), ("fg0", 0.62))   # the steps of one hue
 ELSEWHERE = 0.62        # the dim part of a two-tone quota bar: its colour this far toward bg2
+ACCOUNT_WIDE = 0.35     # a quota bar whose split is not known, among bars that have one: neither of their tones
 RINGS = ((24.0, 25, 13), (16.0, 17, 9), (12.0, 13, 7))   # a tab's ring: outer radius (octant pixels), cells, rows
 CARD_RING = (13.0, 14, 7)                                # a device card's
 DEVICES_LINKED = "pulled every 30 s"
@@ -188,9 +191,10 @@ def _lbar(buf: Buffer, x: int, y: int, w: int, frac: float, fg: str, track: str 
 
 def _half_bar2(buf: Buffer, x: int, y: int, w: int, here: float, used: float, lit: str, dim: str, track: str) -> None:
     """A lower-half bar filled to ``used`` in two tones: the first ``here`` of the bar in ``lit``, the rest in
-    ``dim``. A cell has one colour, so the tones meet on a cell edge; the end keeps its half-cell tip."""
+    ``dim``. A cell has one colour, so the tones meet on a cell edge; the end keeps its half-cell tip,
+    which is lit too where all of the bar is."""
     total = min(w * 2, max(0, _round(used * w * 2)))
-    a = min(total, _round(here * w) * 2)
+    a = total + 1 if here >= used else min(total, _round(here * w) * 2)
     for i in range(w):
         v = min(2, max(0, total - i * 2))
         buf.set(x + i, y, "▖" if v == 1 else "▄", (lit if i * 2 < a else dim) if v else track)
@@ -447,31 +451,44 @@ def _quota_tones(used: float) -> tuple[str, str]:
     return lit, mix(lit, C["bg2"], ELSEWHERE)
 
 
-def account_windows(vm: ViewModel, a: dict, names: dict[str, str]) -> list[dict]:
-    """An account's quota windows: ``short`` and ``long`` (its name), ``used`` (percent) and ``here``.
+def account_windows(vm: ViewModel, a: dict, names: dict[str, str], device: str = "") -> list[dict]:
+    """An account's quota windows: ``short`` and ``long`` (its name), ``used`` (percent), ``here`` and ``alone``.
 
-    ``here`` is the share of the window this machine used (the view model's ``here_frac``), or
-    ``None`` where the bar has one tone: the share is unknown, this is the only device, or the
-    account has no tokens to estimate from.
+    ``here`` is the share of the window that ``device`` used (``""`` is this machine): the view
+    model's ``here_frac`` for this machine, its ``by_device`` for another. 0.0 is a window none of
+    which came from the device, the account's tokens in the range or not. It is ``None`` where
+    the split is not known: a window of unknown length, a device with no share worked out, or
+    the only device there is (``alone``), which has nothing to split with.
     """
-    alone = len(vm.devices) < 2 or not (a.get("alltime") or a.get("tokens"))
-    fracs = {(q.get("account"), q.get("window")): q.get("here_frac") for q in vm.quotas}
+    alone = len(vm.devices) < 2
+    quotas = {(q.get("account"), q.get("window")): q for q in vm.quotas}
     out = []
     for b in ((a.get("quota") or {}).get("buckets") or []):
         if isinstance(b, dict) and isinstance(b.get("remaining"), (int, float)) and b["remaining"] == b["remaining"]:
             short, long = window_words(b.get("name"))
-            here = None if alone else fracs.get((names.get(a["key"]), b.get("name", "")))
+            q = quotas.get((names.get(a["key"]), b.get("name", ""))) or {}
+            here = q.get("here_frac")
+            if device:                              # another device's part: only where this machine's is known too
+                by = q.get("by_device")
+                here = by.get(device, 0.0) if isinstance(by, dict) and isinstance(here, (int, float)) else None
+            known = isinstance(here, (int, float)) and here == here and not alone
             out.append({"short": short, "long": long, "used": min(999.0, max(0.0, (1 - b["remaining"]) * 100)),
-                        "here": here if isinstance(here, (int, float)) else None})
+                        "here": float(here) if known else None, "alone": alone})
     return out
 
 
 def _quota_bar(buf: Buffer, x: int, y: int, w: int, q: dict, p: float = 1.0) -> None:
-    """One quota window as a lower-half bar ``w`` cells long: two-tone where this machine's part is known."""
+    """One quota window as a lower-half bar ``w`` cells long.
+
+    Where the device's part of it is known the bar has two tones: that part lit, the rest dim
+    (all of it dim where the device used none). Where it is not known the bar is account-wide
+    and has one tone that is neither, so it never reads as the device's own. The only device
+    there is has nothing to tell apart: its bars keep the full colour.
+    """
     lit, dim = _quota_tones(q["used"])
     used = min(1.0, q["used"] / 100) * p
     if q["here"] is None:
-        half_bar(buf, x, y, w, used, lit, C["bg2"])
+        half_bar(buf, x, y, w, used, lit if q.get("alone") else mix(lit, C["bg2"], ACCOUNT_WIDE), C["bg2"])
     else:
         _half_bar2(buf, x, y, w, used * min(1.0, max(0.0, q["here"])), used, lit, dim, C["bg2"])
 
@@ -1328,7 +1345,7 @@ def _device_card(buf: Buffer, x: int, y: int, g: dict, d: dict, vm: ViewModel, s
     quota windows, and its days stacked by account.
 
     ``ctx`` is what the cards share: ``whole`` (every device's tokens of all time), ``running``,
-    ``windows`` and ``index`` (an account's quota windows and its row in the tab, by key),
+    ``windows`` (by device, an account's quota windows with that device's part), ``index`` (its row in the tab),
     ``days``, ``selected`` (the selected account's key) and ``alone`` (the card has no table
     under it, so its accounts are the rows to click).
     """
@@ -1435,7 +1452,7 @@ def _device_card(buf: Buffer, x: int, y: int, g: dict, d: dict, vm: ViewModel, s
         else:
             buf.put_right(x + cw - 1, ry, fmt_tokens(a["tokens"]), C["fg0"], bg)
         if g["pitch"] > 1 and free(ry + 1):
-            windows = ctx["windows"].get(a["key"]) or []
+            windows = (ctx["windows"].get(ident) or {}).get(a["key"]) or []     # lit: this card's device's part
             if not windows:
                 words = "no quota · billed per token" if entry["plan"] in ("", "api") else "no quota window reported"
                 buf.put(x + 3, ry + 1, words, dim, maxw=cw - 3)
@@ -1521,11 +1538,15 @@ def _accounts_table(buf: Buffer, x: int, y: int, width: int, rows: int, vm: View
     n = len(accounts)
     shown = [d for d in devices][:3]
     c = _account_columns(x, width, len(shown) if many else 0)
-    this = str(devices[0].get("name") or "this machine") if devices else "this machine"
+    focus = ctx["focus"]                            # the device the table's quota bars light: the one in scope
+    this = next((str(d.get("name") or focus) for d in devices if (d.get("id") or "") == focus), "this machine")
+    mine = [q for qs in ctx["columns"].values() for q in qs if q]
     legend: list[Seg] = []
-    if many and any(q.get("here") is not None for qs in ctx["windows"].values() for q in qs):
+    if many and any(q["here"] is not None for q in mine):
         lit, dim_tone = _quota_tones(0)
         legend = [("▄ ", lit), (f"from {this}   ", C["fg2"]), ("▄ ", dim_tone), ("from elsewhere", C["fg2"])]
+        if any(q["here"] is None for q in mine):    # a bar with no split among them: what its tone is
+            legend += [("   ▄ ", mix(lit, C["bg2"], ACCOUNT_WIDE)), ("account-wide", C["fg2"])]
         more = "   a quota counts every device on the account, linked or not"
         if _seg_len(legend) + len(more) <= width - 46:
             legend.append((more, C["fg2"]))
@@ -1616,10 +1637,11 @@ def draw_accounts(buf: Buffer, rect: Rect, vm: ViewModel, st: UiState, gs: str =
     A card is the device's name in its rule, the ring of its accounts in the range, its tokens
     of all time, in the range and today, its share of all devices, what runs there, then its
     accounts: tokens, share and quota windows each, and its days stacked by account. A quota
-    belongs to the account, so its bar is the same on every card: the lit part is what this
-    machine used (an estimate), the dim part what was used elsewhere; one tone where that is
-    unknown. The table has a row per account (``tab_rows``): the selected one is on bg1, and
-    ``e`` renames it.
+    belongs to the account, so its bar is as long on every card: the lit part is what the
+    card's own device used (an estimate), the dim part what was used elsewhere. The table's
+    bars light this machine's part, or that of the device in scope, and its rule says whose.
+    A bar whose split is not known has one tone that is neither (``_quota_bar``). The table
+    has a row per account (``tab_rows``): the selected one is on bg1, and ``e`` renames it.
 
     With more devices than cards have room, the cards show the device in scope and its
     neighbours, and a line says so. With one device there is one card, its days beside it where
@@ -1637,10 +1659,12 @@ def draw_accounts(buf: Buffer, rect: Rect, vm: ViewModel, st: UiState, gs: str =
     g = accounts_plan(w, h, len(devices), len(accounts))
     book = account_book(vm)
     names = quota_names(accounts)
-    windows = {a["key"]: account_windows(vm, a, names) for a in accounts}
+    idents = [d.get("id") or "" for d in devices] or [""]
+    focus = st.device if st.device in idents else idents[0]      # whose part the table lights: the device in scope
+    windows = {ident: {a["key"]: account_windows(vm, a, names, ident) for a in accounts} for ident in {*idents, focus}}
     sel = min(max(0, st.sel), len(accounts) - 1) if accounts else -1
     ctx = {"whole": sum((d.get("totals") or {}).get("all", 0) or 0 for d in devices) or 1, "running": _running(vm),
-           "windows": windows, "columns": {k: _quota_columns(v) for k, v in windows.items()},
+           "windows": windows, "focus": focus, "columns": {k: _quota_columns(v) for k, v in windows[focus].items()},
            "index": {a["key"]: i for i, a in enumerate(accounts)}, "days": _days_of(vm, st),
            "selected": accounts[sel]["key"] if sel >= 0 else None, "alone": g["table"] is None, "x0": x0}
     bottom = y0 + (g["note"] - 1 if g["note"] is not None else g["avail"])
@@ -2186,7 +2210,7 @@ _ABOUT = ("Tokens, quotas and live sessions for every AI coding agent, on every"
 _PROSE = (
     ("devices first", ("Every total is the sum of its devices, this machine first. A quota is",
                        "account-wide: it counts every device on the account, linked or not, so it",
-                       "can be far more than this machine used. Each bar lights this machine's part.")),
+                       "can be far more than one device used. Each bar lights its own device's part.")),
     ("colour", ("A harness colour only ever means that harness; an account is a step of its",
                 "harness. Devices are steps of grey. The accent marks what is selected.")),
     ("the water", ("Each live session is a fish in its harness colour; the school grows with",

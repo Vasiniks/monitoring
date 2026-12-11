@@ -22,7 +22,7 @@ from agentmon.tui import state as tabs_of
 from agentmon.tui.app import AgentMon
 from agentmon.tui.canvas import Canvas
 from agentmon.tui.cells import Buffer
-from agentmon.tui.model import PullEvent
+from agentmon.tui.model import PullEvent, quota_names
 from agentmon.tui.motion import REST, Motion, Roller
 from agentmon.tui.palette import HARNESS, C, mix
 from agentmon.tui.side import TAB_KEYS, TABS
@@ -33,6 +33,7 @@ from agentmon.tui.views.tabs import (
     DEVICES_ALONE,
     RINGS,
     account_book,
+    account_windows,
     accounts_plan,
     body_rows,
     device_shares,
@@ -364,6 +365,7 @@ def test_one_device_shows_no_empty_groups(cols, rows):
             assert account_book(vm)[vm.accounts[0]["key"]]["name"][:8] in body
             dim = {mix(lit, C["bg2"], 0.62) for lit in (C["fg1"], C["warn"], C["over"])}
             assert not any(b.get(x, y).fg in dim for y in range(BODY_TOP, rows - 1) for x in range(cols))   # one tone
+            assert "from macbook" not in body and "account-wide" not in body     # and no bar says whose it is
         elif tab == MODELS:
             assert "── models ─" in b.row_text(3) and vm.models["rows"][0]["model"].removeprefix("claude-") in body
             if "by device" in b.row_text(5):
@@ -400,6 +402,131 @@ def test_a_linked_device_with_no_usage_and_no_device_at_all():
         for cols, rows in SIZES + SMALLER + ((24, 6), (10, 4)):          # nothing at all: no error at any size
             b = screen(vm, st, cols, rows)
             assert all(len(b.row_text(y)) == cols for y in range(rows))
+
+
+# ── whose part of a quota a bar lights ──
+
+LIT, TRACK = C["fg1"], C["bg2"]                             # under 75% used; alex@'s weekly window is at 59%
+DIM, NEUTRAL = mix(LIT, TRACK, 0.62), mix(LIT, TRACK, 0.35)
+TABLE_WEEK, CARD_WEEK, CARD_X = 163, 30, (3, 62, 121)       # where a weekly bar starts: the table, a card, the cards
+
+
+def quota_of(vm, label="alex@", window="weekly"):
+    return next(q for q in vm.quotas if q["account"] == label and q["window"] == window)
+
+
+def table_bar(b: Buffer, vm, label="alex@") -> list[str]:
+    row = 38 + next(i for i, a in enumerate(vm.accounts) if a["label"].startswith(label))
+    assert b.row_text(row)[3:].startswith(f"██ {label}")
+    return [b.get(TABLE_WEEK + i, row).fg for i in range(11)]
+
+
+def card_bar(b: Buffer, vm, k: int, label="alex@") -> list[str] | None:
+    """The weekly bar of the account on the k-th device's card, or None where the card does not list it."""
+    for y in (15, 18, 21, 24):
+        if b.row_text(y)[CARD_X[k]:].startswith(f"██ {label}"):
+            assert b.row_text(y + 1)[CARD_X[k] + 26:].startswith("wk ")
+            return [b.get(CARD_X[k] + CARD_WEEK + i, y + 1).fg for i in range(11)]
+    return None
+
+
+def test_the_view_model_has_each_devices_share_of_a_quota_window():
+    vm = vm_with(UiState(tab=ACCOUNTS))
+    assert vm.quotas and any(len(q["by_device"]) == 3 for q in vm.quotas)
+    for q in vm.quotas:
+        by = q["by_device"]
+        assert by.get("", 0.0) == pytest.approx(q["here_frac"]) and all(0 < v <= 1 for v in by.values())
+        assert not by or sum(by.values()) == pytest.approx(1.0)
+        assert set(by) <= {d["id"] for d in vm.devices}
+    scoped = vm_with(UiState(tab=ACCOUNTS, device="win-desk"))           # the scope does not change whose it was
+    assert [(q["account"], q["window"], q["by_device"]) for q in sorted(scoped.quotas, key=str)] == [
+        (q["account"], q["window"], q["by_device"]) for q in sorted(vm.quotas, key=str)]
+    vm.accounts[0]["quota"] = {"buckets": [{"name": "a window of no known length", "remaining": 0.5}]}
+    assert account_windows(vm, vm.accounts[0], quota_names(vm.accounts))[0]["here"] is None
+
+
+def test_a_quota_none_of_which_came_from_this_machine_is_all_elsewhere():
+    """Review focus 4: 70% used, all of it on another device, must not read as this machine's."""
+    st = UiState(tab=ACCOUNTS)
+    vm = vm_with(st)
+    quota_of(vm).update(here_frac=0.0, by_device={"win-desk": 1.0})
+    alex = next(a for a in vm.accounts if a["label"].startswith("alex@"))
+    for tokens in (alex["tokens"], 0):                                   # and the same with no tokens in the range
+        alex.update(tokens=tokens, alltime=tokens)
+        b = screen(vm, st)
+        bar = table_bar(b, vm)
+        assert set(bar) == {DIM, TRACK} and LIT not in bar and abs(bar.count(DIM) - 11 * 0.59) <= 1
+        assert card_bar(b, vm, 0) == bar                                 # this machine's card: the same
+        assert "▄ from macbook   ▄ from elsewhere" in b.row_text(35)
+        assert account_windows(vm, alex, quota_names(vm.accounts))[1]["here"] == 0.0
+    quota_of(vm).update(by_device={})                                    # a window with no tokens at all: elsewhere too
+    assert set(table_bar(screen(vm, st), vm)) == {DIM, TRACK}
+
+
+def test_a_quota_with_no_known_split_is_one_neutral_tone():
+    st = UiState(tab=ACCOUNTS)
+    vm = vm_with(st)
+    quota_of(vm).update(here_frac=None, by_device=None)
+    b = screen(vm, st)
+    bar = table_bar(b, vm)
+    assert set(bar) == {NEUTRAL, TRACK} and abs(bar.count(NEUTRAL) - 11 * 0.59) <= 1      # as long, and neither tone
+    for k in range(3):
+        assert card_bar(b, vm, k) in (None, bar)                         # on every card that lists it
+    assert card_bar(b, vm, 0) == bar
+    legend = b.row_text(35)                                              # the other bars are split: the rule names all three
+    assert "▄ from macbook   ▄ from elsewhere   ▄ account-wide" in legend
+    at = legend.index("▄ account-wide")
+    assert (b.get(at, 35).fg, b.get(legend.index("▄ from elsewhere"), 35).fg, b.get(legend.index("▄ from macbook"), 35).fg) == (NEUTRAL, DIM, LIT)
+    for q in vm.quotas:
+        q.update(here_frac=None, by_device=None)
+    b = screen(vm, st)                                                   # none is split: no legend, and nothing lit
+    assert "from " not in b.row_text(35) and "account-wide" not in b.row_text(35)
+    hot = {C["warn"], C["over"], mix(C["warn"], TRACK, 0.62), mix(C["over"], TRACK, 0.62)}
+    bars = [b.get(x, y) for y in range(15, 45) for x in range(180) if b.get(x, y).ch in "▄▖" and b.get(x, y).fg != TRACK
+            and (y >= 38 and x >= 137 or y < 28 and y % 3 == 1)]
+    assert bars and not {c.fg for c in bars} & ({LIT, DIM} | hot)
+    quota_of(vm).update(here_frac=0.5, by_device=None)                   # this machine's is known, the others' are not
+    b = screen(vm, st)
+    assert LIT in card_bar(b, vm, 0) and DIM in card_bar(b, vm, 0)
+    peers = [card_bar(b, vm, k) for k in (1, 2) if card_bar(b, vm, k)]
+    assert peers and all(set(bar) == {NEUTRAL, TRACK} for bar in peers)
+
+
+def test_a_device_in_scope_where_the_account_never_ran_lights_nothing():
+    st = UiState(tab=ACCOUNTS, device="win-desk")
+    vm = vm_with(st)
+    quota_of(vm).update(here_frac=0.7, by_device={"": 0.7, "win-laptop": 0.3})
+    alex = next(a for a in vm.accounts if a["label"].startswith("alex@"))
+    alex.update(tokens=0)                                                # nothing of it on win-desk
+    b = screen(vm, st)
+    bar = table_bar(b, vm)
+    assert set(bar) == {DIM, TRACK} and abs(bar.count(DIM) - 11 * 0.59) <= 1
+    legend = b.row_text(35)
+    assert "▄ from win-desk   ▄ from elsewhere" in legend and "from macbook" not in legend
+    assert account_windows(vm, alex, quota_names(vm.accounts), "win-desk")[1]["here"] == 0.0
+    quota_of(vm).update(by_device={"": 0.5, "win-desk": 0.5})            # and where it did: that device's part
+    bar = table_bar(screen(vm, st), vm)
+    assert abs(bar.count(LIT) - 11 * 0.59 * 0.5) <= 1 and bar.count(LIT) >= 2 and bar.count(DIM) >= 2
+    assert bar == sorted(bar, key=[LIT, DIM, TRACK].index)
+
+
+def test_another_devices_card_never_shows_this_machines_share():
+    """The mockup's quotaBy(q, d): a card lights its own device's part of the window."""
+    st = UiState(tab=ACCOUNTS)
+    vm = vm_with(st)
+    quota_of(vm).update(here_frac=1.0, by_device={"": 1.0})              # all of it from this machine
+    b = screen(vm, st)
+    mine = card_bar(b, vm, 0)
+    assert set(mine) == {LIT, TRACK} and set(table_bar(b, vm)) == {LIT, TRACK}
+    peers = {k: card_bar(b, vm, k) for k in (1, 2) if card_bar(b, vm, k)}
+    assert peers                                                         # the demo's other devices list alex@ too
+    for bar in peers.values():
+        assert set(bar) == {DIM, TRACK} and bar.count(DIM) == mine.count(LIT)       # as long, and none of it lit
+    quota_of(vm).update(here_frac=0.2, by_device={"": 0.2, "win-desk": 0.8})
+    b = screen(vm, st)
+    lit = {k: (card_bar(b, vm, k) or []).count(LIT) for k in range(3)}
+    assert lit[0] < lit[1] and (lit[2] == 0 or card_bar(b, vm, 2) is None)          # each its own, not this machine's
+    assert all(bar == sorted(bar, key=[LIT, DIM, TRACK].index) for k in range(3) if (bar := card_bar(b, vm, k)))
 
 
 # ── devices ──
