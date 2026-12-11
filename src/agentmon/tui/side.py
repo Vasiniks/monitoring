@@ -44,11 +44,11 @@ from datetime import datetime
 
 from rich.cells import cell_len, get_character_cell_size
 
-from ..query import fmt_ago, fmt_tokens, short_project
+from ..query import fmt_ago, fmt_approx, fmt_tokens, short_project
 from .cells import Buffer, rule, truncate
 from .inputline import InputLine
 from .modelchart import short_model
-from .motion import ACCENT_MS, REST, Motion
+from .motion import ACCENT_MS, REST, Motion, in_time
 from .palette import C, harness_color, mix
 from .ring import draw_ring
 
@@ -86,6 +86,7 @@ _CHIP_LEAST = 6                             # and this much before the chip itse
 
 _NAME_W = 11                                # an account's name in the quota rows
 _GROUPS = {1: "only on other devices", 2: "not used in this range"}     # the quota groups after the device's own
+_HEAD_LEAD_MS = 20                          # a quota group's line starts to fade in this long before its first bar grows
 _WINDOW_MAX = 14                            # the widest the window column gets
 _DEVICE_W = 12                              # a device's name in the device rows, the filter bar and a live session's line
 _DEVICE_STEPS = (0.0, 0.42, 0.68)           # how far each device's tone goes from fg1 toward the ground
@@ -978,7 +979,11 @@ def _quotas_by_device(buf: Buffer, x: int, y: int, w: int, quotas: list[dict], h
             head: list[Seg] = ([("on " + here, C["fg1"]), (" · this machine" if this else "", C["fg2"])] if not off
                                else [(_GROUPS[off], C["fg2"])])
             _segs(buf, x, ry, _clip_segs(head, w))
-            buf.fade(x, ry, w, 1, motion.entrance(400 + n * 45, 300))
+            # the line comes before its bars. A late group's bars are held to the entrance's end (``in_time``)
+            # and start at 600 ms; the line is counted from where they do start, so it is never held to
+            # the 700 ms its own shorter fade would be and left to come in after them
+            grows = in_time(420 + n * 45, 400)[0]
+            buf.fade(x, ry, w, 1, motion.entrance(grows - _HEAD_LEAD_MS, 300))
             ry += 1
         buf.set(x, ry, "█", qs[0].get("colour") or C["fg2"])
         buf.put(x + 2, ry, qs[0].get("short") or name, C["fg1"], maxw=max(0, min(nw - 2, w - 2)))
@@ -1024,7 +1029,8 @@ def draw_device_panel(buf: Buffer, x: int, y: int, w: int, devices: list[dict], 
     """The devices (the view model's: ``id``, ``name``, ``is_self``, ``state_text``, ``totals``), this one first.
 
     A line each: the device's tone, its name, ``this machine`` or how long ago it was pulled
-    from, and its tokens of all time. This device's name is fg0 and bold, the others fg1; the
+    from, and its tokens of all time, with ``≈`` before them where part of them is estimated
+    (``estimated_all``: days imported from a stats file). This device's name is fg0 and bold, the others fg1; the
     one whose id is ``selected`` (the device scope) is in the accent, and then it alone keeps
     its tone. A device whose ``state`` is ``unreachable`` says so, in warn, the one state that
     is. A click on a line answers ``device:ID``.
@@ -1094,11 +1100,12 @@ def draw_device_panel(buf: Buffer, x: int, y: int, w: int, devices: list[dict], 
     x0 = x + (_PANEL_INSET if ring else 0)
     width = x + w - x0
 
-    totals = [chips.get(str(d.get("id", ""))) or fmt_tokens(motion.roll(("device", d.get("id", "")), a, 480, 420))
+    totals = [chips.get(str(d.get("id", "")))
+              or fmt_approx(motion.roll(("device", d.get("id", "")), a, 480, 420), d.get("estimated_all"))
               for d, a in zip(shown, amounts)]
     states = ["pulled now" if str(d.get("id", "")) in fresh else _device_state(d) for d in shown]
-    total_w = max((cell_len(chips.get(str(d.get("id", ""))) or fmt_tokens(a)) for d, a in zip(shown, amounts)),
-                  default=0)                                # the settled totals': nothing shifts while they count up
+    total_w = max((cell_len(chips.get(str(d.get("id", ""))) or fmt_approx(a, d.get("estimated_all")))
+                   for d, a in zip(shown, amounts)), default=0)    # the settled totals': nothing shifts while they count up
     name_w = min(_DEVICE_W, max((cell_len(truncate(d.get("name") or d.get("id") or "", 99)) for d in shown), default=0))
     state_w = width - 2 - name_w - 1 - 1 - total_w          # the swatch, the name, a cell each side of the state
     if any(cell_len(st) > state_w for st in states):        # tight: "pulled 29s ago" is "pulled 29s"

@@ -225,7 +225,8 @@ def test_demo_frame_follows_the_notes_table(demo_vm):
     for y, title in ((3, "live"), (19, "quotas"), (37, "devices")):                      # the side column
         assert text[y][136:].startswith(f"── {title} ─"), (y, text[y][136:])
         assert text[y][132:136] == "    "
-    assert any(buf.get(x, 5).ch != " " for x in range(4, 16)) and not text[4][:82].strip()   # the number: from row 5
+    assert any(buf.get(x, 5).ch != " " for x in range(4, 16))                            # the number: from row 5
+    assert text[4][:82].rstrip() == "    ≈" and demo_vm.alltime["estimated"] > 0         # over it, the mark of its imported days
     assert text[14][4:80].strip() and not text[15][:82].strip()                          # to row 14, its shadow
     ring = [y for y in range(4, 19) if any(buf.get(x, y).ch != " " for x in range(83, 108))]
     assert ring == list(range(4, 17))                                                    # the ring: rows 4-16

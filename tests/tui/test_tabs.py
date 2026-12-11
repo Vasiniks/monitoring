@@ -15,7 +15,7 @@ from textual import events
 
 from agentmon import config
 from agentmon.demo import LABELS, DemoLive
-from agentmon.query import Filters, Query, fmt_cost, fmt_tokens
+from agentmon.query import Filters, Query, fmt_approx, fmt_cost, fmt_tokens
 from agentmon.store import Store
 from agentmon.tui import app as app_module
 from agentmon.tui.canvas import Canvas
@@ -662,9 +662,11 @@ def test_accounts_are_a_card_per_device_and_a_table(vm_fixture):
         # the ring of its accounts, and the device's figures beside it
         ring = {b.get(i, j).fg for j in range(5, 12) for i in range(x + 1, x + 15) if b.get(i, j).ch != " "}
         assert {book[a["key"]]["color"] for a in own[:3]} <= ring and f" {round(own[0]['tokens'] / in_range * 100)}% " in cell[8][2:14]
-        assert cell[5][19:] .rstrip() == f"{fmt_tokens(d['totals']['all']):>5} tokens, all time"
+        est = d["estimates"]                                             # a ≈ stands before the figures' five cells, or in them
+        assert (est["all"] > 0, est["range"] > 0, est["today"] > 0) == (d["is_self"], d["is_self"], False)
+        assert cell[5][18:] .rstrip() == f"{fmt_approx(d['totals']['all'], est['all']):>6} tokens, all time"
         assert cell[6][19:].rstrip() == f"{round(d['totals']['all'] / whole * 100):>4}% of all linked devices"
-        assert cell[8][19:].rstrip() == f"{fmt_tokens(in_range):>5} in the last 30 days"
+        assert cell[8][18:].rstrip() == f"{fmt_approx(in_range, est['range']):>6} in the last 30 days"
         assert cell[9][19:].rstrip() == f"{fmt_tokens(d['totals']['today']):>5} today"
         assert (b.get(x + 23, 5).fg, b.get(x + 23, 5).bold, b.get(x + 25, 5).fg) == (C["fg0"], True, C["fg2"])
         assert cell[11][19:].rstrip() == ("3 running · this machine" if d["is_self"] else f"nothing running · {d['state_text']}")
@@ -675,7 +677,7 @@ def test_accounts_are_a_card_per_device_and_a_table(vm_fixture):
             y, entry = 15 + 3 * j, book[a["key"]]
             assert b.get(x, y).fg == b.get(x + 1, y).fg == entry["color"] and cell[y][:2] == "██"
             assert cell[y][3:13].rstrip() in (entry["name"], entry["name"][:8] + "…") and cell[y][13:28].rstrip() == entry["sub"]
-            assert cell[y][43:50].strip() == fmt_tokens(a["tokens"]) and cell[y][50:].strip() == f"{round(a['tokens'] / in_range * 100)}%"
+            assert cell[y][43:50].strip() == fmt_approx(a["tokens"], a["estimated"]) and cell[y][50:].strip() == f"{round(a['tokens'] / in_range * 100)}%"
             bar = [b.get(i, y) for i in range(x + 29, x + 43)]
             lit = sum(c.fg == entry["color"] for c in bar)               # its bar against the device's biggest: full for that one
             assert {c.fg for c in bar} <= {entry["color"], C["bg2"]} and (j or lit == 14)
@@ -707,16 +709,20 @@ def test_accounts_are_a_card_per_device_and_a_table(vm_fixture):
     head = rows[37]
     assert [head.index(w) for w in ("account", "by device", "all linked", "5-hour", "weekly")] == [3, 33, 122, 137, 158]
     assert [head.index(f"█ {n}") + len(n) + 1 for n in ("macbook", "win-desk", "win-lapt…")] == [92, 104, 116]
-    by = {}
+    by, est = {}, {}
     for m in vm_fixture.matrix:
         by[(m.account, m.device_id)] = m.tokens
+        est[(m.account, m.device_id)] = m.estimated
+    assert [k for k, v in est.items() if v] == [("claude:alex", "")]                 # the demo's imported day in the range
     for i, a in enumerate(vm_fixture.accounts):
         y, entry, row = 38 + i, book[a["key"]], rows[38 + i]
         assert row[3:5] == "██" and b.get(3, y).fg == entry["color"] and row[6:16].rstrip() in (entry["name"], entry["name"][:8] + "…")
         assert row[16:33].rstrip() == entry["sub"] and b.get(16, y).fg == C["fg2"]
         cells = [by.get((a["key"], d["id"]), 0) for d in vm_fixture.devices]
-        assert [row[81:93].strip(), row[93:105].strip(), row[105:117].strip()] == [fmt_tokens(v) if v else "–" for v in cells]
-        assert row[117:132].strip() == fmt_tokens(sum(cells)) and (b.get(131, y).fg, b.get(131, y).bold) == (C["fg0"], True)
+        marks = [est.get((a["key"], d["id"]), 0) for d in vm_fixture.devices]
+        assert [row[81:93].strip(), row[93:105].strip(), row[105:117].strip()] == [
+            fmt_approx(v, e) if v else "–" for v, e in zip(cells, marks)]
+        assert row[117:132].strip() == fmt_approx(sum(cells), sum(marks)) and (b.get(131, y).fg, b.get(131, y).bold) == (C["fg0"], True)
         stack = [b.get(x, y).fg for x in range(33, 77) if b.get(x, y).ch != " "]     # one bar, a part per device
         assert stack and set(stack) <= {C["fg1"], mix(C["fg1"], C["bg0"], 0.42), mix(C["fg1"], C["bg0"], 0.68)}
         assert stack == sorted(stack, key=[C["fg1"], mix(C["fg1"], C["bg0"], 0.42), mix(C["fg1"], C["bg0"], 0.68)].index)
@@ -909,8 +915,8 @@ def test_help_is_the_mockups_box_with_every_key(vm_fixture):
     titles = [(y, inside[y].strip()) for y in range(28, 44) if b.get(52, y).fg == C["fg2"] and inside[y].strip()]
     assert titles == [(28, "devices first"), (33, "colour"), (37, "the water"), (41, "motion")]
     assert inside[29].strip() == "Every total is the sum of its devices, this machine first. A quota is"
-    assert inside[30].strip() == "account-wide: it counts every device on the account, linked or not. Each"
-    assert inside[31].strip() == "bar lights its own device's part, and turns yellow from 75%, red from 90%."   # the quota colours, in the box as it was
+    assert inside[30].strip() == "account-wide: all devices on the account count, linked or not. With devices"
+    assert inside[31].strip() == "linked, a bar lights its own device's part. Yellow from 75%, red from 90%."   # true with one device too
     assert inside[35].strip() == "harness. Devices are steps of grey. The accent marks what is selected."
     assert inside[39].strip() == "the live tokens per minute."
     assert inside[43].strip() == "device lights up. With motion still, every change is simply there."

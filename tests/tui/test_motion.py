@@ -148,9 +148,9 @@ def test_an_entrance_is_over_in_a_second_however_long_its_cascade():
     """The rows of a cascade start a step apart, and there may be any number of them. The late ones are
     held to the entrance's end: 1 s after a tab switch, 1.5 s at the opening."""
     assert ENTRANCE_MS == 1000 and ENTRANCE_MS * OPENING_K == 1500
-    assert [in_time(420 + n * 45, 400) for n in range(8)] == [420, 465, 510, 555, 600, 600, 600, 600]   # the quota bars
-    assert in_time(0, 300) == 0 and in_time(700, 300) == 700 and in_time(701, 300) == 700
-    assert in_time(5000, 300) == 700 and in_time(200, 1000) == 0 and in_time(200, 4000) == 0    # longer than all of it: at once
+    assert [in_time(420 + n * 45, 400)[0] for n in range(8)] == [420, 465, 510, 555, 600, 600, 600, 600]   # the quota bars
+    assert in_time(0, 300) == (0, 300) and in_time(700, 300) == (700, 300) and in_time(701, 300) == (700, 300)
+    assert in_time(5000, 300) == (700, 300) and in_time(200, 1000) == (0, 1000)
     at_opening, after_switch = opened(UiState(), 50.0), apply_key(opened(UiState(), 50.0), "2", {"now": 60.0})[0]
     for delay in (0, 420, 420 + 5 * 45, 420 + 40 * 45, 10 ** 6):
         late, m = Motion(at_opening, 51.5), Motion(after_switch, 61.0)
@@ -165,6 +165,28 @@ def test_an_entrance_is_over_in_a_second_however_long_its_cascade():
     assert Motion(at_opening, 50.0 + 1.5 * 0.6).entrance(10 ** 6, 400) == 0.0                   # it starts at 600 ms, stretched
     early = Motion(at_opening, 50.9)
     assert early.entrance(420, 400) == progress(50.0, 50.9, 420, 400, k=1.5) and 0 < early.entrance(420, 400) < 1   # the early rows: as they were
+
+
+def test_a_part_given_longer_than_the_entrance_still_ends_with_it():
+    """``in_time(200, 4000)`` gave a delay of 0 and left the four seconds as they were: an entrance that
+    ran for four. The duration is held to the entrance too, so delay plus duration never passes it."""
+    assert in_time(200, 4000) == (0, ENTRANCE_MS) and in_time(0, 1001) == (0, ENTRANCE_MS)
+    for delay in (0, 1, 200, 700, 999, 1000, 5000, 10 ** 6):
+        for dur in (0, 1, 300, 999, 1000, 1001, 4000, 10 ** 6):
+            d, t = in_time(delay, dur)
+            assert d >= 0 and t >= 0 and d + t <= ENTRANCE_MS
+            assert (d, t) == (delay, dur) or delay + dur > ENTRANCE_MS     # what fits is left as it was asked
+    at_opening, after_switch = opened(UiState(), 50.0), apply_key(opened(UiState(), 50.0), "2", {"now": 60.0})[0]
+    for st, end in ((at_opening, 51.5), (after_switch, 61.0)):
+        m = Motion(st, end)
+        assert m.entrance(200, 4000) == 1.0 and not m.busy               # over with the entrance, not three seconds on
+        half = Motion(st, st.entered_at + (end - st.entered_at) / 2)
+        assert 0.0 < half.entrance(200, 4000) < 1.0 and half.busy        # and on its way all the while
+        roller = Roller()
+        assert Motion(st, st.entered_at, roller).roll("n", 88.0, 200, 4000) == 0.0
+        done = Motion(st, end, roller)
+        assert done.roll("n", 88.0, 200, 4000) == 88.0 and not done.busy  # a number given four seconds ends with it too
+    assert Motion(None, None).entrance(200, 4000) == 1.0                 # still: at its end at once
 
 
 def test_twelve_quota_windows_grow_within_the_opening():
@@ -183,6 +205,46 @@ def test_twelve_quota_windows_grow_within_the_opening():
             busy[ms] = m.busy
         assert busy == {0: True, 600: True, 1200: True, 1490: True, 1500: False, 1570: False}
         assert [b.get(x, y) for y in range(40) for x in range(46)] == [rest.get(x, y) for y in range(40) for x in range(46)]
+
+
+def test_a_late_quota_groups_line_comes_in_before_its_bars():
+    """Past the seventh window a bar is held to the entrance's end and starts at 600 ms. The line over a
+    late group was held on its own, to 700: it came in after the bars it names. It is counted from where
+    its first bar does start, 20 ms before it, as the line of an early group always was."""
+    quotas = [{"account": f"account {i // 2}", "window": ("5h window", "weekly")[i % 2], "used_pct": 90 - i * 3,
+               "resets_at": 4000.0, "here_frac": 0.5, "short": f"account {i // 2}", "colour": C["fg1"], "on": i < 8}
+              for i in range(12)]
+    rest = Buffer(46, 40)
+    draw_quotas(rest, 2, 0, 42, quotas, now=0.0, here="mac-mini")
+    rows = [rest.row_text(y)[2:44].rstrip() for y in range(40)]
+    heads = [rows.index("on mac-mini · this machine"), rows.index("only on other devices")]
+    assert heads[1] - heads[0] == 10                                     # eight windows and an empty row under the first line
+    bar = next(x for x in range(2, 44) if rest.get(x, heads[1] + 1).ch in "▄▖")      # where the bars start
+
+    def first_seen(st: UiState, t0: float, k: float) -> list[tuple[float, float]]:
+        """For each group, when its line first shows and when its first bar first has a lit cell, in ms of the entrance."""
+        out = []
+        for head in heads:
+            line = grown = None
+            for ms in range(0, 1001, 5):
+                b = Buffer(46, 40)
+                draw_quotas(b, 2, 0, 42, quotas, now=0.0, here="mac-mini", motion=Motion(st, t0 + ms * k / 1000))
+                if line is None and b.get(2, head).fg != C["bg0"]:
+                    line = ms
+                if grown is None and any(b.get(x, head + 1).fg != C["bg2"] for x in range(bar, bar + 20)):
+                    grown = ms
+            out.append((line, grown))
+        return out
+
+    switched = replace(UiState(), entered_at=10.0)
+    for st, t0, k in ((switched, 10.0, 1.0), (opened(UiState(), 50.0), 50.0, OPENING_K)):
+        (line0, bar0), (line1, bar1) = first_seen(st, t0, k)
+        assert 400 <= line0 <= 410 and line0 < bar0 <= 440               # the first group: its line at 400, its bars from 420
+        assert 580 <= line1 <= 590 and line1 < bar1 <= 620               # the late one: 580, and its bars from 600
+    assert in_time(420 + 8 * 45, 400) == (600, 400) and in_time(400 + 8 * 45, 300) == (700, 300)    # what each was held to
+    still = Buffer(46, 40)                                               # still: all of it on the first frame
+    draw_quotas(still, 2, 0, 42, quotas, now=0.0, here="mac-mini", motion=Motion(switched, None))
+    assert [still.get(x, y) for y in range(40) for x in range(46)] == [rest.get(x, y) for y in range(40) for x in range(46)]
 
 
 @pytest.mark.parametrize("cols,rows", ((180, 52), (240, 70), (140, 40), (120, 36)))

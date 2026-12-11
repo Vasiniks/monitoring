@@ -11,6 +11,12 @@ The plot starts after the same gutter as the activity squares and leaves ten cel
 for the totals. A column shows the line between the two points around it. With more points than
 columns it shows the largest of the points it covers, so a peak is never skipped.
 
+Tokens that are estimated (days imported from Claude Code's stats file) have no hour of their own:
+``Query.model_series`` spreads such a day evenly over its hours, so in hourly bins it is that day's
+level, not a spike at noon. A column most of which is estimated is drawn dim, in its colour sunk
+toward the track (``ESTIMATED_DIM``), in daily bins too; a total or a peak that includes estimated
+tokens starts with ``≈``.
+
 Two things move. When tokens land, today's end of every chart grows to the new height over
 180 ms (``TodayGrow``). And with a ``Motion`` the rows rise from their baseline as the tab comes
 in, one row 70 ms after the one above it, each from the left, while its labels fade in and its
@@ -31,12 +37,13 @@ from ..query import fmt_tokens
 from .calendar import GUTTER
 from .cells import Buffer, rule
 from .motion import REST, Motion
-from .palette import C, harness_color
+from .palette import C, harness_color, mix
 from .ring import pct_str
 
 RIGHT = 10              # cells right of the plot, for the total and the share
 GROW_SECONDS = 0.18     # how long today's end takes to reach a new height
 MODELS_TAB = 4          # a click on a chart opens this tab
+ESTIMATED_DIM = 0.55    # a column that is mostly estimated: its colour this far toward the track
 
 VB = " ▁▂▃▄▅▆▇█"        # vertical eighths
 
@@ -96,6 +103,38 @@ def _bin_at(c: int, width: int, n: int) -> int:
     if n > width:
         return max(c * n // width + 1, (c + 1) * n // width) - 1
     return min(n - 1, max(0, _round((c + 0.5) / width * n - 0.5)))
+
+
+def estimated_columns(series: Sequence[float | None], est: Sequence[float | None] | None, width: int,
+                      ends: bool = False) -> list[bool]:
+    """Which of ``width`` columns show mostly estimated tokens: more than half of what the points a
+    column stands for add up to. ``est`` is the estimated part of each point of ``series`` (a row's
+    ``est_series``); with none, no column is. A column stands for the points ``area_levels`` reads it
+    from: the ones it covers, or the nearest one. ``ends`` is for an area whose first and last
+    columns are its first and last points (the models tab's)."""
+    n = len(series)
+    if width <= 0:
+        return []
+    if not est or not n:
+        return [False] * width
+    out = []
+    for c in range(width):
+        if n > width:
+            lo, hi = c * n // width, max(c * n // width + 1, (c + 1) * n // width)
+        else:
+            lo = min(n - 1, _round(c / max(1, width - 1) * (n - 1))) if ends else _bin_at(c, width, n)
+            hi = lo + 1
+        e = sum(v or 0 for v in est[lo:hi])
+        out.append(e > 0 and e > sum(v or 0 for v in series[lo:hi]) * 0.5)
+    return out
+
+
+def peak_estimated(series: Sequence[float | None], est: Sequence[float | None] | None) -> bool:
+    """Whether the largest point of ``series`` includes estimated tokens."""
+    if not est or not series:
+        return False
+    at = max(range(len(series)), key=lambda i: series[i] or 0)
+    return at < len(est) and (est[at] or 0) > 0
 
 
 def _is_hourly(bins: Sequence[float]) -> bool:
@@ -190,6 +229,10 @@ def draw_model_charts(buf: Buffer, x: int, y: int, w: int, rows: list[dict], bin
     With ``motion`` the rule draws itself and the rows rise: row ``i`` over 440 ms from 300 + 70 i
     ms into the tab's entrance, its left end ahead of its right, the baseline there from the
     start. Its name and its numbers fade in with it and its total counts up.
+
+    A row's ``est_series`` (the estimated part of each bin, with the tokens metric) dims the columns
+    that are mostly estimated and puts ``≈`` before the row's total, and before its peak if that
+    bin has estimated tokens.
     """
     top = rows[:max(0, n)]
     px, pw, xr, y0 = x + GUTTER, max(0, w - GUTTER - RIGHT), x + w - 1, y + 2
@@ -220,12 +263,16 @@ def draw_model_charts(buf: Buffer, x: int, y: int, w: int, rows: list[dict], bin
         for k in range(min(2, w)):
             buf.set(x + k, ry, "█", colour)
         buf.put(x + 3, ry, short_model(r.get("model")), ink, bold=first, maxw=label_w)
-        buf.put(x + 3, ry + 1, "peak " + fmt(peaks[i]), C["fg2"], maxw=label_w)
+        est = r.get("est_series")
+        buf.put(x + 3, ry + 1, "peak " + ("≈" if peak_estimated(r["series"], est) else "") + fmt(peaks[i]), C["fg2"],
+                maxw=label_w)
 
         rise = motion.entrance(300 + i * 70, 440)
         points = [v or 0 for v in r["series"]]
         if points:
             points[-1] *= grow
+        dim = estimated_columns(r["series"], est, pw)
+        faint = mix(colour, C["bg2"], ESTIMATED_DIM)
         for c, e in enumerate(area_levels(points, pw, peaks[i] if own_scale else shared)):
             cx = px + c
             if e and rise < 1.0:            # on its way up: the left end leads
@@ -234,15 +281,15 @@ def draw_model_charts(buf: Buffer, x: int, y: int, w: int, rows: list[dict], bin
             if not e:
                 buf.set(cx, ry + 1, "▁", C["bg2"])
                 continue
-            shade = colour if _bin_at(c, pw, len(points)) >= lit_from else C["bg3"]
+            shade = C["bg3"] if _bin_at(c, pw, len(points)) < lit_from else faint if dim[c] else colour
             buf.set(cx, ry + 1, VB[min(8, e)], shade)
             if e > 8:
                 buf.set(cx, ry, VB[e - 8], shade)
 
         if pw:
             value = r.get("value", r.get("tokens", 0)) or 0
-            buf.put_right(xr, ry, fmt(motion.roll(("model", r.get("model")), value, 300 + i * 70, 440)), ink,
-                          bold=first, maxw=RIGHT - 1)
+            buf.put_right(xr, ry, ("≈" if est else "") + fmt(motion.roll(("model", r.get("model")), value, 300 + i * 70, 440)),
+                          ink, bold=first, maxw=RIGHT - 1)
             buf.put_right(xr, ry + 1, pct_str(r.get("share") or 0), C["fg2"])
         if rise < 1.0:
             buf.fade(x, ry, min(GUTTER, w), 2, rise)

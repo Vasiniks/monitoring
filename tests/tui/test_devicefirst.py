@@ -21,7 +21,7 @@ import pytest
 from conftest import vm_with
 from test_layout import overlaps
 
-from agentmon.query import fmt_tokens
+from agentmon.query import fmt_approx, fmt_tokens
 from agentmon.tui import ring as ring_module
 from agentmon.tui.calendar import draw_calendar
 from agentmon.tui.cells import Buffer
@@ -188,6 +188,48 @@ def test_ring_sweep_masks_the_kept_raster():
         draw_ring(Buffer(27, 15), 1, 1, 25, 13, items, "octant", ("", ""), progress=i / 30)
     after = ring_module._ring.cache_info()
     assert after.misses == before.misses and after.hits >= before.hits + 30           # one raster for the whole sweep
+
+
+@pytest.mark.parametrize("cols,rows", SIZES + [(100, 30), (240, 70)])
+def test_the_dashboards_ring_fades_in_only_what_its_hole_says(vm, monkeypatch, cols, rows):
+    """It faded a 13 x 3 rectangle over the hole while the ring swept in around it. As a tab's ring
+    (``tabs._tab_ring``), it fades the cells ``draw_ring`` says the words took, and no cell of the ring."""
+    box = dashboard_layout(cols, rows)["ring"]
+    if not box:
+        return
+    x, y, w, h = box
+    said, faded = [], []
+    real_ring, real_fade = dashboard_module.draw_ring, Buffer.fade
+
+    def ring(buf, *a, **k):
+        out = real_ring(buf, *a, **k)
+        said.append(list(out))
+        return out
+
+    def fade(self, fx, fy, fw, fh, p, *a, **k):
+        if x <= fx < x + w and y <= fy < y + h:                           # a fade that starts in the ring's box
+            faded.append((fx, fy, fw, fh, p))
+        return real_fade(self, fx, fy, fw, fh, p, *a, **k)
+
+    monkeypatch.setattr(dashboard_module, "draw_ring", ring)
+    monkeypatch.setattr(Buffer, "fade", fade)
+    rest = screen(vm, cols=cols, rows=rows)
+    assert len(said) == 1 and said[0] and all(n > 0 and x < sx and sx + n <= x + w and y < sy < y + h - 1 for sx, sy, n in said[0])
+    assert [f[:4] for f in faded] == [(sx, sy, n, 1) for sx, sy, n in said[0]]      # a row of words each, as wide as they are
+    words = {(i, sy) for sx, sy, n in said[0] for i in range(sx, sx + n)}
+    assert all(rest.get(i, j).ch.isalnum() or rest.get(i, j).ch in " %<.-…" for i, j in words)   # words, no piece of the ring
+    for ms in (0, 200, 430, 500, 640, 800):                              # through the sweep (160-720) and the words (420-720)
+        said.clear()
+        faded.clear()
+        b = screen(vm, cols=cols, rows=rows, motion=moving(ms))
+        p = {f[4] for f in faded}
+        assert [f[:4] for f in faded] == [(sx, sy, n, 1) for sx, sy, n in said[0]] and len(p) == 1
+        assert (p == {0.0}) == (ms <= 420) and (p == {1.0}) == (ms >= 720)
+        for j in range(y, y + h):
+            for i in range(x, x + w):
+                c = b.get(i, j)
+                if (i, j) not in words and c.ch != " ":                 # a piece of the ring the hand has passed:
+                    assert c.fg == rest.get(i, j).fg, (ms, i, j)         # in its colour at once, never on its way up
 
 
 def test_the_devices_ring_is_eight_pixels_in_a_box_of_eight_by_four():
@@ -1071,7 +1113,9 @@ def recorded(monkeypatch) -> list[tuple[str, Buffer, tuple[int, int, int, int]]]
     wrap("draw_quotas", lambda used, x, y, w, *a, **k: (x, y, w, used))
     wrap("draw_device_panel", lambda used, x, y, w, *a, **k: (x, y, w, used))
     wrap("draw_device_strip", lambda used, x, y, w, *a, **k: (x - 1, y, w + 2, used))
-    wrap("draw_odometer", lambda used, x, y, tokens, font, *a, **k: (x - 1, y, used[0] + 2, hero_size(hero_text(tokens), font)[1]))
+    # a number that is partly estimated has its ≈ on the row above it: that row is the number's too
+    wrap("draw_odometer", lambda used, x, y, tokens, font, *a, **k: (
+        x - 1, y - bool(k.get("approx")), used[0] + 2, hero_size(hero_text(tokens), font)[1] + bool(k.get("approx"))))
     wrap("draw_ring", lambda used, x, y, w, h, *a, **k: (x, y, w, h))
     wrap("draw_legend", lambda used, x, y, w, items, *a, **k: (x, y, w, min(len(items), 5) * 2 - 1))
     wrap("draw_calendar", lambda used, x, y, w, *a, **k: (x, y, w, 9))
@@ -1202,7 +1246,7 @@ def test_the_title_rule_names_the_scope(vm):
 def test_the_strip_adds_up_to_the_number_and_dims_the_devices_out_of_scope(vm):
     assert sum(d["totals"]["all"] for d in vm.devices) == vm.alltime["tokens"]                  # the devices are the number
     b = screen(vm)
-    mine = fmt_tokens(vm.devices[0]["totals"]["all"])
+    mine = fmt_approx(vm.devices[0]["totals"]["all"], vm.devices[0]["estimated_all"])       # ≈: the demo imported days there
     assert text(b, 16, 4, 78).replace(" ", "") == "▄" * 72 and text(b, 17, 4).startswith(f"macbook · this machine {mine} ")
     assert [b.get(x, 16).fg for x in (4, 4 + 74 - 1)] == [TONES[0], TONES[2]] and len(text(b, 16, 4, 78).split(" ")) == 3
     assert not text(b, 15)[:82].strip() and not text(b, 18)[:82].strip()                        # a row off the number, and the next rule
@@ -1235,9 +1279,10 @@ def test_one_device_and_no_link_shows_no_empty_groups(vm):
     for cols, rows in SIZES:
         b = screen(one, UiState(), cols, rows)
         whole = dump(b)
-        for word in ("all devices", "all 1 device", "· this machine", "only on other devices", "≈", "elsewhere", "pulled",
+        for word in ("all devices", "all 1 device", "· this machine", "only on other devices", "elsewhere", "pulled",
                      "tailnet", "in sync", "v device", "by device", "account-wide", "not used in this range", "from macbook"):
             assert word not in whole, (word, cols, rows)
+        assert not re.search(r"≈\d+ from ", whole), (cols, rows)         # no split of a quota; a ≈ is an estimated total's
         assert text(b, 3).strip().startswith("── all time ──") and text(b, 1).startswith("  all   █ claude")
     b = screen(one)
     assert not any(text(b, y)[:82].strip() for y in range(15, 19))       # no strip: the water keeps its rows
@@ -1250,7 +1295,7 @@ def test_one_device_and_no_link_shows_no_empty_groups(vm):
     assert side[q + 4].startswith("work@acme   5h ")                     # r6's rows: no swatch, no group
     d = side.index(next(r for r in side if r.startswith("── devices ─")))
     assert side[d] == "── devices " + "─" * 31 and side[d + 2].startswith("█ macbook this machine") and side[d + 2].endswith(
-        " " + fmt_tokens(one.devices[0]["totals"]["all"]))
+        " " + fmt_approx(one.devices[0]["totals"]["all"], one.devices[0]["estimated_all"]))
     assert side[d + 4] == "not linked · run mntr link to add devices" and not "".join(side[d + 5:d + 8]).strip()
     assert not lit(b, 136, d + 2, 1, 1) - {(136, d + 2)}                 # a swatch, no ring
     tones = {b.get(x, y).fg for y in range(q + 4, d - 1) for x in range(136, 178) if b.get(x, y).ch in "▄▖"}
@@ -1354,10 +1399,12 @@ def test_details_give_the_range_by_device_then_account(vm):
     tokens = sum(m.tokens for m in vm.matrix)
     here = sum(m.tokens for m in vm.matrix if m.is_self)
     left = [text(b, y, 32, 98).rstrip() for y in range(top + 2, top + 21)]
-    assert left[0] == "all 3 devices" and left[2].split() == ["tokens", fmt_tokens(tokens), "last", "30", "days"]
+    est = sum(m.estimated for m in vm.matrix)                            # the demo's imported day in the range: ≈
+    assert est > 0 and left[0] == "all 3 devices" and left[2].split() == ["tokens", "≈" + fmt_tokens(tokens), "last", "30", "days"]
     assert left[3].split()[0] == "cost" and left[3].split()[1].startswith("$") and "an estimate at list prices" in left[3]
     assert left[4].split()[0] == "sessions" and left[4].split()[1].isdigit() and len(left[4].split()) == 2
-    assert left[5].split() == ["per", "day", fmt_tokens(tokens / 30)] and left[7].split()[0] == "today"
+    assert left[5].split() == ["per", "day", "≈" + fmt_tokens(tokens / 30)] and left[7].split()[0] == "today"
+    assert left[7].split()[1] == fmt_tokens(sum(d["totals"]["today"] for d in vm.devices))      # nothing imported today: no ≈
     assert left[9].split()[:2] == ["top", "model"] and "opus-5-5 · $" in left[9]
     assert left[10].split()[:2] == ["top", "project"] and len(left[10].split()) == 4
     assert left[12] == "More per device on 3 devices, per account on 6 accounts,"
@@ -1366,9 +1413,10 @@ def test_details_give_the_range_by_device_then_account(vm):
     right = [text(b, y, 102, 150).rstrip() for y in range(top + 2, top + 28)]
     assert right[0] == "by device, then account" + " " * 5 + "last 30 days share"
     assert right[2].startswith("█ macbook · this machine")
-    assert right[2].split()[-2:] == [fmt_tokens(here), f"{round(here / tokens * 100)}%"]
+    assert right[2].split()[-2:] == ["≈" + fmt_tokens(here), f"{round(here / tokens * 100)}%"]
     lead = max((m for m in vm.matrix if m.is_self), key=lambda m: m.tokens)
-    assert right[3].split()[0] == "█" and right[3].split()[-2:] == [fmt_tokens(lead.tokens), f"{round(lead.tokens / here * 100)}%"]
+    assert right[3].split()[0] == "█" and right[3].split()[-2:] == [fmt_approx(lead.tokens, lead.estimated),
+                                                                    f"{round(lead.tokens / here * 100)}%"]
     assert " claude · Max " in "\n".join(right[3:9]) and " codex · Plus " in "\n".join(right[3:9])   # harness and plan
     devices = [r for r in right if r.startswith("█ ")]
     assert [r.split()[1] for r in devices] == ["macbook", "win-desk", "win-laptop"]

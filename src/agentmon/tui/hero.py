@@ -7,7 +7,8 @@ block rows (``glyphs.detect_hero_font`` says which). The unit letter is the acce
 The number is an odometer (``draw_odometer``): on its way to a value its last digit's wheel turns
 with it and a higher wheel turns while the digits under it wrap, and at rest every digit sits
 square. Under the number goes the device strip (``draw_device_strip``): one bar as wide as the
-number, a segment per device, which fills in step with the count.
+number, a segment per device, which fills in step with the count. A number part of which is
+estimated has a small ``≈`` over its top left (``draw_approx``), outside its own cells.
 
 Ported from mockups/v4/r6-fish/index.html: BIG, HCW/HRW and HUGE (lines 697-721),
 drawHugeGlyph, digitFlash and drawOdometer (734-765); the turning wheel, the dim leading zeros
@@ -209,8 +210,26 @@ def hero_size(text: str, font: str) -> tuple[int, int]:
     return _layout(text, font)[1], _LINE_ROWS if font == "lines" else _BLOCK_ROWS
 
 
+APPROX = "≈"        # over the top left of a number part of which is estimated
+
+
+def draw_approx(buf: Buffer, x: int, y: int) -> None:
+    """The mark of a number that is partly estimated, for the number whose top left is (x, y): a small
+    ``≈`` in the accent over its first column, on the row above it (the empty row the dashboard keeps
+    between the title rule and the number, which is the number's section too).
+
+    Neither font has a glyph for it, and one as wide as a digit would not fit beside the ring. So it
+    is one cell outside the number's own: no digit moves for it, the number is as wide and stands
+    where it does without it, and the mark is in the same cell in every frame of a count.
+    """
+    if y < 1:
+        return
+    buf.set(x, y - 1, APPROX, C["accent"], bold=True)
+    buf.claim(x - 1, y - 1, 3, 1)
+
+
 def draw_hero(buf: Buffer, x: int, y: int, text: str, font: str, flash: list[float] | None = None, *,
-              turns: Sequence[float] | None = None, lead: int = 0) -> int:
+              turns: Sequence[float] | None = None, lead: int = 0, approx: bool = False) -> int:
     """Draw ``text`` with its top left at (x, y) and return the width used: that of ``hero_size``.
 
     ``font`` is ``"lines"`` or ``"blocks"``. ``flash`` is a brightness 0..1 per character of
@@ -222,10 +241,15 @@ def draw_hero(buf: Buffer, x: int, y: int, text: str, font: str, flash: list[flo
     up, with the next one coming up under it. The first ``lead`` characters are wheels the
     number has not reached yet: zeros in bg3, flat.
 
+    ``approx`` says part of the number is estimated: ``draw_approx`` then marks it, on the row
+    above the number. The width returned is the number's alone.
+
     The whole block is claimed, so the water passes behind the number and not through it.
     Cells keep their background wherever a pixel is empty.
     """
     places, w = _layout(text, font)
+    if approx:
+        draw_approx(buf, x, y)
     if font == "lines":
         buf.claim(x, y, w, _LINE_ROWS)
         for i, ch, dx in places:
@@ -254,7 +278,7 @@ def draw_hero(buf: Buffer, x: int, y: int, text: str, font: str, flash: list[flo
 
 
 def draw_odometer(buf: Buffer, x: int, y: int, tokens: int | None, font: str, flash: list[float] | None = None,
-                  motion: Motion = REST) -> tuple[int, float]:
+                  motion: Motion = REST, *, approx: bool = False) -> tuple[int, float]:
     """Draw ``tokens`` as the hero's number at (x, y), on its way there if it is; return the width
     used and how much of the number is counted so far, 0..1.
 
@@ -264,6 +288,9 @@ def draw_odometer(buf: Buffer, x: int, y: int, tokens: int | None, font: str, fl
     turns during the last unit before the digits under it wrap, and the wheels the count has not
     reached are zeros in bg3. The width is the settled number's all the while: nothing beside it
     moves. A number of another size (``912M`` after ``2.73B``) has other wheels, and is simply there.
+
+    ``approx`` marks a number part of which is estimated (``draw_approx``): the mark is there from the
+    first frame, in the same cell in every one, and the number's width and place are the same with it.
     """
     t = max(0, int(tokens or 0))
     text = hero_text(t)
@@ -272,7 +299,7 @@ def draw_odometer(buf: Buffer, x: int, y: int, tokens: int | None, font: str, fl
     units, digits, unit, dec = _wheels(t)
     q = motion.roll(("hero", unit, dec, digits), units, 160, 800, keep=True)
     if q == units:
-        return draw_hero(buf, x, y, text, font, flash), 1.0
+        return draw_hero(buf, x, y, text, font, flash, approx=approx), 1.0
     shown = int(q + 1e-6)
     text = _wheel_text(shown, digits, unit, dec)
     turns, lead, leading = [], 0, True
@@ -289,7 +316,7 @@ def draw_odometer(buf: Buffer, x: int, y: int, tokens: int | None, font: str, fl
         if leading:
             lead = len(turns) + 1
         turns.append(turn)
-    return draw_hero(buf, x, y, text, font, flash, turns=turns, lead=lead), min(1.0, max(0.0, q / units))
+    return draw_hero(buf, x, y, text, font, flash, turns=turns, lead=lead, approx=approx), min(1.0, max(0.0, q / units))
 
 
 # ── the device strip ──

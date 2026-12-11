@@ -14,7 +14,7 @@ function of the time since one of them, so any frame can be drawn for any time.
   app knows to draw another frame.
 - ``Roller`` keeps the numbers that are on their way to a new value.
 - An entrance has an end: ``ENTRANCE_MS`` after the tab came in, 1.5 s at the opening. ``in_time`` holds
-  the late rows of a long cascade to it.
+  the late rows of a long cascade to it, and a part that was given longer than that.
 
 Still: with no time (``now=None``) or no clock, everything is at its end state: ``progress`` gives 1.0,
 a rolled number is its value, ``busy`` stays false. ``REST`` is that ``Motion``, and the default of every
@@ -78,15 +78,17 @@ def progress(clock: float | None, now: float | None, delay_ms: float = 0.0, dur_
     return EASES[ease](p)
 
 
-def in_time(delay_ms: float, dur_ms: float) -> float:
-    """The delay of one part of an entrance that takes ``dur_ms``, so that it ends with the entrance.
+def in_time(delay_ms: float, dur_ms: float) -> tuple[float, float]:
+    """The delay and the duration of one part of an entrance, so that it ends with the entrance.
 
     The rows of a cascade start a step after one another, however many there are. A row whose turn
     would end after ``ENTRANCE_MS`` starts as late as still ends by then, together with every row
-    after it; one that takes longer than the whole entrance starts at once. So an entrance is over
-    in ``ENTRANCE_MS`` whatever the data, and the opening in ``OPENING_K`` times that: 1.5 s.
+    after it. A part that would take longer than the whole entrance starts at once and takes all of
+    it, no more. So delay plus duration is never past ``ENTRANCE_MS``: an entrance is over by then
+    whatever the data and whatever it was asked for, and the opening in ``OPENING_K`` times that, 1.5 s.
     """
-    return min(delay_ms, max(0.0, ENTRANCE_MS - dur_ms))
+    dur = min(max(0.0, dur_ms), ENTRANCE_MS)
+    return min(max(0.0, delay_ms), ENTRANCE_MS - dur), dur
 
 
 def unfold(y: int, h: int, p: float) -> tuple[int, int]:
@@ -216,7 +218,7 @@ class Motion:
         Whatever the delay, it has ended ``ENTRANCE_MS`` after the tab came in (``in_time``)."""
         if self.now is None:
             return 1.0
-        return self.at(self.st.entered_at, in_time(delay_ms, dur_ms), dur_ms, ease, self.k)
+        return self.at(self.st.entered_at, *in_time(delay_ms, dur_ms), ease, self.k)
 
     def switch(self, delay_ms: float = 0.0, dur_ms: float = SWITCH_MS, ease: str = "out") -> float:
         """Since the tab was switched."""
@@ -244,8 +246,8 @@ class Motion:
         now, roller = self.now, self.roller
         if now is None or roller is None:
             return value
-        v = roller.roll(key, value, now, since=self.st.entered_at, delay_ms=in_time(delay_ms, dur_ms), dur_ms=dur_ms,
-                        k=self.k, keep=keep)
+        delay_ms, dur_ms = in_time(delay_ms, dur_ms)
+        v = roller.roll(key, value, now, since=self.st.entered_at, delay_ms=delay_ms, dur_ms=dur_ms, k=self.k, keep=keep)
         if roller.rolling(key, now):
             self.busy = True
         return v

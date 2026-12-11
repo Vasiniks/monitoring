@@ -26,7 +26,7 @@ from datetime import datetime
 
 from rich.cells import cell_len
 
-from ...query import RANGE_SECONDS, fmt_cost, fmt_metric, fmt_tokens, short_project
+from ...query import RANGE_SECONDS, fmt_approx, fmt_cost, fmt_metric, fmt_tokens, short_project
 from ..calendar import draw_calendar
 from ..cells import Buffer, rule, truncate
 from ..hero import draw_device_strip, draw_odometer, hero_size, hero_text
@@ -226,7 +226,8 @@ def _hero(buf: Buffer, L: dict, vm: ViewModel, st: UiState, font: str, flash, st
     text = hero_text(tokens)
     if font != "lines" and (hero_size(text, font)[0] > w or h < 2 + hero_size(text, font)[1]):
         font = "lines"                                  # the blocks do not fit beside the ring, or in the rows
-    used, frac = draw_odometer(buf, x, y + 2, tokens, font, flash if font != "lines" else None, motion)
+    used, frac = draw_odometer(buf, x, y + 2, tokens, font, flash if font != "lines" else None, motion,
+                               approx=bool(_amount(vm.alltime.get("estimated"))))
     height = hero_size(text, font)[1]
     buf.claim(x - 1, y + 2, used + 2, height)           # the water passes behind the whole block
     if not linked(vm):
@@ -266,8 +267,10 @@ def _ring(buf: Buffer, L: dict, vm: ViewModel, gs: str, motion: Motion) -> None:
     total = sum(it[1] for it in items)
     top = max(items, key=lambda it: it[1]) if items else None
     center = (pct_str(motion.roll("ring", top[1] / total, 420, 420)), top[0]) if top else ("", "")
-    draw_ring(buf, x, y, w, h, items, gs, center, radius=R1, progress=motion.entrance(160, 560))
-    buf.fade(x + w // 2 - 6, y + h // 2 - 1, 13, 3, motion.entrance(420, 300))    # what the hole says
+    said = draw_ring(buf, x, y, w, h, items, gs, center, radius=R1, progress=motion.entrance(160, 560))
+    p = motion.entrance(420, 300)
+    for sx, sy, n in said:                              # what the hole says, and only that: a cell of the ring
+        buf.fade(sx, sy, n, 1, p)                       # beside the words is the sweep's (as ``tabs._tab_ring``)
     # the ring keeps its column down to the next section: nothing swims through the hole, and a fish in
     # a harness colour never ends up against a slice of the same colour
     below = min((L[name][1] for name in ("calendar", "models", "tank") if L[name]), default=y + h)
@@ -384,7 +387,8 @@ def draw_dashboard(buf: Buffer, vm: ViewModel, st: UiState, gs: str, hero_font: 
     if L["calendar"]:
         x, y, w, _ = L["calendar"]
         draw_calendar(buf, x, y, w, vm.daily, st.harness, gs, st.day, fmt=lambda v: fmt_metric(st.metric, v),
-                      split=_day_split(vm, st), motion=motion)
+                      split=_day_split(vm, st), motion=motion,
+                      estimated=vm.estimated_daily if st.metric == "tokens" else None)   # an estimate is of tokens
     if L["models"]:
         _models(buf, L["models"], vm, st, grow, motion)
     if L["side"]:
@@ -415,27 +419,30 @@ def _facts(vm: ViewModel, st: UiState) -> list[tuple[str, str, str] | None]:
     """The left column of the details: ``(what, how much, a note)`` per row, ``None`` for an empty row."""
     scope = [m for m in vm.matrix if st.device == "all" or m.device_id == st.device]
     tokens = sum(m.tokens for m in scope)
+    est = sum(m.estimated for m in scope)               # what of them is estimated: the figure then starts with ≈
     cost = sum(a.get("cost") or 0 for a in vm.accounts)
     if st.range in RANGE_SECONDS:
         days = RANGE_SECONDS[st.range] / 86400
     else:
         days = max(1.0, (vm.now - (vm.alltime.get("first") or vm.now)) / 86400)
-    today = sum(_amount((d.get("totals") or {}).get("today")) for d in vm.devices
-                if st.device == "all" or d.get("id") == st.device)
+    mine = [d for d in vm.devices if st.device == "all" or d.get("id") == st.device]
+    today = sum(_amount((d.get("totals") or {}).get("today")) for d in mine)
+    est_today = sum(_amount((d.get("estimates") or {}).get("today")) for d in mine)
     sessions = len(vm.sessions) if vm.sessions_matched is None else vm.sessions_matched
     out: list[tuple[str, str, str] | None] = [
-        ("tokens", fmt_tokens(tokens), _RANGE_WORDS.get(st.range, st.range)),
+        ("tokens", fmt_approx(tokens, est), _RANGE_WORDS.get(st.range, st.range)),
         ("cost", fmt_cost(cost), "an estimate at list prices"),
         ("sessions", f"{sessions:,}", ""),
-        ("per day", fmt_tokens(tokens / days), ""),
+        ("per day", fmt_approx(tokens / days, est), ""),
         None,
-        ("today", fmt_tokens(today), ""),
+        ("today", fmt_approx(today, est_today), ""),
         None,
     ]
     models = [r for r in vm.models.get("rows") or [] if (r.get("tokens") or 0) > 0]
     if models:
         top = max(models, key=lambda r: r.get("tokens") or 0)
-        out.append(("top model", fmt_tokens(top.get("tokens")), short_model(top.get("model")) + " · " + fmt_cost(top.get("cost"))))
+        out.append(("top model", fmt_approx(top.get("tokens"), top.get("estimated")),
+                    short_model(top.get("model")) + " · " + fmt_cost(top.get("cost"))))
     if vm.projects:
         top = max(vm.projects, key=lambda r: r.get("tokens") or 0)
         out.append(("top project", fmt_tokens(top.get("tokens")), short_project(top.get("key"))))
@@ -457,7 +464,8 @@ def draw_details(buf: Buffer, vm: ViewModel, st: UiState, p: float = 1.0) -> Non
     """The dashboard's details, over it: the range in figures and, in a second column, by device, then account.
 
     On the left, for the scope (all devices, or the one in scope): tokens, cost, sessions and
-    tokens per day in the range, today's tokens, the top model and the top project. On the
+    tokens per day in the range, today's tokens, the top model and the top project. A figure that
+    includes estimated tokens (days imported from a stats file) starts with ``≈``, here and in the table. On the
     right every device with usage in the range, this machine first, its tokens and its share
     of them all; under each its accounts, with harness and plan, tokens and share of the
     device. The accounts of a device add up to its line. With one device in scope the others
@@ -555,6 +563,7 @@ def _details_text(buf: Buffer, vm: ViewModel, st: UiState, x: int, y: int, w: in
         sel = st.device == ident
         off = st.device != "all" and not sel
         total = sum(m.tokens for m in rows)
+        est = sum(m.estimated for m in rows)
         if ry >= last:
             break
         buf.set(tx, ry, "█", tones.get(ident, C["fg2"]), bg)
@@ -562,7 +571,7 @@ def _details_text(buf: Buffer, vm: ViewModel, st: UiState, x: int, y: int, w: in
                      C["accent"] if sel else C["fg2"] if off else C["fg0"], bg, not off)
         if d.get("is_self"):
             buf.put(ex, ry, " · this machine", C["fg2"], bg, maxw=max(0, tx + tw - 14 - ex))
-        buf.put_right(tx + tw - 7, ry, fmt_tokens(total), C["fg2"] if off else C["fg0"], bg, not off)
+        buf.put_right(tx + tw - 7, ry, fmt_approx(total, est), C["fg2"] if off else C["fg0"], bg, not off)
         buf.put_right(tx + tw - 1, ry, pct_str(total / whole), C["fg2"], bg)
         ry += 1
         for m in rows[:keep]:
@@ -575,7 +584,7 @@ def _details_text(buf: Buffer, vm: ViewModel, st: UiState, x: int, y: int, w: in
             sub = " · ".join(str(v) for v in (m.harness, a.get("plan")) if v)
             if tw >= 44:
                 buf.put(max(ex + 2, tx + 18), ry, sub, C["fg2"], bg, maxw=max(0, tx + tw - 14 - max(ex + 2, tx + 18)))
-            buf.put_right(tx + tw - 7, ry, fmt_tokens(m.tokens), C["fg2"] if off else C["fg1"], bg)
+            buf.put_right(tx + tw - 7, ry, fmt_approx(m.tokens, m.estimated), C["fg2"] if off else C["fg1"], bg)
             buf.put_right(tx + tw - 1, ry, pct_str(m.tokens / (total or 1)), C["fg2"], bg)
             ry += 1
         if keep < len(rows) and ry < last:

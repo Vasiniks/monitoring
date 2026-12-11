@@ -79,6 +79,12 @@ def fmt_tokens(n: float | int | None) -> str:
     return f"{int(n)}"
 
 
+def fmt_approx(n: float | int | None, estimated: float | int | None = 0) -> str:
+    """``fmt_tokens`` of a total, with ``≈`` before it when part of that total is estimated: ``≈12.5B``.
+    ``estimated`` is how many of the tokens are (anything above zero marks it)."""
+    return ("≈" if estimated and estimated > 0 else "") + fmt_tokens(n)
+
+
 def fmt_cost(c: float | None) -> str:
     c = float(c or 0)
     if c == 0:
@@ -495,7 +501,14 @@ class Query:
         return [midnight(first + timedelta(days=i)) for i in range((last - first).days + 1)]
 
     def model_series(self, f: Filters, view: str, now: float | None = None) -> dict:
-        """Per-model series over the range, one bin per local day ("daily") or hour ("hourly")."""
+        """Per-model series over the range, one bin per local day ("daily") or hour ("hourly").
+
+        A row's ``estimated`` is how many of its ``tokens`` are estimated (days imported from a stats
+        file), and with the tokens metric ``est_series`` is the estimated part of each bin (``None``
+        for a model with none). An estimated day is one row at local noon and has no hours of its
+        own: in hourly bins it is spread evenly over the hours of its day that the bins cover, so it
+        is that day's level and never a spike at noon. The sum of the series stays the row's value.
+        """
         now = now if now is not None else time.time()
         bins = self._bins(f, view, now)
         hourly = view == "hourly" or f.range == "24h"
@@ -507,6 +520,7 @@ class Query:
         hi = bins[-1] + (3600 if hourly else 90000)
         p = p + [hour_of(bins[0]) - (0 if hourly else 3600), hi]
         index: dict = {}
+        day_slots: dict[date, list[int]] = {}       # hourly: the bins of each local day
         if hourly:
             slot = lambda h: int((h - bins[0]) // 3600)  # noqa: E731
         else:
@@ -523,14 +537,32 @@ class Query:
             if not 0 <= i < len(bins) or (metric == "sessions" and r["est"]):
                 continue
             a = acc.setdefault(r["m"], {"series": [0.0] * len(bins), "tokens": 0, "sets": [set() for _ in bins]
-                                        if metric == "sessions" else None, "hs": {}, "cost": 0.0})
+                                        if metric == "sessions" else None, "hs": {}, "cost": 0.0, "est": 0, "es": None})
             a["tokens"] += r["t"] or 0
             a["cost"] += r["c"] or 0
             a["hs"][r["hs"]] = a["hs"].get(r["hs"], 0) + (r["t"] or 0)
             if metric == "sessions":
                 a["sets"][i].add(r["uid"])
-            else:
-                a["series"][i] += (r["c"] if metric == "cost" else r["o"] if metric == "output" else r["t"]) or 0
+                continue
+            v = (r["c"] if metric == "cost" else r["o"] if metric == "output" else r["t"]) or 0
+            if not (r["est"] and r["t"]):
+                a["series"][i] += v
+                continue
+            a["est"] += r["t"]
+            over = [i]
+            if hourly:                              # no hour is known: the day's hours share it
+                if not day_slots:
+                    for k, b in enumerate(bins):
+                        day_slots.setdefault(datetime.fromtimestamp(b).date(), []).append(k)
+                over = day_slots.get(datetime.fromtimestamp(r["h"]).date()) or over
+            if metric == "tokens" and a["es"] is None:
+                a["es"] = [0.0] * len(bins)
+            each, left = divmod(int(v), len(over)) if metric == "tokens" else (v / len(over), 0)
+            for j, k in enumerate(over):            # whole tokens: the bins add up to the row exactly
+                part = each + (1 if j < left else 0)
+                a["series"][k] += part
+                if metric == "tokens":
+                    a["es"][k] += part
         out = []
         for m, a in acc.items():
             if metric == "sessions":
@@ -539,7 +571,8 @@ class Query:
             else:
                 total = float(sum(a["series"]))
             out.append({"model": m, "harness": max(a["hs"], key=a["hs"].get), "tokens": a["tokens"], "cost": a["cost"],
-                        "value": total, "peak": max(a["series"]), "series": a["series"]})
+                        "value": total, "peak": max(a["series"]), "series": a["series"],
+                        "estimated": a["est"], "est_series": a["es"]})
         out.sort(key=lambda r: (-r["value"], -r["tokens"], r["model"]))
         grand = sum(r["value"] for r in out) or 1.0
         for r in out:
@@ -628,6 +661,7 @@ class MatrixRow:
     harness: str
     account: str
     tokens: int
+    estimated: int = 0      # how many of ``tokens`` are estimated (days imported from a stats file)
 
 
 def _query(store) -> Query:
@@ -647,25 +681,28 @@ def _range_filters(store, start, end, harness, filters):
 
 
 def _cube(store, start, end, harness, filters, device=None):
-    """Tokens per (device, harness, account, hour) for hours in [start, end): the one query behind the
-    matrix and the daily split."""
+    """Tokens per (device, harness, account, hour) for hours in [start, end), and how many of them are
+    estimated: the one query behind the matrix and the daily split."""
     q, f = _range_filters(store, start, end, harness, filters)
     if device is not None:
         f = replace(f, devices=frozenset({device}))
     w, p = q._usage_where(f)
     return q, q.conn.execute(
-        f"SELECT u.device, u.harness, u.account, u.hour, sum({TOKENS_SQL}) FROM usage u WHERE {w} "
+        f"SELECT u.device, u.harness, u.account, u.hour, sum({TOKENS_SQL}), {EST_SQL} FROM usage u WHERE {w} "
         "GROUP BY 1,2,3,4", p).fetchall()
 
 
 def _matrix(q: Query, cube: list, this_name: str | None) -> list[MatrixRow]:
     tot: dict[tuple, int] = {}
-    for dev, h, acct, _hour, t in cube:
+    est: dict[tuple, int] = {}
+    for dev, h, acct, _hour, t, e in cube:
         if t:
             tot[(dev, h, acct)] = tot.get((dev, h, acct), 0) + int(t)
+            est[(dev, h, acct)] = est.get((dev, h, acct), 0) + int(e or 0)
     names = {r[0]: r[1] for r in q.conn.execute("SELECT id, name FROM devices")}
     me = this_name or platform.node() or "this device"
-    out = [MatrixRow(d, me if d == "" else (names.get(d) or d), d == "", h, a, t) for (d, h, a), t in tot.items() if t > 0]
+    out = [MatrixRow(d, me if d == "" else (names.get(d) or d), d == "", h, a, t, est[(d, h, a)])
+           for (d, h, a), t in tot.items() if t > 0]
     out.sort(key=lambda m: (not m.is_self, m.device_name, m.device_id, -m.tokens, m.account))
     return out
 

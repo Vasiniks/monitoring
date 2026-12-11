@@ -14,6 +14,11 @@ The grid is nine rows: the rule, the month labels and seven rows of squares. It 
 week of the last day given and goes back as many weeks as the width has room for, 55 at most
 (a year and three weeks). Days it has room for but was not given stay blank.
 
+A day most of whose tokens are estimated (imported from Claude Code's stats file, its transcripts
+gone) keeps its step's colour and is drawn as two thin bars in place of the square: less ink, so it
+is dimmer, and still one of five steps. The key then says what the bars are, and the selected day's
+line how much of the day was imported.
+
 With a ``Motion`` the calendar floods in: the squares take their colour week by week from the
 oldest, a week 7 ms after the one before it. The selected day's line can also say how the day
 splits over the devices: ``Fri 20 Nov 2026   220M   mac-mini 61% · win-desk 29% · laptop 10%``.
@@ -25,7 +30,7 @@ mockups/v4/r7-motion/index.html (drawCalendar, lines 1288-1318).
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import date, timedelta
 
 from rich.cells import cell_len
@@ -46,6 +51,9 @@ _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
 _WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 _LABELLED = ((0, "Mon"), (2, "Wed"), (4, "Fri"))
 _STEPS = {"left": -7, "right": 7, "up": -1, "down": 1}
+ESTIMATED_SHARE = 0.5               # a day more than this much of which is estimated is drawn as an estimated one
+IMPORTED = "≈ imported from Claude Code's stats"    # what the key calls such a day
+_IMPORTED_SHORT = "≈ imported"                      # the same where the rule is short
 
 # The two cells of a square. Pattern bits run row by row from the top left.
 _BLOCK = ("■", " ")
@@ -54,6 +62,15 @@ _SQUARES: dict[str, tuple[str, str]] = {
     "sextant": (mosaic_char("sextant", 0b111100), mosaic_char("sextant", 0b010100)),
     "quadrant": _BLOCK,
     "half": _BLOCK,
+}
+# The two cells of an estimated day: the square's first and third pixel columns, two bars. Without
+# octants or sextants it is the outline of the square.
+_HOLLOW = ("□", " ")
+_ESTIMATED: dict[str, tuple[str, str]] = {
+    "octant": (mosaic_char("octant", 0b01010100), mosaic_char("octant", 0b01010100)),
+    "sextant": (mosaic_char("sextant", 0b010100), mosaic_char("sextant", 0b010100)),
+    "quadrant": _HOLLOW,
+    "half": _HOLLOW,
 }
 
 
@@ -104,9 +121,15 @@ def _day_long(d: date) -> str:
     return f"{_WEEKDAYS[d.weekday()]} {d.day} {_MONTHS[d.month - 1]} {d.year}"
 
 
+def mostly_estimated(value: float | None, estimated: float | None) -> bool:
+    """Whether more than ``ESTIMATED_SHARE`` of a day's ``value`` is ``estimated``."""
+    return bool(estimated and value and estimated > 0 and estimated > value * ESTIMATED_SHARE)
+
+
 def draw_calendar(buf: Buffer, x: int, y: int, w: int, days: list[tuple[date, float]], harness: str | None,
                   gs: str, selected: date | None, *, fmt: Callable[[float], str] = fmt_tokens,
-                  split: Sequence[tuple[str, float]] | None = None, motion: Motion = REST) -> None:
+                  split: Sequence[tuple[str, float]] | None = None, motion: Motion = REST,
+                  estimated: Mapping[date, float] | None = None) -> None:
     """Draw the calendar of ``days`` (oldest first, the last one today) in nine rows from (x, y), ``w`` cells wide.
 
     ``harness`` picks the hue: fg1 for ``None`` or ``"all"``, else that harness's colour.
@@ -119,9 +142,17 @@ def draw_calendar(buf: Buffer, x: int, y: int, w: int, days: list[tuple[date, fl
     rule then also gives each device's share of the day, where it has room for that. With
     ``motion`` the rule draws itself, the labels fade in and the squares flood: each week comes
     up from bg2 to its colour in 260 ms, a week 7 ms after the one before it.
+
+    ``estimated`` is how many of each day's tokens are estimated (``ViewModel.estimated_daily``;
+    days with none are left out), given when ``days`` counts tokens. A day more than half of which
+    is estimated is drawn as two bars (an outline, without octants or sextants) in its step's
+    colour. While the grid shows such a day the key starts with one and ``≈ imported from Claude
+    Code's stats``; a grid with none says nothing of it. The selected day's line says how much of
+    it was imported, ``≈ 180M imported``, for any day that has estimated tokens at all.
     """
     weeks = weeks_fit(w)
     left, right = _SQUARES.get(gs, _BLOCK)
+    est_left, est_right = _ESTIMATED.get(gs, _HOLLOW)
     hue = harness_color(harness)
     steps = [C["bg2"]] + [mix(C["bg2"], hue, t) for t in RAMP]
 
@@ -131,9 +162,13 @@ def draw_calendar(buf: Buffer, x: int, y: int, w: int, days: list[tuple[date, fl
         start = _grid_start(days[-1][0], weeks)
         shown = {d: v for d, v in days if d >= start}
     level = dict(zip(shown, levels(shown.values())))
+    imported = {d for d, v in shown.items() if mostly_estimated(v, (estimated or {}).get(d))}
 
     if selected in shown:
         note = [(_day_long(selected), C["fg1"]), ("   ", None), (fmt(shown[selected]), C["fg0"], True)]
+        part = (estimated or {}).get(selected) or 0
+        if part > 0:
+            note += [("   ", None), (f"≈ {fmt_tokens(part)} imported", C["fg2"])]
         whole = sum(v for _, v in split or () if v and v > 0)
         if whole > 0 and len(split) > 1:
             by = [("   ", None)]
@@ -146,6 +181,13 @@ def draw_calendar(buf: Buffer, x: int, y: int, w: int, days: list[tuple[date, fl
         for colour in steps[1:]:
             note += [(left, colour), (right, colour)]
         note.append((" more", C["fg2"]))
+        if imported:                        # what the bars are, in as many words as the rule has room for
+            mark = [(est_left, steps[3]), (est_right if est_right != " " else "", steps[3])]
+            for words in (IMPORTED, _IMPORTED_SHORT):
+                key = [*mark, (" " + words, C["fg2"]), ("   ", None)]
+                if sum(cell_len(str(seg[0])) for seg in key + note) <= w - 18:
+                    note = key + note
+                    break
     rule(buf, x, y, w, "activity", note, motion.rule())
     if not weeks:
         return
@@ -169,9 +211,10 @@ def draw_calendar(buf: Buffer, x: int, y: int, w: int, days: list[tuple[date, fl
             flood = steps if p >= 1.0 else [mix(C["bg2"], colour, p) for colour in steps]
         cx, cy = x0 + col * 2, y0 + row
         colour = C["accent"] if d == selected else flood[level[d]]
-        buf.set(cx, cy, left, colour)
-        if right != " ":
-            buf.set(cx + 1, cy, right, colour)
+        first, second = (est_left, est_right) if d in imported else (left, right)
+        buf.set(cx, cy, first, colour)
+        if second != " ":
+            buf.set(cx + 1, cy, second, colour)
         buf.hit(cx, cy, 2, 1, "day:" + d.isoformat())
     if start in shown and (not labels or labels[0][0] >= 2):    # room to name the month the grid starts in
         labels.insert(0, (0, _MONTHS[start.month - 1]))

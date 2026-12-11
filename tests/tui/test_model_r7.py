@@ -61,7 +61,9 @@ def test_devices_carry_totals_share_accounts_and_a_state(tmp_path):
     assert (win["is_self"], win["name"]) == (False, "win-desk") and re.fullmatch(r"pulled \d+s ago", win["state_text"])
     assert me["totals"] == {"today": 100, "range": 100, "all": 100} and win["totals"] == {"today": 300, "range": 300, "all": 300}
     assert (me["share"], win["share"]) == (0.25, 0.75)
-    assert win["accounts"] == [{"key": "claude:work", "harness": "claude", "label": "account work", "tokens": 300}]
+    assert win["accounts"] == [{"key": "claude:work", "harness": "claude", "label": "account work", "tokens": 300,
+                                "estimated": 0}]
+    assert me["estimates"] == win["estimates"] == {"today": 0, "range": 0, "all": 0}     # nothing here is imported
     assert [(m.device_id, m.tokens) for m in vm.matrix] == [("", 100), ("devwin", 300)] and vm.matrix[0].device_name == me["name"]
     assert {d: sum(v.values()) for d, v in vm.device_daily.items()} == {max(vm.device_daily): 400}
     assert vm.pull_log == []

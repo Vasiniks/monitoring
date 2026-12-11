@@ -140,33 +140,39 @@ def _state_text(d: dict, now: float) -> str:
     return f"asleep · {_ago(t, now)}" if t else "asleep"
 
 
-def _device_tokens(q: Query, f, now: float) -> dict[str, tuple[int, int, int]]:
-    """Per device id: (today, all time, all time estimated) tokens under the filters other than the range and the devices."""
+def _device_tokens(q: Query, f, now: float) -> dict[str, tuple[int, int, int, int]]:
+    """Per device id: (today, all time, all time estimated, today estimated) tokens under the filters
+    other than the range and the devices."""
     w, p = q._usage_where(replace(f, since=None, until=None, devices=None))
     today = datetime.combine(datetime.fromtimestamp(now).date(), datetime.min.time()).timestamp()   # hours start here
-    return {r[0]: (int(r[1] or 0), int(r[2] or 0), int(r[3] or 0)) for r in q.conn.execute(
-        f"SELECT u.device, sum(CASE WHEN u.hour >= ? THEN {TOKENS_SQL} ELSE 0 END), sum({TOKENS_SQL}), {EST_SQL} "
-        f"FROM usage u WHERE {w} GROUP BY u.device", [today] + p)}
+    return {r[0]: (int(r[1] or 0), int(r[2] or 0), int(r[3] or 0), int(r[4] or 0)) for r in q.conn.execute(
+        f"SELECT u.device, sum(CASE WHEN u.hour >= ? THEN {TOKENS_SQL} ELSE 0 END), sum({TOKENS_SQL}), {EST_SQL}, "
+        f"sum(CASE WHEN u.hour >= ? AND u.est=1 THEN {TOKENS_SQL} ELSE 0 END) "
+        f"FROM usage u WHERE {w} GROUP BY u.device", [today, today] + p)}
 
 
 def _device_rows(q: Query, f, devices: list[dict], matrix: list, now: float) -> None:
     """Add to each device its ``is_self``, ``state_text``, ``totals`` (today, range, all), ``share`` of the
-    range and ``accounts`` (the matrix row per account, the biggest first)."""
+    range and ``accounts`` (the matrix row per account, the biggest first). ``estimates`` says how much of
+    each of the three totals is estimated, and an account's ``estimated`` how much of its tokens."""
     tok = _device_tokens(q, f, now)
     by_dev: dict[str, list[dict]] = {}
     for m in matrix:
         by_dev.setdefault(m.device_id, []).append(
-            {"key": m.account, "harness": m.harness, "label": q.label(m.account), "tokens": m.tokens})
+            {"key": m.account, "harness": m.harness, "label": q.label(m.account), "tokens": m.tokens,
+             "estimated": m.estimated})
     in_range = {pid: sum(a["tokens"] for a in accs) for pid, accs in by_dev.items()}
     whole = sum(in_range.values())
     for d in devices:
         pid = d["id"]
-        today, alltime, est_all = tok.get(pid, (0, 0, 0))
+        today, alltime, est_all, est_today = tok.get(pid, (0, 0, 0, 0))
         rng = in_range.get(pid, 0)
         d["is_self"] = pid == ""
         d["state_text"] = _state_text(d, now)
         d["totals"] = {"today": today, "range": rng, "all": alltime}
         d["estimated_all"] = est_all          # the part of totals["all"] that is estimated (from a stats file)
+        d["estimates"] = {"today": est_today, "all": est_all,   # the same for each of the three totals
+                          "range": sum(a["estimated"] for a in by_dev.get(pid, ()))}
         d["share"] = rng / whole if whole else 0.0
         d["accounts"] = by_dev.get(pid, [])
 
@@ -176,7 +182,7 @@ def _account_daily(cube: list) -> dict[str, dict]:
     It is the cube the matrix is made of, so a device's days add up to its row of the matrix."""
     days: dict = {}
     out: dict[str, dict] = {}
-    for dev, _harness, acct, hour, t in cube:
+    for dev, _harness, acct, hour, t, *_ in cube:
         if not t:
             continue
         day = days.get(hour)

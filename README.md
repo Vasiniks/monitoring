@@ -142,9 +142,12 @@ Paths are the same on Windows under `%USERPROFILE%`.
 * Claude Code deletes old transcripts. The index keeps its rows when a transcript goes. Days
   whose transcripts are already gone are imported from Claude Code's `stats-cache.json` as
   estimates (what its stats count minus what mntr read itself). They are kept in the totals and
-  marked: the dashboard says how much of the all-time total is estimated, and a device's total
-  starts with `≈` when part of it is. Other screens do not mark them yet. Imported days are a per-day
-  total; they are put on the account that recorded the most that day.
+  marked: every total that includes them starts with `≈` (the big number has a small `≈` over
+  it), and the dashboard says how much of the all-time total is estimated. On the calendar a day
+  that is mostly imported is drawn as two thin bars (an outline where the terminal lacks the
+  finer block characters), and its line says how much of it was imported. An imported day has
+  no hours, so the hourly charts spread it evenly over its day, dimmed. Imported days are a
+  per-day total; they are put on the account that recorded the most that day.
 * The index keeps its history across upgrades (the old file is copied to `index.sqlite.v4.bak`
   before the upgrade to version 5). An older build opening a newer index rebuilds it from the
   transcripts still on disk, so after a downgrade use that copy to get the history back.

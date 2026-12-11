@@ -18,12 +18,13 @@ from conftest import demo_app, vm_with
 from test_layout import overlaps
 from test_motion import cells       # every cell but the end of the key bar, which says how motion is set
 
-from agentmon.query import fmt_cost, fmt_tokens
+from agentmon.query import fmt_approx, fmt_cost, fmt_tokens
 from agentmon.tui import ring as ring_module
 from agentmon.tui import state as tabs_of
 from agentmon.tui.canvas import Canvas
 from agentmon.tui.cells import Buffer
 from agentmon.tui.model import PullEvent, quota_names
+from agentmon.tui.modelchart import ESTIMATED_DIM
 from agentmon.tui.motion import REST, Motion, Roller
 from agentmon.tui.palette import HARNESS, C, mix
 from agentmon.tui.side import TAB_KEYS, TABS, quota_color
@@ -366,8 +367,9 @@ def test_bars_grow_charts_rise_and_numbers_roll_within_their_ends():
     assert bars == sorted(bars) and bars[0] == 0 and bars[-1] == full
     assert columns == sorted(columns) and columns[0] == 0 and columns[-1] == sum(
         rest.get(x, y).ch not in (" ", "") for y in range(21, 41) for x in range(4, 124))
-    final = fmt_tokens(vm.devices[0]["totals"]["all"])
-    assert shown[-1] == final and shown[0] in ("0", "") and final in shown
+    final = fmt_approx(vm.devices[0]["totals"]["all"], vm.devices[0]["estimates"]["all"])
+    assert shown[-1] == final and shown[0] in ("≈0", "") and final in shown and final.startswith("≈")
+    assert all(s.startswith("≈") for s in shown if s)                    # the mark is there in every frame of the count
     roller = Roller()
     values = [Motion(st, 10.0 + ms / 1000, roller).roll("all", 1.8e9, 160, 380) for ms in range(0, 900, 20)]
     assert values == sorted(values) and values[0] == 0.0 and values[-1] == 1.8e9 and all(0 <= v <= 1.8e9 for v in values)
@@ -454,10 +456,10 @@ def test_one_device_has_one_quota_tone_and_it_is_the_same_on_the_dashboard_and_t
     want = {18: {C["fg2"]}, 59: {C["fg2"]}, 22: {C["fg2"]}, 75: {C["warn"]}, 82: {C["warn"]}, 93: {C["over"]}}
     assert on_dash == want and on_tab == want                            # bar for bar, the same on both
     assert all(tones == {quota_color(used)} for used, tones in on_dash.items())
-    for b, region in ((dash, range(top, end)), (tab, range(BODY_TOP, 51))):
-        words = "\n".join(b.row_text(y) for y in region)
-        for word in ("account-wide", "from macbook", "from ", "elsewhere", "≈", "only on other", "not used in"):
+    for words in ("\n".join(side[top:end]), "\n".join(tab.row_text(y) for y in range(BODY_TOP, 51))):
+        for word in ("account-wide", "from macbook", "from ", "elsewhere", "only on other", "not used in"):
             assert word not in words, word
+        assert not re.search(r"≈\d+ from ", words)                       # no split of a quota; a ≈ is an estimated total's
     split = {C["fg1"]} | {mix(c, C["bg2"], t) for c in (C["fg1"], C["warn"], C["over"]) for t in (0.62, 0.35)}
     for fills in (on_dash, on_tab):                                      # no tone of a bar that is split by device
         assert not set().union(*fills.values()) & split
@@ -690,7 +692,8 @@ def test_devices_are_a_ring_a_row_each_their_days_and_the_pulls():
         assert state == ("this machine · 3 running", "linked", "asleep")[k] and b.get(62, y).fg == C["fg1"]
         assert row[92:101].strip() == ("live" if k == 0 else d["state_text"].split("pulled ")[-1].split(" · ")[-1])
         assert [row[101:113].strip(), row[113:125].strip(), row[125:137].strip()] == [
-            fmt_tokens(d["totals"][key]) for key in ("today", "range", "all")]
+            fmt_approx(d["totals"][key], d["estimates"][key]) for key in ("today", "range", "all")]
+        assert [d["estimates"][key] > 0 for key in ("today", "range", "all")] == [False, k == 0, k == 0]    # the demo's imported days
         assert (b.get(136, y).fg, b.get(136, y).bold, b.get(124, y).fg) == (C["fg0"], True, C["fg1"])
         bar = [b.get(x, y) for x in range(140, 170)]                     # its share of all time, against the largest
         assert {c.fg for c in bar} <= {GREYS[k], C["bg2"]} and abs(sum(c.fg == GREYS[k] for c in bar) - 30 * d["totals"]["all"] / vm.devices[0]["totals"]["all"]) <= 1
@@ -808,7 +811,7 @@ def test_models_are_a_ring_the_list_with_its_devices_and_filled_charts():
         seen.setdefault(r["harness"], []).append(inks[i])
         bar = [b.get(x, y) for x in range(70, 132)]
         assert {c.fg for c in bar} <= {inks[i], C["bg2"]} and abs(sum(c.fg == inks[i] for c in bar) - 62 * r["value"] / rows_[0]["value"]) <= 1
-        assert row[133:143].strip() == fmt_tokens(r["tokens"]) and row[143:150].strip() == f"{round(r['value'] / whole * 100)}%"
+        assert row[133:143].strip() == fmt_approx(r["tokens"], r["estimated"]) and row[143:150].strip() == f"{round(r['value'] / whole * 100)}%"
         by = [b.get(x, y).fg for x in range(153, 165)]                   # the devices of its harness, this machine first
         assert rows[y][153:165] == "▄" * 12 and by == sorted(by, key=GREYS.index) and by[0] == GREYS[0]
         assert abs(by.count(GREYS[0]) - 12 * shares[r["harness"]][0]) <= 1
@@ -827,13 +830,15 @@ def test_models_are_a_ring_the_list_with_its_devices_and_filled_charts():
         assert rows[y + 1][3:26].split() == ["██", r["model"].removeprefix("claude-")] and b.get(3, y + 1).fg == inks[i]
         assert rows[y + 2][6:26].strip() == f"peak {fmt_tokens(peaks[i])}"
         area = [[b.get(x, y + j) for x in range(26, 162)] for j in range(4)]
-        assert {c.fg for row in area for c in row if c.ch != " "} <= {inks[i], C["bg2"]}
+        sunk = mix(inks[i], C["bg2"], ESTIMATED_DIM)                     # a day that is mostly imported: the model's colour, sunk
+        tones = {c.fg for row in area for c in row if c.ch != " "}
+        assert tones <= {inks[i], sunk, C["bg2"]} and (sunk in tones) == bool(r["est_series"])
         assert all(c.ch != " " for c in area[3])                         # filled down to its foot, and a foot where it is flat
-        heights = [sum(c.ch != " " and c.fg == inks[i] for c in col) for col in zip(*area)]
+        heights = [sum(c.ch != " " and c.fg in (inks[i], sunk) for c in col) for col in zip(*area)]
         assert 1 <= max(heights) <= 4 and (max(heights) == 4) == (peaks[i] > 0.75 * max(peaks) or max(heights) == 4)
         assert rows[y + 2].rstrip().endswith(fmt_tokens(r["value"])) and rows[y + 3].rstrip().endswith("in 30 days")
         assert rows[y + 4][26:162].strip() == "" or i == 4
-    tallest = [max(sum(b.get(x, 20 + 5 * i + j).fg == inks[i] and b.get(x, 20 + 5 * i + j).ch != " " for j in range(4))
+    tallest = [max(sum(b.get(x, 20 + 5 * i + j).fg != C["bg2"] and b.get(x, 20 + 5 * i + j).ch != " " for j in range(4))
                    for x in range(26, 162)) for i in range(5)]
     top = peaks.index(max(peaks))                                        # one scale for all five: the highest peak fills
     assert tallest[top] == 4 and all(tallest[i] <= 4 * peaks[i] / max(peaks) + 1 for i in range(5))   # its four rows

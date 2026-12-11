@@ -36,6 +36,11 @@ harnesses' in proportion. A quota's two tones are an estimate too (``here_frac``
 window with no tokens from that device is all "elsewhere"; where the split is not known the
 bar has one tone that is neither.
 
+Tokens that are estimated (Claude days imported from a stats file, their transcripts gone) are
+part of the totals. A total that includes any starts with ``≈``: a device's tokens today, in the
+range and of all time, an account's on a device and across them, a model's. In a model's chart a
+column most of which is estimated is dim.
+
 Motion: every draw function takes a ``Motion`` and is complete without one. Rules draw
 themselves, rows cascade, bars and columns grow, figures count up, the row of a device a pull
 just landed from is lit. The rings sweep in clockwise from 12 o'clock (``_tab_ring``), each a
@@ -66,13 +71,13 @@ from datetime import date, datetime, timedelta
 
 from rich.cells import cell_len
 
-from ...query import RANGE_SECONDS, fmt_cost, fmt_metric, fmt_tokens, short_project
+from ...query import RANGE_SECONDS, fmt_approx, fmt_cost, fmt_metric, fmt_tokens, short_project
 from ..cells import Buffer, rule, truncate
 from ..layout import Rect
 from ..model import ViewModel, quota_names
 from ..modelchart import _HOW_MANY as HOW_MANY
 from ..modelchart import _short as short_day
-from ..modelchart import short_model
+from ..modelchart import ESTIMATED_DIM, estimated_columns, peak_estimated, short_model
 from ..motion import REST, Motion, unfold
 from ..palette import C, harness_color, mix
 from ..ring import draw_ring, pct_str
@@ -1088,14 +1093,15 @@ def draw_devices(buf: Buffer, rect: Rect, vm: ViewModel, st: UiState, gs: str = 
             else:
                 buf.put_right(c["last"], ry, ago, dim, bg)
         totals = d.get("totals") or {}
+        est = d.get("estimates") or {}              # how much of each total is estimated: it then starts with ≈
         if c["today"]:
-            buf.put_right(c["today"], ry, fmt_tokens(motion.roll(("device-today", ident), totals.get("today", 0), delay, 380)),
-                          C["fg1"], bg)
+            buf.put_right(c["today"], ry, fmt_approx(motion.roll(("device-today", ident), totals.get("today", 0), delay, 380),
+                                                     est.get("today")), C["fg1"], bg)
         if c["range"]:
-            buf.put_right(c["range"], ry, fmt_tokens(motion.roll(("device-range", ident), totals.get("range", 0), delay, 380)),
-                          C["fg1"], bg)
-        buf.put_right(c["all"], ry, fmt_tokens(motion.roll(("device-all", ident), alls[i], delay, 380)), C["fg0"], bg,
-                      bold=True)
+            buf.put_right(c["range"], ry, fmt_approx(motion.roll(("device-range", ident), totals.get("range", 0), delay, 380),
+                                                     est.get("range")), C["fg1"], bg)
+        buf.put_right(c["all"], ry, fmt_approx(motion.roll(("device-all", ident), alls[i], delay, 380),
+                                               est.get("all", d.get("estimated_all"))), C["fg0"], bg, bold=True)
         if c["bw"] > 0:
             _lbar(buf, c["bar"], ry, c["bw"], alls[i] / most * p, tone, C["bg2"])
         if c["pct"]:
@@ -1386,9 +1392,10 @@ def _device_card(buf: Buffer, x: int, y: int, g: dict, d: dict, vm: ViewModel, s
     stats = [(y + 2, totals.get("all", 0), "tokens, all time", True, "all"),
              (y + 5, totals.get("range", in_range), "in " + range_words(st, not wide), True, "range"),
              (y + 6, totals.get("today", 0), "today", False, "today")]
+    est = d.get("estimates") or {}
     for row, value, words, lead, key in stats:
-        if free(row):
-            buf.put_right(sx + 4, row, fmt_tokens(motion.roll(("card", ident, key), value, t0, 500)),
+        if free(row):                               # a ≈ stands left of the figures' column: they stay in line
+            buf.put_right(sx + 4, row, fmt_approx(motion.roll(("card", ident, key), value, t0, 500), est.get(key)),
                           C["fg0"] if lead else C["fg1"], bold=lead)
             buf.put(sx + 6, row, words, dim, maxw=room - 6)
     if free(y + 3) and len(vm.devices) > 1:
@@ -1405,7 +1412,7 @@ def _device_card(buf: Buffer, x: int, y: int, g: dict, d: dict, vm: ViewModel, s
         else:
             segs = [(running, C["fg1"] if run else dim), (" · " if state else "", dim), (state, dim)]
         _segs(buf, sx, y + 8, segs, maxw=room)
-    buf.fade(sx, y + 2, room, 7, motion.entrance(t0 + 60, 320))
+    buf.fade(sx - 1, y + 2, room + 1, 7, motion.entrance(t0 + 60, 320))
 
     # its accounts: tokens in the range, and each account's quota windows
     if g["k"] < 1 or not free(y + 10):
@@ -1444,11 +1451,11 @@ def _device_card(buf: Buffer, x: int, y: int, g: dict, d: dict, vm: ViewModel, s
         if bar_w >= 4:
             _lbar(buf, bar_x, ry, bar_w, a["tokens"] / most * p, entry["color"], C["bg2"])
         if cw >= 28:
-            buf.put_right(x + cw - 7, ry, fmt_tokens(motion.roll(("card-account", ident, a["key"]), a["tokens"], delay, 380)),
-                          C["fg0"], bg)
+            buf.put_right(x + cw - 7, ry, fmt_approx(motion.roll(("card-account", ident, a["key"]), a["tokens"], delay, 380),
+                                                     a.get("estimated")), C["fg0"], bg)
             buf.put_right(x + cw - 1, ry, pct_str(a["tokens"] / in_range if in_range else 0), dim, bg)
         else:
-            buf.put_right(x + cw - 1, ry, fmt_tokens(a["tokens"]), C["fg0"], bg)
+            buf.put_right(x + cw - 1, ry, fmt_approx(a["tokens"], a.get("estimated")), C["fg0"], bg)
         if g["pitch"] > 1 and free(ry + 1):
             windows = (ctx["windows"].get(ident) or {}).get(a["key"]) or []     # lit: this card's device's part
             if not windows:
@@ -1571,9 +1578,12 @@ def _accounts_table(buf: Buffer, x: int, y: int, width: int, rows: int, vm: View
     buf.fade(x, hy, width, 1, motion.entrance(420, 300))
 
     by: dict[tuple[str, str], int] = {}
+    est: dict[tuple[str, str], int] = {}            # what of them is estimated: a figure with any starts with ≈
     for m in vm.matrix:
         by[(m.account, m.device_id)] = by.get((m.account, m.device_id), 0) + m.tokens
+        est[(m.account, m.device_id)] = est.get((m.account, m.device_id), 0) + m.estimated
     sums = {a["key"]: sum(by.get((a["key"], d.get("id") or ""), 0) for d in devices) for a in accounts}
+    est_sums = {a["key"]: sum(est.get((a["key"], d.get("id") or ""), 0) for d in devices) for a in accounts}
     most = max(sums.values(), default=0) or 1
     sel = min(max(0, st.sel), n - 1)
     top = _window(n, rows, sel)
@@ -1600,12 +1610,12 @@ def _accounts_table(buf: Buffer, x: int, y: int, width: int, rows: int, vm: View
             ident = shown[j].get("id") or ""
             v = by.get((key, ident), 0)
             if v > 0:
-                buf.put_right(xr, ry, fmt_tokens(motion.roll(("account-device", key, ident), v, delay, 380)),
-                              C["fg0"] if not ident else C["fg1"], bg)
+                buf.put_right(xr, ry, fmt_approx(motion.roll(("account-device", key, ident), v, delay, 380),
+                                                 est.get((key, ident))), C["fg0"] if not ident else C["fg1"], bg)
             else:
                 buf.put_right(xr, ry, "–", dim, bg)
-        buf.put_right(c["all"], ry, fmt_tokens(motion.roll(("account-all", key), sums[key], delay, 380)), C["fg0"], bg,
-                      bold=True)
+        buf.put_right(c["all"], ry, fmt_approx(motion.roll(("account-all", key), sums[key], delay, 380), est_sums[key]),
+                      C["fg0"], bg, bold=True)
         windows = ctx["columns"].get(key) or []
         if c["q"] and not any(windows):
             words = "billed per token" if entry["plan"] in ("", "api") else "none reported"
@@ -1807,18 +1817,22 @@ def _model_plots(buf: Buffer, x: int, y: int, w: int, rows: list[dict], inks: Se
         buf.set(x + 1, ty, "█", ink)
         buf.set(x + 2, ty, "█", ink)
         buf.put(x + 4, ty, short_model(r.get("model")), C["fg0"] if lead else C["fg1"], bold=lead, maxw=left - 6)
-        buf.put(x + 4, ty + 1, "peak " + fmt(peaks[i]), C["fg2"], maxw=left - 6)
+        series, est = [v or 0 for v in r.get("series") or ()], r.get("est_series")
+        buf.put(x + 4, ty + 1, "peak " + ("≈" if peak_estimated(series, est) else "") + fmt(peaks[i]), C["fg2"],
+                maxw=left - 6)
         base = y0 + high - 1
-        for c, e in enumerate(_area([v or 0 for v in r.get("series") or ()], pw, shared, steps, p)):
+        faint = estimated_columns(series, est, pw, ends=True)   # the columns that are mostly estimated: dim
+        sunk = mix(ink, C["bg2"], ESTIMATED_DIM)
+        for c, e in enumerate(_area(series, pw, shared, steps, p)):
             if not e:
                 buf.set(px + c, base, "▁", C["bg2"])
                 continue
             for k in range((e + 7) // 8):
-                buf.set(px + c, base - k, VB[min(8, e - k * 8)], ink)
+                buf.set(px + c, base - k, VB[min(8, e - k * 8)], sunk if faint[c] else ink)
         if right:
             xr = x + w - 3
             total = motion.roll(("model-total", r.get("model")), r.get("value", r.get("tokens", 0)) or 0, delay, 440)
-            buf.put_right(xr, base - 1, fmt(total), C["fg0"] if lead else C["fg1"], bold=lead)
+            buf.put_right(xr, base - 1, ("≈" if est else "") + fmt(total), C["fg0"] if lead else C["fg1"], bold=lead)
             buf.put_right(xr, base, f"in {span}", C["fg2"], maxw=right)
             buf.fade(xr - right + 1, base - 1, right, 2, p)
         buf.fade(x + 1, ty, left - 2, 2, p)
@@ -1932,8 +1946,8 @@ def draw_models(buf: Buffer, rect: Rect, vm: ViewModel, st: UiState, gs: str = "
                 buf.put(harness_x + 2, ry, str(r.get("harness") or ""), dim, bg, maxw=9)
         if bar_w >= 6:
             _lbar(buf, bar_x, ry, bar_w, (r.get("value") or 0) / most * p, inks[i], C["bg2"])
-        buf.put_right(tok_r, ry, fmt_tokens(motion.roll(("model", r.get("model")), r.get("tokens") or 0, delay, 360)),
-                      C["fg0"], bg)
+        buf.put_right(tok_r, ry, fmt_approx(motion.roll(("model", r.get("model")), r.get("tokens") or 0, delay, 360),
+                                            r.get("estimated")), C["fg0"], bg)
         if share_r:
             buf.put_right(share_r, ry, pct_str((r.get("value") or 0) / whole), dim, bg)
         if dev_x:
@@ -2208,9 +2222,10 @@ _DEVICES_MOTION = (("p", "pull linked devices now"), ("r", "replay the opening")
 _ABOUT = ("Tokens, quotas and live sessions for every AI coding agent, on every",
           "device, and under each device its accounts.")
 _PROSE = (
+    # true with one device too: only between linked devices is there a part to light
     ("devices first", ("Every total is the sum of its devices, this machine first. A quota is",
-                       "account-wide: it counts every device on the account, linked or not. Each",
-                       "bar lights its own device's part, and turns yellow from 75%, red from 90%.")),
+                       "account-wide: all devices on the account count, linked or not. With devices",
+                       "linked, a bar lights its own device's part. Yellow from 75%, red from 90%.")),
     ("colour", ("A harness colour only ever means that harness; an account is a step of its",
                 "harness. Devices are steps of grey. The accent marks what is selected.")),
     ("the water", ("Each live session is a fish in its harness colour; the school grows with",

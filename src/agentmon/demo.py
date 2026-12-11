@@ -5,10 +5,11 @@ from __future__ import annotations
 import random
 import tempfile
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from . import pricing
-from .store import Store
+from .store import Store, hour_of
 
 PROJECTS = [
     "~/code/atlas-api", "~/code/atlas-web", "~/code/infra", "~/code/ml-pipeline", "~/code/mobile-app",
@@ -54,6 +55,13 @@ MODELS = {
     "gemini": [("gemini-3-pro", 0.7), ("gemini-3-flash", 0.3)],
 }
 HARNESS_WEIGHT = {"claude": 0.62, "opencode": 0.2, "codex": 0.06, "muse": 0.08, "gemini": 0.04}
+# Days whose transcripts are gone and whose tokens come from Claude Code's stats file, as the collector
+# imports them: (days ago, tokens), one estimated row each at local noon, for one Claude account on this
+# machine. More than an old day's own tokens (a million or so) and fewer than a recent one's, so each
+# of these days is mostly estimated and no account, device or model changes its rank for them.
+ESTIMATED_ACCOUNT, ESTIMATED_MODEL = "claude:alex", "claude-opus-5-5"
+ESTIMATED_DAYS = ((11, 18_400_000), (52, 9_600_000), (58, 14_200_000), (59, 6_100_000), (84, 7_400_000))
+ESTIMATED_UID = "cc-stats:"         # as the collector's rows: ``cc-stats:<the local day>``, one a day and model
 
 
 def _cost(harness: str, model: str, inp: int, out: int, cr: int, cw: int) -> float:
@@ -191,6 +199,7 @@ def build_demo_store(days: int = 400, seed: int = 7, now: float | None = None) -
         store.upsert_session(uid, updated=now - rng.randint(5, 90))
         live[uid] = {"harness": harness, "pid": rng.randint(20000, 60000), "since": start}
     _tag_peers(store, rng, [u for u, *_ in mine[:-3]], now)
+    _estimated_days(store, now, days)
     plans = {f"{h}:{name}": (h, name, plan) for h, accounts in ACCOUNTS.items() for name, plan, _ in accounts}
     for key, windows in QUOTAS.items():
         harness, name, plan = plans[key]
@@ -201,6 +210,20 @@ def build_demo_store(days: int = 400, seed: int = 7, now: float | None = None) -
     store.set_meta("last_scan", now - 3)
     store.commit()
     return store, live
+
+
+def _estimated_days(store: Store, now: float, days: int) -> None:
+    """The ``ESTIMATED_DAYS`` that fall in the demo's ``days``, as estimated rows of this device
+    (``Store.replace_estimated``): they are marked ``≈`` wherever a total includes them."""
+    today = datetime.fromtimestamp(now).date()
+    rows = {}
+    for ago, tokens in ESTIMATED_DAYS:
+        if ago > days:
+            continue
+        day = today - timedelta(days=ago)
+        noon = hour_of(datetime(day.year, day.month, day.day, 12).timestamp())
+        rows[(ESTIMATED_UID + day.isoformat(), ESTIMATED_MODEL, noon, ESTIMATED_ACCOUNT)] = tokens
+    store.replace_estimated(ESTIMATED_UID, "claude", rows)
 
 
 def next_monday(now: float) -> float:
